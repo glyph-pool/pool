@@ -7,5 +7,9 @@ export default defineConfig({
     passWithNoTests: true,
     restoreMocks: true,
     unstubGlobals: true,
+    fileParallelism: false,
+    env: {
+      ADMIN_USERNAMES: "t_bootstrap_admin,t_reconcile_admin",
+    },
   },
 });

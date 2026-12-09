@@ -8,6 +8,25 @@ const optionalValue = z
   .optional()
   .transform((value) => (value && value.length > 0 ? value : undefined));
 
+const optionalUrl = optionalValue.pipe(z.url().optional());
+
+const adminUsernames = z
+  .string()
+  .optional()
+  .transform((value) => {
+    if (!value) {
+      return [] as string[];
+    }
+    return [
+      ...new Set(
+        value
+          .split(",")
+          .map((username) => username.trim().toLowerCase())
+          .filter((username) => username.length > 0),
+      ),
+    ];
+  });
+
 const envSchema = z.object({
   NODE_ENV: environmentSchema.default("development"),
   PORT: z.coerce.number().int().min(1).max(65_535).default(4000),
@@ -18,6 +37,10 @@ const envSchema = z.object({
   WEB_ORIGIN: z.url().default("http://localhost:3000"),
   COOKIE_DOMAIN: optionalValue,
   TURNSTILE_SECRET_KEY: optionalValue,
+  PROVIDER_BASE_URL: optionalUrl,
+  PROVIDER_API_TOKEN: optionalValue,
+  SCORER_URL: optionalUrl,
+  ADMIN_USERNAMES: adminUsernames,
 });
 
 export type Environment = z.infer<typeof environmentSchema>;
@@ -64,3 +87,10 @@ function parseEnv(source: NodeJS.ProcessEnv): Env {
 export const env = parseEnv(process.env);
 
 export const isProduction = env.NODE_ENV === "production";
+
+/** Presence flags exposed by admin status; never the configured values. */
+export const configurationStatus = {
+  providerConfigured: Boolean(env.PROVIDER_BASE_URL && env.PROVIDER_API_TOKEN),
+  scorerConfigured: Boolean(env.SCORER_URL),
+  turnstileConfigured: Boolean(env.TURNSTILE_SECRET_KEY),
+} as const;

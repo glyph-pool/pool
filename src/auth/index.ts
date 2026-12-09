@@ -4,6 +4,7 @@ import { admin, bearer, captcha, username } from "better-auth/plugins";
 import { env, isProduction } from "../config.ts";
 import { db } from "../db/client.ts";
 import * as schema from "../db/schema.ts";
+import { isBootstrapAdmin } from "./admin.ts";
 
 /**
  * Names that must never become a miner account. They are reserved before the
@@ -75,6 +76,17 @@ export const auth = betterAuth({
       : {}),
   },
   trustedOrigins: [env.WEB_ORIGIN, env.BETTER_AUTH_URL],
+  databaseHooks: {
+    user: {
+      create: {
+        before: async (newUser) => {
+          if (isBootstrapAdmin(newUser.username)) {
+            return { data: { ...newUser, role: "admin" } };
+          }
+        },
+      },
+    },
+  },
   plugins: [
     username({
       minUsernameLength: 3,
