@@ -1,0 +1,16 @@
+node_modules/
+coverage/
+dist/
+*.tsbuildinfo
+
+.env
+.env.*
+!.env.example
+
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# Bun
+bun-error/

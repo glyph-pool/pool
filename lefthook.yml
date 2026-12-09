@@ -1,0 +1,5 @@
+# Fast local commit gate. Install once per clone with `bunx lefthook install`.
+commit-msg:
+  commands:
+    commitlint:
+      run: bunx commitlint --edit {1}

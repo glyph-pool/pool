@@ -1,0 +1,17 @@
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+node_modules
+coverage
+dist
+
+.env
+.env.*
+!.env.example
+
+*.log
+docs
+test
