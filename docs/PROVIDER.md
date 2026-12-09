@@ -114,7 +114,7 @@ claim.
 - SSE phase events may expedite a poll, but the poll remains the fallback and the source of record.
 - If the newest assignment is older than two poll intervals, the pool marks the provider degraded,
   stops issuing new jobs and leaves existing jobs to expire naturally. It never synthesizes a job.
-- Jobs are persisted with the epoch, ant ID, task ID, ANN hash, artifact URL, difficulty, issue and
+- Jobs are persisted with the epoch, ant ID, task ID, parent identity (tick/index/score), ANN length, artifact URL, difficulty, issue and
   expiry timestamps, and the provider assignment ID. The exact job snapshot is retained for audit.
 
 ## 6. SSE contract
