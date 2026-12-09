@@ -1,0 +1,486 @@
+import { eq, inArray, sql } from "drizzle-orm";
+import { uuidv7 } from "uuidv7";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { db } from "../../src/db/client.ts";
+import { PostgresAssignmentLeaseStore } from "../../src/jobs/leases.ts";
+import { createProviderJobSource } from "../../src/jobs/provider-source.ts";
+import {
+  providerIdentityLeases,
+  providerJobIdentities,
+  providerSubmissions,
+} from "../../src/jobs/schema.ts";
+import { ProviderSubmissionWorker } from "../../src/jobs/submission-worker.ts";
+import { taskArtifactStore } from "../../src/mining/artifacts.ts";
+import { bytesToHex } from "../../src/mining/hash.ts";
+import { jobs, shares, taskArtifacts, verdicts } from "../../src/mining/schema.ts";
+import { miningStore } from "../../src/mining/store.ts";
+import type { MiningJob } from "../../src/mining/types.ts";
+import { createProviderClient } from "../../src/provider/index.ts";
+import { TOKEN } from "../provider/fixtures.ts";
+import {
+  defaultAcceptedReply,
+  type FixtureProvider,
+  setAnchor,
+  startFixtureProvider,
+} from "./support.ts";
+
+const providers: FixtureProvider[] = [];
+const userIds: string[] = [];
+const artifactHashes = new Set<string>();
+
+async function cleanup(): Promise<void> {
+  for (const userId of userIds.splice(0)) {
+    await db.execute(
+      sql`delete from shares where job_id in (select id from jobs where user_id = ${userId})`,
+    );
+    await db.delete(providerJobIdentities).where(eq(providerJobIdentities.userId, userId));
+    await db.delete(jobs).where(eq(jobs.userId, userId));
+    await db.delete(providerIdentityLeases).where(eq(providerIdentityLeases.userId, userId));
+  }
+  if (artifactHashes.size > 0) {
+    await db.delete(taskArtifacts).where(inArray(taskArtifacts.sha256, [...artifactHashes]));
+  }
+  artifactHashes.clear();
+}
+
+afterEach(async () => {
+  await Promise.all(providers.splice(0).map(async (provider) => await provider.close()));
+  await cleanup();
+});
+
+afterAll(async () => {
+  await cleanup();
+});
+
+let clock = 10_000_000;
+
+async function setup(): Promise<{
+  provider: FixtureProvider;
+  userId: string;
+  job: MiningJob;
+  worker: ProviderSubmissionWorker;
+}> {
+  const provider = await startFixtureProvider();
+  providers.push(provider);
+  const userId = `jobs-worker-test-${crypto.randomUUID()}`;
+  userIds.push(userId);
+
+  const client = createProviderClient({
+    baseUrl: provider.server.baseUrl,
+    token: TOKEN,
+    maxAttempts: 1,
+    retryBaseDelayMs: 1,
+    sleep: async () => {},
+  });
+  const jobSource = createProviderJobSource({
+    client,
+    artifactStore: taskArtifactStore,
+    publicApiBaseUrl: "https://pool.test",
+    leaseStore: new PostgresAssignmentLeaseStore(),
+    clock: () => clock,
+    refreshIntervalMs: 1,
+    staleGraceMs: 0,
+    jobTtlMs: 600_000,
+  });
+  const snapshot = await jobSource.snapshotFor({ userId, rigId: "rig-worker" });
+  if (!snapshot.job) throw new Error("expected a provider job");
+  artifactHashes.add(bytesToHex(snapshot.job.task.artifactSha256));
+
+  const worker = new ProviderSubmissionWorker({
+    client,
+    clock: () => clock,
+    baseBackoffMs: 1_000,
+    maxBackoffMs: 10_000,
+    lockTtlMs: 30_000,
+  });
+
+  return { provider, userId, job: snapshot.job, worker };
+}
+
+function solution(first = 1): Uint8Array {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  bytes[0] = first;
+  return bytes;
+}
+
+async function recordAccepted(
+  userId: string,
+  jobId: string,
+  options: { solution: Uint8Array; nonce: bigint; score: bigint; receivedAt: Date },
+): Promise<string> {
+  const share = await miningStore.recordShare({
+    userId,
+    jobId,
+    clientShareId: uuidv7(),
+    nonce: options.nonce,
+    solution: options.solution,
+    receivedAt: options.receivedAt,
+    verdict: { status: "accepted", final: false, score: options.score },
+  });
+  return share.id;
+}
+
+async function shareRow(shareId: string) {
+  const rows = await db.select().from(shares).where(eq(shares.id, shareId));
+  return rows[0];
+}
+
+async function shareVerdicts(shareId: string) {
+  return await db
+    .select()
+    .from(verdicts)
+    .where(eq(verdicts.shareId, shareId))
+    .orderBy(verdicts.revision);
+}
+
+async function submissionRow(shareId: string) {
+  const rows = await db
+    .select()
+    .from(providerSubmissions)
+    .where(eq(providerSubmissions.shareId, shareId));
+  return rows[0];
+}
+
+describe("ProviderSubmissionWorker", () => {
+  it("submits an accepted share exactly once and records the provider verdict", async () => {
+    clock = 10_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const bytes = solution(1);
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: bytes,
+      nonce: 7n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    const summary = await worker.runOnce();
+    expect(summary).toMatchObject({ scanned: 1, submitted: 1 });
+
+    expect(provider.submissions).toHaveLength(1);
+    const submission = provider.submissions[0];
+    expect(submission?.payload).toMatchObject({
+      epoch: job.epoch,
+      parentTick: 0,
+      parentIndex: 4_294_967_295,
+      anchorTick: job.anchor.tick,
+      claimedScore: 4_000,
+    });
+    // provider nonce is the full 32-byte solution, never the uint64 hint
+    expect(submission?.payload.nonce).toBe(bytesToHex(bytes));
+    expect(submission?.payload.nonce).not.toBe("0000000000000007");
+    expect(submission?.idempotencyKey).toBeTruthy();
+
+    const row = await submissionRow(shareId);
+    expect(row?.state).toBe("accepted");
+    expect(row?.providerReference).toBe(`ant-${bytesToHex(bytes).slice(0, 16)}`);
+    expect(row?.providerScore).toBe("4100");
+
+    const share = await shareRow(shareId);
+    expect(share?.final).toBe(true);
+    expect(share?.status).toBe("accepted");
+
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict).toMatchObject({
+      status: "accepted",
+      final: true,
+      credit: "4000",
+      providerReference: `ant-${bytesToHex(bytes).slice(0, 16)}`,
+    });
+
+    // A second poll, and a fresh worker after a restart, never resubmit.
+    expect((await worker.runOnce()).scanned).toBe(0);
+    const restarted = new ProviderSubmissionWorker({
+      client: createProviderClient({ baseUrl: provider.server.baseUrl, token: TOKEN }),
+      clock: () => clock,
+    });
+    expect((await restarted.runOnce()).scanned).toBe(0);
+    expect(provider.submissions).toHaveLength(1);
+  });
+
+  it("retries 5xx with the same idempotency key after a restart", async () => {
+    clock = 11_000_000;
+    const { provider, userId, job, worker } = await setup();
+    provider.submitReply = (payload) =>
+      provider.submissions.length < 2 ? { status: 503 } : defaultAcceptedReply(payload);
+    const bytes = solution(1);
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: bytes,
+      nonce: 2n,
+      score: 4_100n,
+      receivedAt: new Date(clock),
+    });
+
+    const first = await worker.runOnce();
+    expect(first.retried).toBe(1);
+    expect(provider.submissions).toHaveLength(1);
+    const pending = await submissionRow(shareId);
+    expect(pending?.state).toBe("pending");
+    expect(pending?.attempts).toBe(1);
+    expect(pending?.nextAttemptAt?.getTime()).toBeGreaterThan(clock);
+    expect((await shareRow(shareId))?.final).toBe(false);
+    expect(await shareVerdicts(shareId)).toHaveLength(1);
+
+    // Simulate a crash after the claim: a stale "submitting" lock must be
+    // recoverable without changing the idempotency key.
+    await db
+      .update(providerSubmissions)
+      .set({ state: "submitting", lockedUntil: new Date(clock - 1), nextAttemptAt: null })
+      .where(eq(providerSubmissions.shareId, shareId));
+
+    clock += 1_500;
+    const restarted = new ProviderSubmissionWorker({
+      client: createProviderClient({
+        baseUrl: provider.server.baseUrl,
+        token: TOKEN,
+        maxAttempts: 1,
+      }),
+      clock: () => clock,
+      baseBackoffMs: 1_000,
+      maxBackoffMs: 10_000,
+    });
+    await restarted.runOnce();
+    expect(provider.submissions).toHaveLength(2);
+    expect(provider.submissions[0]?.idempotencyKey).toBe(provider.submissions[1]?.idempotencyKey);
+    expect((await shareRow(shareId))?.final).toBe(true);
+
+    clock += 60_000;
+    await restarted.runOnce();
+    expect(provider.submissions).toHaveLength(2);
+  });
+
+  it("never credits a provider rejection", async () => {
+    clock = 12_000_000;
+    const { provider, userId, job, worker } = await setup();
+    provider.submitReply = () => ({
+      status: 200,
+      body: {
+        mode: "live",
+        dedupId: "ant-0000000000000001",
+        status: "rejected",
+        verdict: "unacceptable",
+        verdictCode: 5,
+        epoch: 243,
+        receivedTick: 93225924,
+        hosted: true,
+      },
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 3n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    const share = await shareRow(shareId);
+    expect(share?.final).toBe(true);
+    expect(share?.status).toBe("rejected");
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict?.status).toBe("rejected");
+    expect(providerVerdict?.credit).toBeNull();
+
+    clock += 60_000;
+    await worker.runOnce();
+    expect(provider.submissions).toHaveLength(1);
+  });
+
+  it("treats a provider duplicate verdict as final with no credit", async () => {
+    clock = 13_000_000;
+    const { provider, userId, job, worker } = await setup();
+    provider.submitReply = () => ({
+      status: 200,
+      body: {
+        mode: "live",
+        dedupId: "ant-0000000000000002",
+        status: "accepted",
+        verdict: "duplicate",
+        verdictCode: 3,
+        epoch: 243,
+        receivedTick: 93225924,
+        hosted: true,
+      },
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 4n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict).toMatchObject({
+      status: "rejected",
+      final: true,
+      duplicate: true,
+      credit: null,
+      reasonCode: "SHARE_DUPLICATE",
+    });
+    expect((await submissionRow(shareId))?.state).toBe("duplicate");
+    expect(provider.submissions).toHaveLength(1);
+  });
+
+  it("rejects an above-threshold score without contacting the provider", async () => {
+    clock = 14_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 5n,
+      score: 5_000n, // 4350 is the provider error-count maximum
+      receivedAt: new Date(clock),
+    });
+
+    const summary = await worker.runOnce();
+    expect(summary.finalized).toBe(1);
+    expect(provider.submissions).toHaveLength(0);
+    const share = await shareRow(shareId);
+    expect(share?.status).toBe("rejected");
+    expect(share?.final).toBe(true);
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict?.reasonCode).toBe("SCORE_ABOVE_THRESHOLD");
+    expect(providerVerdict?.credit).toBeNull();
+  });
+
+  it("marks a provider 409 as stale and never credits it", async () => {
+    clock = 15_000_000;
+    const { provider, userId, job, worker } = await setup();
+    provider.submitReply = () => ({ status: 409 });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 6n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    const share = await shareRow(shareId);
+    expect(share?.status).toBe("stale");
+    expect(share?.final).toBe(true);
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict?.reasonCode).toBe("PROVIDER_STALE");
+    expect(providerVerdict?.credit).toBeNull();
+    expect(provider.submissions).toHaveLength(1);
+  });
+
+  it("deduplicates by solution hash across jobs (never two provider submits)", async () => {
+    clock = 16_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const bytes = solution(1);
+    const firstShare = await recordAccepted(userId, job.jobId, {
+      solution: bytes,
+      nonce: 1n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    const client = createProviderClient({
+      baseUrl: provider.server.baseUrl,
+      token: TOKEN,
+      maxAttempts: 1,
+    });
+    const jobSource = createProviderJobSource({
+      client,
+      artifactStore: taskArtifactStore,
+      publicApiBaseUrl: "https://pool.test",
+      leaseStore: new PostgresAssignmentLeaseStore(),
+      clock: () => clock,
+      refreshIntervalMs: 1,
+      staleGraceMs: 0,
+      jobTtlMs: 600_000,
+    });
+    const anchorTick = job.anchor.tick;
+    setAnchor(provider.state, anchorTick + 3);
+    clock += 10;
+    const secondSnapshot = await jobSource.snapshotFor({ userId, rigId: "rig-worker" });
+    if (!secondSnapshot.job) throw new Error("expected second job");
+    artifactHashes.add(bytesToHex(secondSnapshot.job.task.artifactSha256));
+    const secondShare = await recordAccepted(userId, secondSnapshot.job.jobId, {
+      solution: bytes,
+      nonce: 1n,
+      score: 4_000n,
+      receivedAt: new Date(clock + 1),
+    });
+
+    await worker.runOnce();
+    expect(provider.submissions).toHaveLength(1);
+    expect((await shareRow(firstShare))?.final).toBe(true);
+    expect((await shareRow(firstShare))?.status).toBe("accepted");
+    const duplicate = await shareRow(secondShare);
+    expect(duplicate?.final).toBe(true);
+    expect(duplicate?.status).toBe("rejected");
+    const duplicateVerdict = (await shareVerdicts(secondShare)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(duplicateVerdict).toMatchObject({
+      reasonCode: "SHARE_DUPLICATE",
+      duplicate: true,
+      credit: null,
+    });
+  });
+
+  it("keeps a pending provider verdict pending and resolves it by lookup without resubmitting", async () => {
+    clock = 17_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const bytes = solution(1);
+    provider.submitReply = () => ({
+      status: 200,
+      body: {
+        mode: "live",
+        dedupId: "ant-0000000000000009",
+        status: "pending",
+        verdict: "pending",
+        verdictCode: 0,
+        epoch: 243,
+        receivedTick: 93225924,
+        hosted: true,
+      },
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: bytes,
+      nonce: 8n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    expect((await submissionRow(shareId))?.state).toBe("awaiting_verdict");
+    expect((await shareRow(shareId))?.final).toBe(false);
+
+    provider.lookupReply = () => ({
+      status: 200,
+      body: {
+        count: 1,
+        solutions: [
+          {
+            dedupId: "ant-0000000000000009",
+            epoch: 243,
+            identity: (provider.state.assignments.seeds ?? [])[0]?.identity ?? "",
+            source: "ant-direct",
+            seed: provider.state.context.spectrumDigest,
+            nonce: bytesToHex(bytes),
+            status: "expired",
+            stagedAt: "2026-12-09T14:14:41.653524Z",
+            onchain: null,
+          },
+        ],
+      },
+    });
+    clock += 2_000;
+    await worker.runOnce();
+    expect(provider.submissions).toHaveLength(1);
+    expect(provider.lookups.length).toBeGreaterThan(0);
+    const share = await shareRow(shareId);
+    expect(share?.final).toBe(true);
+    expect(share?.status).toBe("stale");
+  });
+});

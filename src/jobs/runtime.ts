@@ -1,0 +1,119 @@
+import type { Db } from "../db/client.ts";
+import type { TaskArtifactStore } from "../mining/artifacts.ts";
+import type { MiningStore } from "../mining/store.ts";
+import {
+  createProviderClient,
+  type ProviderClient,
+  type ProviderClientOptions,
+} from "../provider/index.ts";
+import { type AssignmentLeaseStore, PostgresAssignmentLeaseStore } from "./leases.ts";
+import {
+  createProviderJobSource,
+  type ProviderJobReader,
+  type ProviderJobSource,
+  type ProviderJobSourceOptions,
+} from "./provider-source.ts";
+import {
+  type ProviderSubmissionClient,
+  ProviderSubmissionWorker,
+  type ProviderSubmissionWorkerOptions,
+} from "./submission-worker.ts";
+
+export interface ProviderRuntimeOptions {
+  providerBaseUrl: string;
+  providerApiToken: string;
+  /** Optional client tuning; base URL and token always come from this object. */
+  providerClientOptions?: Omit<ProviderClientOptions, "baseUrl" | "token">;
+  /** Public origin miners use for `/v1/tasks/:sha256`; never the provider host. */
+  publicApiBaseUrl: string;
+  artifactStore: TaskArtifactStore;
+  miningStore?: Pick<MiningStore, "saveJob">;
+  leaseStore?: AssignmentLeaseStore;
+  database?: Db;
+  clock?: () => number;
+  refreshIntervalMs?: number;
+  staleGraceMs?: number;
+  jobTtlMs?: number;
+  leaseTtlMs?: number;
+  algorithmVersion?: string;
+  scorerReady?: () => Promise<boolean>;
+  submissionIntervalMs?: number;
+  submissionBatchSize?: number;
+  onSubmissionError?: (event: { shareId: string; message: string }) => void;
+}
+
+export interface ProviderRuntime {
+  client: ProviderClient;
+  jobSource: ProviderJobSource;
+  submissionWorker: ProviderSubmissionWorker;
+  start(): void;
+  stop(): void;
+}
+
+/**
+ * Wire the provider-backed job source and submission worker.
+ *
+ * The parent owns process wiring and configuration: this function builds the
+ * provider client from explicit values, persists artifacts/jobs/leases in
+ * Postgres, and starts only the submission loop. It never contacts a node and
+ * never submits a share that the scorer did not accept.
+ */
+export function createProviderRuntime(options: ProviderRuntimeOptions): ProviderRuntime {
+  const client = createProviderClient({
+    ...(options.providerClientOptions ?? {}),
+    baseUrl: options.providerBaseUrl,
+    token: options.providerApiToken,
+  });
+  const jobSourceOptions: ProviderJobSourceOptions = {
+    client,
+    artifactStore: options.artifactStore,
+    publicApiBaseUrl: options.publicApiBaseUrl,
+    ...(options.miningStore ? { miningStore: options.miningStore } : {}),
+    ...(options.leaseStore ? { leaseStore: options.leaseStore } : {}),
+    ...(options.database ? { database: options.database } : {}),
+    ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.refreshIntervalMs !== undefined
+      ? { refreshIntervalMs: options.refreshIntervalMs }
+      : {}),
+    ...(options.staleGraceMs !== undefined ? { staleGraceMs: options.staleGraceMs } : {}),
+    ...(options.jobTtlMs !== undefined ? { jobTtlMs: options.jobTtlMs } : {}),
+    ...(options.leaseTtlMs !== undefined ? { leaseTtlMs: options.leaseTtlMs } : {}),
+    ...(options.algorithmVersion !== undefined
+      ? { algorithmVersion: options.algorithmVersion }
+      : {}),
+    ...(options.scorerReady ? { scorerReady: options.scorerReady } : {}),
+  };
+  const jobSource = createProviderJobSource(jobSourceOptions);
+
+  const submissionOptions: ProviderSubmissionWorkerOptions = {
+    client,
+    ...(options.database ? { database: options.database } : {}),
+    ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.submissionBatchSize !== undefined
+      ? { batchSize: options.submissionBatchSize }
+      : {}),
+    ...(options.onSubmissionError ? { onError: options.onSubmissionError } : {}),
+  };
+  const submissionWorker = new ProviderSubmissionWorker(submissionOptions);
+
+  return {
+    client,
+    jobSource,
+    submissionWorker,
+    start: () => submissionWorker.start(options.submissionIntervalMs ?? 1_000),
+    stop: () => submissionWorker.stop(),
+  };
+}
+
+/**
+ * Start the provider runtime. The job source is returned for the GPP gateway;
+ * the submission worker runs until `stop()`.
+ */
+export function startProviderRuntime(options: ProviderRuntimeOptions): ProviderRuntime {
+  const runtime = createProviderRuntime(options);
+  runtime.start();
+  return runtime;
+}
+
+export type { ProviderClient, ProviderJobReader, ProviderSubmissionClient };
+export { PostgresAssignmentLeaseStore };
