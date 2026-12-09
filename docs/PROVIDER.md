@@ -54,29 +54,34 @@ call; state transitions are written in short transactions around the result.
 
 | Capability | Operation | Method and resource | Cadence / trigger | Cache & consistency | Failure handling |
 | --- | --- | --- | --- | --- | --- |
-| Service health | `status` | `GET /status` | 30 s health loop | 15 s cache | Degraded flag only; never gates local liveness |
-| Tenant status | `tenant.status` | `GET /tenant/status` | 30 s, and before epoch close | 15 s cache; ETag | Last known status with `provider_degraded`; no new assignments |
-| Computor claim | `computors.claim` | `POST /computors/claim` | Once per miner identity at onboarding or recovery | Idempotent by identity claim key | Retry same key; never claim two identities for one miner |
-| Computor mine | `computors.mine` | `POST /computors/{computorId}/mine` | When assignment becomes active | State transition guarded by stored claim | Retry with backoff; pause miner meanwhile |
-| Computor release | `computors.release` | `POST /computors/{computorId}/release` | Miner revoke, drain, or failed claim cleanup | Idempotent by computor ID | Retry; release is safe to repeat |
-| ID batches | `ids.batches` | `GET /ids/batches?count=&cursor=` | On miner onboarding and low-water mark | Cursor persisted in DB | Do not hand out unpersisted IDs; retry next poll |
-| Pool assignments | `assignments.list` | `GET /pool/assignments?cursor=` | 30 s leader poll + SSE expedite | ETag/304, snapshot in DB | Serve last snapshot with staleness flag; stop issuing jobs after 2 missed intervals |
-| Ant context | `ants.context` | `GET /ants/{antId}/context` | On new job, phase change, reconnect | ETag/304, 30 s TTL, DB snapshot | Reuse ETag cache; on desync full refetch |
-| Ant events | `ants.events` | `GET /ants/{antId}/events` (SSE) | Persistent stream | `Last-Event-ID` cursor per ant | Reconnect with jitter; full resync on 400/410/gap |
-| Ant anchor | `ants.anchor` | `GET /ants/{antId}/anchor` | Each job and phase transition | 5 s TTL | Use job snapshot anchor; never fabricate |
-| Task data | `tasks.data` | `GET /tasks/{taskId}/data` | On job build | Content-addressed, immutable | Fetch via signed URL; verify SHA-256 before use |
-| ANN roots | `ann.roots` | `GET /trees/{epoch}/roots?tick=` | Each job build | Immutable per `(epoch, tick)` | Retry; no job without verified root |
-| ANN parents | `ann.parents` | `GET /trees/{epoch}/parents?tick=&depth=` | Each job build | Immutable per key | Retry; reject mismatched depth/hash |
-| Tree state | `trees.get` | `GET /trees/{epoch}` | Phase change, hourly reconcile | ETag | Last known tree with staleness flag |
-| Tree prediction | `trees.predict` | `POST /trees/{epoch}/prediction` | At epoch close, before settlement | Idempotency key per epoch | Retry same key; block payout on mismatch |
-| Solution submit | `solutions.submit` | `POST /solutions` | Every locally accepted share | `Idempotency-Key` + dedup ID | Persist locally first; retry same dedup ID |
-| Solution lookup | `solutions.lookup` | `GET /solutions/{dedupId}` | Every ambiguous submit or timeout | Strong read after write | Resolve submitted vs not-submitted; never resubmit with a new ID |
-| Solution verdict | `solutions.verdict` | `GET /solutions/{dedupId}/verdict` | After submit, then 60 s sweep | Authoritative; no stale cache for credit | Pending verdict means hold credit; lookup keeps state |
-| Balance | `balance.get` | `GET /balance?epoch=` | 60 s, and immediately before payout approval | 30 s cache; strong read at settlement | Mismatch blocks payout; alert |
-| Metrics | `metrics.get` | `GET /metrics?window=` | 60 s | 60 s cache | Display only; never credit |
-| Attestations | `attestations.get` | `GET /attestations/{attestationId}` | On verdict and audit sweep | Immutable | Store raw reference and hash; do not infer credit |
-| Rig alerts | `rigs.alerts` | `POST /rigs/{rigId}/alerts` | On threshold breach, deduped | `Idempotency-Key` per alert | Queue and retry; drop after 24 h with audit |
-| Rig errors | `rigs.errors` | `GET /rigs/{rigId}/errors?since=` | On dashboard load, 60 s | 60 s cache | Show last known; never block mining on telemetry |
+| Service health | `status` | `GET /v1/status` | 30 s health loop | 15 s cache | Degraded flag only; never gates local liveness |
+| Tenant status | `tenant` | `GET /v1/tenant` | 30 s, and before epoch close | 15 s cache; ETag | Last known status with `provider_degraded`; no new assignments |
+| Identity claim | `computors.claim` | `POST /computors/claim` | Once per miner identity at onboarding or recovery | Idempotent by identity claim key | Retry same key; never claim two identities for one miner |
+| Identity stage | `computors.mine` | `GET /computors/mine` | 30 s, and after claim/release | Stage `issued` / `hosted` / `archived` and `live`; store before active | Retry; an `issued` id is not eligible to mine yet |
+| Identity release | `computors.release` | `POST /computors/release` | Miner revoke, drain, or failed claim cleanup | Idempotent by computor ID | Retry; release is safe to repeat |
+| ID batches | `ids.batches` | `GET /v1/ids/batches`, `GET /v1/ids/batches/{label}` | On miner onboarding and low-water mark | Cursor persisted in DB | Do not hand out unpersisted IDs; retry next poll |
+| Pool assignments | `assignments.list` | `GET /v1/pool/assignments` | 30 s leader poll + SSE expedite | ETag/304, snapshot in DB | Serve last snapshot with staleness flag; stop issuing jobs after 2 missed intervals |
+| Ant context | `ant.context` | `GET /v1/ant/context` | On new job, phase change, reconnect | ETag/304, 30 s TTL, DB snapshot | Reuse ETag cache; on desync full refetch |
+| Ant events | `ant.events` | `GET /v1/ant/events` (SSE) | Persistent stream | `Last-Event-ID` cursor | Reconnect with jitter; full resync on 400/410/gap |
+| Ant anchor | `ant.anchor` | `GET /v1/ant/anchor` | Each job and phase transition | 5 s TTL | Use job snapshot anchor; never fabricate |
+| Task data | `ant.task-data` | `GET /v1/ant/task-data` | On job build | Content-addressed, immutable | Fetch via signed URL; verify SHA-256 before use |
+| ANN roots | `ant.roots` | `GET /v1/ant/roots/{identity}/ann` | Each job build | Immutable per `(epoch, tick)` | Retry; no job without verified root |
+| ANN parents | `ant.parents` | `GET /v1/ant/parents/{tick}/{index}/ann` | Each job build | Immutable per key | Retry; reject mismatched depth/hash |
+| Tree state | `ant.tree` | `GET /v1/ant/tree/{identity}` | Phase change, hourly reconcile | ETag | Last known tree with staleness flag |
+| Tree prediction | `ant.prediction` | `GET /v1/ant/prediction`, `GET /v1/ant/prediction/identities[/{identity}]` | At epoch close, before settlement | Idempotency key per epoch | Retry same key; block payout on mismatch |
+| Solution submit | `ant.solutions.submit` | `POST /v1/ant/solutions` | Every locally accepted share | `Idempotency-Key` + dedup ID | Persist locally first; retry same dedup ID |
+| Solution lookup | `ant.solutions.lookup` | `POST /v1/ant/solutions/lookup` | Every ambiguous submit or timeout | Strong read after write | Resolve submitted vs not-submitted; never resubmit with a new ID |
+| Solution detail | `ant.solutions.get` | `GET /v1/ant/solutions/{dedupId}` | After submit, then 60 s sweep | Authoritative; no stale cache for credit | Pending verdict means hold credit; lookup keeps state |
+| Legacy solution | `solution.get` | `GET /solution/{dedupId}` | Compatibility/debug only | Authoritative | Do not use for new credit decisions |
+| Balance | `ant.balance` | `GET /v1/ant/balance/{identity}` | 60 s, and immediately before payout approval | 30 s cache; strong read at settlement | Mismatch blocks payout; alert |
+| Metrics definitions | `metrics.definitions` | `GET /v1/metrics/definitions`, `PUT /v1/metrics/definitions/{name}/{version}`, `POST /v1/metrics/definitions/{name}/{version}/lifecycle` | Definition registration and review | Immutable versions | Surface errors; never substitute a local definition |
+| Metrics runs | `metrics.runs` | `POST /v1/metrics/runs` | Per scoring/verification run | Append-only | Queue and retry; never drop silently |
+| Metrics observations | `metrics.observations` | `GET /v1/metrics/observations`, `POST /v1/metrics/observations` | 60 s read; write after run | 60 s cache | Display only; never credit |
+| Metrics artifacts | `metrics.artifacts` | `POST /v1/metrics/artifacts` | On artifact publication | Content-addressed | Retry; record hash |
+| Attestations | `metrics.attestations` | `POST /v1/metrics/attestations` | On verdict and audit sweep | Immutable | Store raw reference and hash; do not infer credit |
+| Rig identity | `rigs.whoami` | `GET /v1/rigs/whoami` | On miner/rig connection | 60 s cache | Show last known; never block mining |
+| Rig alerts | `rigs.alerts` | `POST /v1/rigs/alerts` | On threshold breach, deduped | `Idempotency-Key` per alert | Queue and retry; drop after 24 h with audit |
+| Rig errors | `rigs.errors` | `GET /v1/rigs/errors` | On dashboard load, 60 s | 60 s cache | Show last known; never block mining on telemetry |
 
 Every capability above is required. A provider capability that is temporarily unavailable degrades
 only the features that depend on it; it does not cause the pool to invent data.
