@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { pack } from "msgpackr";
 import { describe, expect, it } from "vitest";
 import {
@@ -12,7 +13,10 @@ import {
   ulid,
 } from "./index.ts";
 
-const FIXTURE_DIR = new URL("../../../protocol/fixtures/", import.meta.url);
+const FIXTURE_DIR =
+  process.env.PROTOCOL_FIXTURES !== undefined
+    ? resolve(process.env.PROTOCOL_FIXTURES)
+    : new URL("../../../protocol/fixtures/", import.meta.url).pathname;
 
 interface FixtureMessage {
   direction: string;

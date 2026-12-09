@@ -51,9 +51,16 @@ jobs:
       BETTER_AUTH_URL: http://localhost:4000
       BETTER_AUTH_SECRET: ci-only-glyph-pool-secret-0123456789abcdef
       WEB_ORIGIN: http://localhost:3000
+      PROTOCOL_FIXTURES: ${{ github.workspace }}/protocol-fixtures/fixtures
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Checkout protocol fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: glyph-pool/protocol
+          path: protocol-fixtures
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
