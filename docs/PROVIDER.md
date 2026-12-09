@@ -224,13 +224,17 @@ The provider verdict is authoritative for credit:
 
 | Provider verdict/status | Local effect |
 | --- | --- |
-| `accepted` / `scored` | `share.accepted`; one final score credit (PPLNS weight); no currency until epoch close |
+| `accepted` / `scored` | Provisional until `onchain` exists. While `onchain` is null the share stays non-final in `accepted_uncommitted` with no credit. Once committed it becomes `share.accepted` with one deterministic weight credit; no currency until epoch close. |
 | `rejected` | `share.rejected`; no credit; reason code stored |
 | `expired` / retracted (`publish_failed`, `parent_gone`, `publish_rejected`) | No credit; audit; re-mine only under the provider's retry rules |
 | `pending` / `queued` | Share stays `submitted`; credit held; lookup sweep continues |
 
 Recovery uses the returned `dedupId` and `onchain` block. A pending verdict means hold credit; a
-lookup keeps state. Local scorer disagreement is an audit event and metric, never an override.
+lookup keeps state. A retraction before onchain (`expired`, `publish_failed`, `parent_gone`,
+`publish_rejected`) becomes a final rejection/stale with no credit. An accepted solution that never
+commits within the configured reconciliation window is finalized `stale`/`PROVIDER_UNCOMMITTED` and
+never silently rewritten if it commits later; that is an operator adjustment, not a verdict edit.
+Local scorer disagreement is an audit event and metric, never an override.
 
 ## 10. Error taxonomy
 

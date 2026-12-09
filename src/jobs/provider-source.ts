@@ -1,8 +1,8 @@
-import { and, eq, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
-import { assertServableJob } from "../mining/job.ts";
+import { assertServableJob, MAX_SHIFT, ROOT_PARENT_INDEX } from "../mining/job.ts";
 import { jobs } from "../mining/schema.ts";
 import { type MiningStore, miningStore } from "../mining/store.ts";
 import {
@@ -19,8 +19,11 @@ import { ulid } from "../protocol/ids.ts";
 import type {
   AntAnchor,
   AntContext,
+  AntParentAnn,
   AntRootAnn,
   AntTaskData,
+  AntTree,
+  AntTreeNode,
   Assignments,
   ConditionalResponse,
   PoolAssignmentSeed,
@@ -30,7 +33,7 @@ import {
   deterministicIdentityOrder,
   PostgresAssignmentLeaseStore,
 } from "./leases.ts";
-import { providerJobIdentities } from "./schema.ts";
+import { providerJobIdentities, providerParentStates } from "./schema.ts";
 import {
   providerHashBytes,
   type StoredGlyphTaskArtifact,
@@ -39,8 +42,8 @@ import {
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const UINT32_MAX = 4_294_967_295n;
-const ROOT_PARENT_INDEX = 4_294_967_295;
 const DEFAULT_ALGORITHM_VERSION = "1.0.0";
+const ROOT_SENTINEL = { tick: 0, index: ROOT_PARENT_INDEX } as const;
 
 /** The provider reads the job manager needs. `ProviderClient` satisfies this. */
 export interface ProviderJobReader {
@@ -49,6 +52,32 @@ export interface ProviderJobReader {
   anchor(): Promise<AntAnchor>;
   taskData(anchorTick: number): Promise<AntTaskData>;
   rootAnn(identity: string): Promise<AntRootAnn>;
+  tree(identity: string, options?: { cursor?: number }): Promise<ConditionalResponse<AntTree>>;
+  parentAnn(tick: number, index: number): Promise<AntParentAnn>;
+}
+
+/**
+ * Pool-local depth policy. These limits are not consensus rules; they keep the
+ * pool's own work bounded and prefer parents that can still advance the frame.
+ */
+export interface ProviderParentPolicy {
+  /**
+   * Tree pages read per identity per snapshot; 64 nodes per page. The first
+   * build warms a bounded candidate cache until the tree end is reached; later
+   * builds probe the tail for newly committed nodes. Default 16.
+   */
+  maxTreePages?: number;
+  /**
+   * Maximum effective children per parent, counting both the provider's
+   * observed `childCount` and jobs this pool issued. Default 1.
+   */
+  maxParentChildren?: number;
+  /** Maximum parent depth; a child is `parent.depth + 1`. Default 4096. */
+  maxDepth?: number;
+  /** Parent ANN candidates tried before giving up. Default 3. */
+  maxParentAttempts?: number;
+  /** Minimum spacing between new jobs for one identity. Default `refreshIntervalMs`. */
+  identityJobIntervalMs?: number;
 }
 
 export interface ProviderJobSourceOptions {
@@ -72,6 +101,8 @@ export interface ProviderJobSourceOptions {
   algorithmVersion?: string;
   /** Fail closed without issuing jobs when the scorer is not ready. */
   scorerReady?: () => Promise<boolean>;
+  /** Pool-local breadth/depth policy; defaults are conservative. */
+  parentPolicy?: ProviderParentPolicy;
 }
 
 interface ProviderState {
@@ -87,6 +118,34 @@ interface EpochFingerprint {
   spectrumDigest: string;
   topologyHash: string;
   dataHash: string;
+}
+
+interface SelectedParent {
+  tick: number;
+  index: number;
+  score: bigint;
+  shift: number;
+  depth: number | null;
+  childCount: number | null;
+  anchorTick: number | null;
+  ann: Uint8Array;
+}
+
+interface TreeCandidate {
+  node: AntTreeNode;
+  headroom: boolean;
+  effectiveChildren: number;
+}
+
+interface TreeScanState {
+  epoch: number;
+  identity: string;
+  /** Next page to read while a forward scan is in progress. */
+  cursor: number | undefined;
+  /** Cursor of the last page read, used to probe for newly committed nodes. */
+  lastPageCursor: number | undefined;
+  atEnd: boolean;
+  nodes: Map<string, AntTreeNode>;
 }
 
 function dataOf<T>(response: ConditionalResponse<T>, operation: string): T {
@@ -110,6 +169,28 @@ function phaseOf(context: AntContext): "open" | "mining" {
   return context.phase?.name === "mining" ? "mining" : "open";
 }
 
+function isSafeNonNegative(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+/** A tree node is only usable when every field the policy reads is well formed. */
+function isUsableTreeNode(node: AntTreeNode): boolean {
+  return (
+    isSafeNonNegative(node.selfTick) &&
+    isSafeNonNegative(node.selfIndex) &&
+    isSafeNonNegative(node.parentTick) &&
+    isSafeNonNegative(node.parentIndex) &&
+    isSafeNonNegative(node.score) &&
+    isSafeNonNegative(node.shift) &&
+    node.shift <= MAX_SHIFT &&
+    isSafeNonNegative(node.childCount) &&
+    isSafeNonNegative(node.anchorTick) &&
+    node.anchorTick <= node.selfTick &&
+    isSafeNonNegative(node.depth) &&
+    node.depth >= 1
+  );
+}
+
 /**
  * Provider-backed job source.
  *
@@ -131,10 +212,18 @@ export class ProviderJobSource implements JobSource {
   readonly #leaseTtlMs: number;
   readonly #algorithmVersion: string;
   readonly #scorerReady: (() => Promise<boolean>) | undefined;
+  readonly #maxTreePages: number;
+  readonly #maxParentChildren: number;
+  readonly #maxDepth: number;
+  readonly #maxParentAttempts: number;
+  readonly #identityJobIntervalMs: number;
 
   #state: ProviderState | null = null;
   #refreshPromise: Promise<ProviderState> | null = null;
   readonly #rootAnn = new Map<string, Uint8Array>();
+  readonly #parentAnn = new Map<string, Uint8Array>();
+  readonly #lastJobAt = new Map<string, number>();
+  readonly #treeScans = new Map<string, TreeScanState>();
   readonly #artifacts = new Map<string, StoredGlyphTaskArtifact>();
   readonly #jobCache = new Map<string, MiningJob>();
   readonly #epochFingerprints = new Map<number, EpochFingerprint>();
@@ -156,8 +245,28 @@ export class ProviderJobSource implements JobSource {
     this.#leaseTtlMs = options.leaseTtlMs ?? Math.max(this.#refreshIntervalMs * 3, 60_000);
     this.#algorithmVersion = options.algorithmVersion ?? DEFAULT_ALGORITHM_VERSION;
     this.#scorerReady = options.scorerReady;
+    const policy = options.parentPolicy ?? {};
+    this.#maxTreePages = policy.maxTreePages ?? 16;
+    this.#maxParentChildren = policy.maxParentChildren ?? 1;
+    this.#maxDepth = policy.maxDepth ?? 4_096;
+    this.#maxParentAttempts = policy.maxParentAttempts ?? 3;
+    this.#identityJobIntervalMs = policy.identityJobIntervalMs ?? this.#refreshIntervalMs;
     if (this.#refreshIntervalMs <= 0 || this.#jobTtlMs <= 0 || this.#leaseTtlMs <= 0) {
       throw new JobSourceUnavailableError("job source durations must be positive");
+    }
+    if (
+      !Number.isInteger(this.#maxTreePages) ||
+      this.#maxTreePages <= 0 ||
+      !Number.isInteger(this.#maxParentChildren) ||
+      this.#maxParentChildren <= 0 ||
+      !Number.isInteger(this.#maxDepth) ||
+      this.#maxDepth <= 0 ||
+      !Number.isInteger(this.#maxParentAttempts) ||
+      this.#maxParentAttempts <= 0 ||
+      !Number.isInteger(this.#identityJobIntervalMs) ||
+      this.#identityJobIntervalMs < 0
+    ) {
+      throw new JobSourceUnavailableError("parent policy limits must be positive integers");
     }
   }
 
@@ -182,6 +291,7 @@ export class ProviderJobSource implements JobSource {
     if (phaseOf(state.context) !== "mining" || state.anchor.status !== "ok" || !state.taskData) {
       return empty;
     }
+    if (!this.#anchorIsFresh(state)) return empty;
     if (this.#scorerReady && !(await this.#scorerReady())) {
       return empty;
     }
@@ -189,15 +299,31 @@ export class ProviderJobSource implements JobSource {
     const seed = await this.#leaseIdentity(state, identity, now);
     if (!seed) return empty;
 
-    const rootAnn = await this.#rootAnnBytes(state, seed);
     const artifact = await this.#taskArtifact(state);
-    const job = await this.#jobFor(state, epoch, seed, rootAnn, artifact, identity, now);
+    const shiftLimit = state.taskData.shiftLimit;
+    if (shiftLimit === undefined) return empty;
+    const job = await this.#jobFor(state, epoch, seed, artifact, identity, shiftLimit, now);
     return {
       epoch,
       job,
       difficulty,
       epochMiningSeed: hexToBytes(artifact.bundle.spectrumDigest),
+      shiftLimit,
     };
+  }
+
+  /**
+   * The anchor must not be in the future and must be inside the provider
+   * freshness window. A stale anchor forfeits deposits, so no job is issued.
+   */
+  #anchorIsFresh(state: ProviderState): boolean {
+    const anchorTick = state.anchor.tick;
+    const context = state.context;
+    if (typeof anchorTick !== "number" || !Number.isSafeInteger(anchorTick)) return false;
+    if (!Number.isSafeInteger(context.tick) || anchorTick > context.tick) return false;
+    const window = context.freshnessWindowTicks;
+    if (!Number.isSafeInteger(window) || window <= 0) return false;
+    return context.tick - anchorTick <= window;
   }
 
   #epochState(state: ProviderState, now: number): EpochState {
@@ -311,6 +437,11 @@ export class ProviderJobSource implements JobSource {
       ) {
         throw new JobSourceUnavailableError("provider task data is incomplete");
       }
+      if (!Number.isInteger(taskData.shiftLimit) || taskData.shiftLimit > MAX_SHIFT) {
+        throw new JobSourceUnavailableError(
+          `provider shift limit must be an integer in 0..${MAX_SHIFT}`,
+        );
+      }
       if (
         taskData.targets.length !== 8_760 + taskData.shiftLimit ||
         !/^[01]*$/.test(taskData.targets)
@@ -407,6 +538,15 @@ export class ProviderJobSource implements JobSource {
       }
     }
     if (this.#rootAnn.size > 512) this.#rootAnn.clear();
+    for (const key of this.#parentAnn.keys()) {
+      if (!key.startsWith(`${epoch}:`)) this.#parentAnn.delete(key);
+    }
+    for (const key of this.#lastJobAt.keys()) {
+      if (!key.startsWith(`${epoch}:`)) this.#lastJobAt.delete(key);
+    }
+    for (const key of this.#treeScans.keys()) {
+      if (!key.startsWith(`${epoch}:`)) this.#treeScans.delete(key);
+    }
     if (this.#artifacts.size > 32) this.#artifacts.clear();
     if (this.#taskFingerprints.size > 32) {
       for (const key of this.#taskFingerprints.keys()) {
@@ -510,16 +650,23 @@ export class ProviderJobSource implements JobSource {
     state: ProviderState,
     epoch: EpochState,
     seed: PoolAssignmentSeed,
-    rootAnn: Uint8Array,
     artifact: StoredGlyphTaskArtifact,
     identity: RigIdentity,
+    shiftLimit: number,
     now: number,
-  ): Promise<MiningJob> {
+  ): Promise<MiningJob | null> {
     const taskData = state.taskData;
     if (!taskData) throw new JobSourceUnavailableError("provider task data is unavailable");
     const cacheKey = `${state.context.epoch}:${state.anchor.tick}:${seed.identity}`;
     const cached = this.#jobCache.get(cacheKey);
     if (cached && cached.deadline > now) return cached;
+
+    // One identity can effectively land one solution per tick; spacing job
+    // issuance keeps the pool from churning parent ANNs and depositing work on
+    // an identity that is still being submitted for the current anchor.
+    const identityKey = `${state.context.epoch}:${seed.identity}`;
+    const lastIssued = this.#lastJobAt.get(identityKey);
+    if (lastIssued !== undefined && now - lastIssued < this.#identityJobIntervalMs) return null;
 
     const publicKey = decodePublicKey(seed);
     if (!publicKey) {
@@ -532,6 +679,9 @@ export class ProviderJobSource implements JobSource {
     }
     const anchorDigest = hexToBytes(anchorDigestHex);
 
+    const parent = await this.#selectParent(state, seed, shiftLimit, anchorTick);
+    if (!parent) return null;
+
     const job: MiningJob = {
       jobId: ulid(now),
       epoch: epoch.epoch,
@@ -541,7 +691,13 @@ export class ProviderJobSource implements JobSource {
       // GPP/1 `seed` is the bpp9000 identity public key used by the scorer for
       // ant scoring. The epoch mining seed is the artifact's spectrumDigest.
       seed: publicKey,
-      parent: { tick: 0, index: ROOT_PARENT_INDEX, score: UINT32_MAX, ann: rootAnn },
+      parent: {
+        tick: parent.tick,
+        index: parent.index,
+        score: parent.score,
+        shift: parent.shift,
+        ann: parent.ann,
+      },
       task: {
         topologyHash: providerHashBytes(state.context.topologyHash),
         dataHash: providerHashBytes(state.context.dataHash),
@@ -579,6 +735,12 @@ export class ProviderJobSource implements JobSource {
         userId: identity.userId,
         anchorTick: job.anchor.tick,
         poolThreshold: job.thresholds.pool.toString(),
+        parentTick: job.parent.tick,
+        parentIndex: job.parent.index,
+        parentShift: job.parent.shift,
+        parentDepth: parent.depth,
+        taskShiftLimit: shiftLimit,
+        parentAnnSha256: Buffer.from(sha256Hex(job.parent.ann), "hex"),
       })
       .onConflictDoNothing({ target: providerJobIdentities.jobId });
 
@@ -586,19 +748,310 @@ export class ProviderJobSource implements JobSource {
       .select({
         identity: providerJobIdentities.identity,
         pooledScore: providerJobIdentities.poolThreshold,
+        taskShiftLimit: providerJobIdentities.taskShiftLimit,
+        parentTick: providerJobIdentities.parentTick,
+        parentIndex: providerJobIdentities.parentIndex,
+        parentShift: providerJobIdentities.parentShift,
       })
       .from(providerJobIdentities)
       .where(eq(providerJobIdentities.jobId, job.jobId))
       .limit(1);
     const row = mapped[0];
-    if (!row || row.identity !== seed.identity || BigInt(row.pooledScore) !== job.thresholds.pool) {
+    if (
+      !row ||
+      row.identity !== seed.identity ||
+      BigInt(row.pooledScore) !== job.thresholds.pool ||
+      row.taskShiftLimit !== shiftLimit ||
+      row.parentTick !== job.parent.tick ||
+      row.parentIndex !== job.parent.index ||
+      row.parentShift !== job.parent.shift
+    ) {
       throw new JobSourceUnavailableError(
         `job ${job.jobId} identity mapping could not be persisted`,
       );
     }
 
+    await this.#recordParentUse(seed, state.context.epoch, parent, now);
+    this.#lastJobAt.set(identityKey, now);
     this.#jobCache.set(cacheKey, job);
     return job;
+  }
+
+  /**
+   * Select the parent for one identity. Root is used only when the identity has
+   * no stored nodes yet (bootstrap). When stored nodes exist but none is safe,
+   * no job is issued: re-rooting would discard inherited shift and consume the
+   * shared epoch budget.
+   */
+  async #selectParent(
+    state: ProviderState,
+    seed: PoolAssignmentSeed,
+    shiftLimit: number,
+    anchorTick: number,
+  ): Promise<SelectedParent | null> {
+    const nodes = await this.#treeNodes(state, seed, anchorTick);
+    if (nodes === null) return null;
+    if (nodes.length === 0) {
+      return {
+        tick: ROOT_SENTINEL.tick,
+        index: ROOT_SENTINEL.index,
+        score: UINT32_MAX,
+        shift: 0,
+        depth: 0,
+        childCount: null,
+        anchorTick: null,
+        ann: await this.#rootAnnBytes(state, seed),
+      };
+    }
+
+    const issued = await this.#issuedChildren(seed, state.context.epoch);
+    const initialTick = state.context.initialTick ?? 0;
+    const providerCap = state.context.maxChildrenPerParent;
+    const breadthCap =
+      providerCap > 0 ? Math.min(this.#maxParentChildren, providerCap) : this.#maxParentChildren;
+
+    const candidates: TreeCandidate[] = [];
+    for (const node of nodes) {
+      if (node.selfTick < initialTick || node.selfTick > anchorTick) continue;
+      if (node.shift > shiftLimit || node.shift > MAX_SHIFT) continue;
+      if (node.depth < 1 || node.depth >= this.#maxDepth) continue;
+      if (node.anchorTick > anchorTick || node.anchorTick > node.selfTick) continue;
+      const effectiveChildren = Math.max(
+        node.childCount,
+        issued.get(`${node.selfTick}:${node.selfIndex}`) ?? 0,
+      );
+      if (effectiveChildren >= breadthCap) continue;
+      candidates.push({
+        node,
+        headroom: node.shift < shiftLimit,
+        effectiveChildren,
+      });
+    }
+
+    candidates.sort((left, right) => {
+      // Prefer a parent that can still advance the frame. Within a class the
+      // consensus ranking applies: higher shift, then lower recorded error.
+      if (left.headroom !== right.headroom) return left.headroom ? -1 : 1;
+      if (left.node.shift !== right.node.shift) return right.node.shift - left.node.shift;
+      if (left.node.score !== right.node.score) return left.node.score - right.node.score;
+      // Depth is a diversity tie-break, never a primary ranking key.
+      if (left.node.depth !== right.node.depth) return left.node.depth - right.node.depth;
+      if (left.node.selfTick !== right.node.selfTick) {
+        return right.node.selfTick - left.node.selfTick;
+      }
+      return right.node.selfIndex - left.node.selfIndex;
+    });
+
+    for (const candidate of candidates.slice(0, this.#maxParentAttempts)) {
+      const ann = await this.#parentAnnBytes(state, seed, candidate.node, anchorTick);
+      if (!ann) continue;
+      return {
+        tick: candidate.node.selfTick,
+        index: candidate.node.selfIndex,
+        score: BigInt(candidate.node.score),
+        shift: candidate.node.shift,
+        depth: candidate.node.depth,
+        childCount: candidate.node.childCount,
+        anchorTick: candidate.node.anchorTick,
+        ann,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Incrementally scans the provider tree. The API only pages forward from an
+   * opaque keyset cursor, so a bounded candidate cache is warmed to the end and
+   * then probed at the tail. No job is issued from an incomplete scan: choosing
+   * an old node would silently discard the current frontier.
+   */
+  async #treeNodes(
+    state: ProviderState,
+    seed: PoolAssignmentSeed,
+    anchorTick: number,
+  ): Promise<AntTreeNode[] | null> {
+    const key = `${state.context.epoch}:${seed.identity}`;
+    let scan = this.#treeScans.get(key);
+    if (!scan || scan.epoch !== state.context.epoch || scan.identity !== seed.identity) {
+      scan = {
+        epoch: state.context.epoch,
+        identity: seed.identity,
+        cursor: undefined,
+        lastPageCursor: undefined,
+        atEnd: false,
+        nodes: new Map(),
+      };
+      this.#treeScans.set(key, scan);
+    }
+
+    let cursor = scan.atEnd ? scan.lastPageCursor : scan.cursor;
+    let reachedEnd = false;
+    const seenCursors = new Set<number>();
+    for (let page = 0; page < this.#maxTreePages; page += 1) {
+      const response = await this.#client.tree(
+        seed.identity,
+        cursor === undefined ? undefined : { cursor },
+      );
+      const tree = dataOf(response, "tree");
+      if (
+        tree.mode !== "live" ||
+        tree.identity !== seed.identity ||
+        tree.epoch !== state.context.epoch
+      ) {
+        throw new JobSourceUnavailableError(
+          `provider tree does not match the leased identity/epoch: expected ${seed.identity}/${state.context.epoch}, got ${tree.identity}/${tree.epoch}`,
+        );
+      }
+      if (!Number.isSafeInteger(tree.tick) || tree.tick < anchorTick) {
+        throw new JobSourceUnavailableError("provider tree predates the anchor");
+      }
+      for (const node of tree.nodes ?? []) {
+        if (!isUsableTreeNode(node)) continue;
+        scan.nodes.set(`${node.selfTick}:${node.selfIndex}`, node);
+      }
+      const next = tree.nextCursor;
+      scan.lastPageCursor = cursor;
+      if (next === null || next === undefined) {
+        reachedEnd = true;
+        scan.cursor = undefined;
+        break;
+      }
+      if (!Number.isSafeInteger(next) || next < 0 || seenCursors.has(next)) {
+        throw new JobSourceUnavailableError("provider tree cursor is malformed or repeating");
+      }
+      seenCursors.add(next);
+      cursor = next;
+    }
+
+    scan.atEnd = reachedEnd;
+    if (!reachedEnd) scan.cursor = cursor;
+    this.#pruneTreeNodes(scan);
+    if (!scan.atEnd) return null;
+    return [...scan.nodes.values()];
+  }
+
+  /** Keeps a bounded, shift-diverse candidate set so rescanning stays cheap. */
+  #pruneTreeNodes(scan: TreeScanState): void {
+    const perShift = new Map<number, AntTreeNode[]>();
+    for (const node of scan.nodes.values()) {
+      const list = perShift.get(node.shift) ?? [];
+      list.push(node);
+      perShift.set(node.shift, list);
+    }
+    scan.nodes.clear();
+    for (const list of perShift.values()) {
+      list.sort((left, right) => {
+        if (left.score !== right.score) return left.score - right.score;
+        if (left.selfTick !== right.selfTick) return right.selfTick - left.selfTick;
+        return right.selfIndex - left.selfIndex;
+      });
+      for (const node of list.slice(0, 8)) {
+        scan.nodes.set(`${node.selfTick}:${node.selfIndex}`, node);
+      }
+    }
+  }
+
+  async #issuedChildren(seed: PoolAssignmentSeed, epoch: number): Promise<Map<string, number>> {
+    const rows = await this.#database
+      .select({
+        tick: providerParentStates.tick,
+        index: providerParentStates.index,
+        issuedChildren: providerParentStates.issuedChildren,
+      })
+      .from(providerParentStates)
+      .where(
+        and(
+          eq(providerParentStates.identity, seed.identity),
+          eq(providerParentStates.epoch, epoch),
+        ),
+      );
+    return new Map(rows.map((row) => [`${row.tick}:${row.index}`, row.issuedChildren]));
+  }
+
+  async #parentAnnBytes(
+    state: ProviderState,
+    seed: PoolAssignmentSeed,
+    node: AntTreeNode,
+    anchorTick: number,
+  ): Promise<Uint8Array | null> {
+    if (node.selfTick > anchorTick) return null;
+    const key = `${state.context.epoch}:${seed.identity}:${node.selfTick}:${node.selfIndex}`;
+    const cached = this.#parentAnn.get(key);
+    if (cached) return cached;
+
+    let ann: AntParentAnn;
+    try {
+      ann = await this.#client.parentAnn(node.selfTick, node.selfIndex);
+    } catch (error) {
+      throw new JobSourceUnavailableError(
+        `provider parent ANN is unavailable: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (ann.status !== "ok") return null;
+    if (
+      ann.mode !== "live" ||
+      ann.epoch !== state.context.epoch ||
+      ann.parentTick !== node.selfTick ||
+      ann.parentIndex !== node.selfIndex
+    ) {
+      return null;
+    }
+    if (ann.annBytes !== ANN_BYTES || typeof ann.annHex !== "string") return null;
+    let decoded: Uint8Array;
+    try {
+      decoded = hexToBytes(ann.annHex);
+    } catch {
+      return null;
+    }
+    if (decoded.byteLength !== ANN_BYTES || ann.annHex.length !== ANN_BYTES * 2) return null;
+    if (this.#parentAnn.size > 512) this.#parentAnn.clear();
+    this.#parentAnn.set(key, decoded);
+    return decoded;
+  }
+
+  async #recordParentUse(
+    seed: PoolAssignmentSeed,
+    epoch: number,
+    parent: SelectedParent,
+    now: number,
+  ): Promise<void> {
+    const observedAt = new Date(now);
+    await this.#database
+      .insert(providerParentStates)
+      .values({
+        identity: seed.identity,
+        epoch,
+        tick: parent.tick,
+        index: parent.index,
+        score: parent.score.toString(),
+        shift: parent.shift,
+        depth: parent.depth,
+        childCount: parent.childCount,
+        anchorTick: parent.anchorTick,
+        annSha256: Buffer.from(sha256Hex(parent.ann), "hex"),
+        issuedChildren: 1,
+        observedAt,
+        updatedAt: observedAt,
+      })
+      .onConflictDoUpdate({
+        target: [
+          providerParentStates.identity,
+          providerParentStates.epoch,
+          providerParentStates.tick,
+          providerParentStates.index,
+        ],
+        set: {
+          score: parent.score.toString(),
+          shift: parent.shift,
+          depth: parent.depth,
+          childCount: parent.childCount,
+          anchorTick: parent.anchorTick,
+          annSha256: Buffer.from(sha256Hex(parent.ann), "hex"),
+          issuedChildren: sql`${providerParentStates.issuedChildren} + 1`,
+          observedAt,
+          updatedAt: observedAt,
+        },
+      });
   }
 }
 

@@ -12,6 +12,7 @@ import {
 import { configurationStatus, env, isProduction } from "./config.ts";
 import { db } from "./db/client.ts";
 import { miners, session as sessionTable, user } from "./db/schema.ts";
+import { ledgerRoutes } from "./ledger/routes.ts";
 import { checkReadiness } from "./readiness.ts";
 import { rigRoutes } from "./rigs/routes.ts";
 
@@ -198,6 +199,7 @@ export function createApp(): Hono<AppEnv> {
   });
 
   app.route("/v1", rigRoutes);
+  app.route("/v1", ledgerRoutes);
 
   app.get("/v1/me", async (c) => {
     const session = await resolveSession(c);

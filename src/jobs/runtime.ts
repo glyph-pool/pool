@@ -12,6 +12,7 @@ import {
   type ProviderJobReader,
   type ProviderJobSource,
   type ProviderJobSourceOptions,
+  type ProviderParentPolicy,
 } from "./provider-source.ts";
 import {
   type ProviderSubmissionClient,
@@ -37,8 +38,11 @@ export interface ProviderRuntimeOptions {
   leaseTtlMs?: number;
   algorithmVersion?: string;
   scorerReady?: () => Promise<boolean>;
+  parentPolicy?: ProviderParentPolicy;
   submissionIntervalMs?: number;
   submissionBatchSize?: number;
+  /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
+  uncommittedTimeoutMs?: number;
   onSubmissionError?: (event: { shareId: string; message: string }) => void;
 }
 
@@ -82,6 +86,7 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
       ? { algorithmVersion: options.algorithmVersion }
       : {}),
     ...(options.scorerReady ? { scorerReady: options.scorerReady } : {}),
+    ...(options.parentPolicy ? { parentPolicy: options.parentPolicy } : {}),
   };
   const jobSource = createProviderJobSource(jobSourceOptions);
 
@@ -91,6 +96,9 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.submissionBatchSize !== undefined
       ? { batchSize: options.submissionBatchSize }
+      : {}),
+    ...(options.uncommittedTimeoutMs !== undefined
+      ? { uncommittedTimeoutMs: options.uncommittedTimeoutMs }
       : {}),
     ...(options.onSubmissionError ? { onError: options.onSubmissionError } : {}),
   };

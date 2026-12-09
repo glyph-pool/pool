@@ -133,9 +133,13 @@ working without it. The pool never grants a capability mid-session.
    retryable `SCORER_UNAVAILABLE` and writes **no** share row, so the miner resends the same
    `shareId`. A negative or malformed scorer result is a final pool-stage rejection
    (`SHARE_INVALID`), never a guessed score.
-4. Persist the share and its first pool-stage verdict in one Postgres transaction. bpp9000 scores
-   are error counts, so lower is better: a score above `thresholds.pool` is persisted as a final
-   rejection with `SCORE_ABOVE_THRESHOLD`; equality is eligible.
+4. Apply the depth gate before persisting. bpp9000 scores are error counts (lower better) but shift
+   wins first: a share clears the stage floor when `shift > 0 || score <= thresholds.pool`, its
+   shift must not exceed the provider task `shiftLimit`, and a non-root child must strictly beat its
+   parent re-rated on the child's task data. Missing shift or parent-on-task rating fails closed
+   with a retryable scorer error and writes no share. A failed floor, over-limit shift, or
+   non-improving child is persisted as a final rejection with `SCORE_ABOVE_THRESHOLD`,
+   `SHIFT_ABOVE_LIMIT`, or `PARENT_NOT_BEATEN` respectively.
 5. Send the provisional `stage: "pool"`, `final: false`, `accepted` verdict only when
    `gpp/two-stage-verdict-1` was granted. Without it no provisional verdict is fabricated.
 6. The provider submission path is not part of this slice. Accepted shares remain pending with no
@@ -227,7 +231,10 @@ provider states is defined in [PROVIDER.md](PROVIDER.md).
 | `JOB_UNKNOWN` / `JOB_STALE` / `JOB_EXPIRED` / `JOB_CANCELLED` | no | Job is not usable |
 | `DEADLINE_PASSED` / `NONCE_OUT_OF_RANGE` / `SHARE_INVALID` / `ANCHOR_MISMATCH` | no | Share cannot earn credit |
 | `SHARE_DUPLICATE` | no | A different `shareId` claims the same `(jobId, sha256(solution))` |
-| `SCORE_ABOVE_THRESHOLD` | no | Local pool threshold exceeded (error count too high) |
+| `SCORE_ABOVE_THRESHOLD` | no | Shift-0 error count above the pool threshold |
+| `SHIFT_ABOVE_LIMIT` | no | Child shift exceeds the anchor task-data limit |
+| `PARENT_NOT_BEATEN` | no | Non-root child does not beat its parent on the same task data |
+| `PARENT_RATING_UNAVAILABLE` / `SHIFT_UNAVAILABLE` | no | Scorer could not prove depth acceptance; no submit |
 | `SCORER_UNAVAILABLE` | yes | Scorer down; share was **not** recorded; resend same `shareId` |
 | `PROVIDER_DEGRADED` / `PROVIDER_TIMEOUT` | yes | Provider delayed; existing shares stay pending |
 | `PROVIDER_UNAVAILABLE` | yes | No new work or verdicts; close 4010 if the session cannot be served |

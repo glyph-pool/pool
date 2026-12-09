@@ -4,6 +4,102 @@ import type { JobPayload } from "../protocol/messages.ts";
 import { sha256Hex } from "./hash.ts";
 import type { MiningJob } from "./types.ts";
 
+/** Root parent sentinel: `(tick=0, index=0xFFFFFFFF)` is the only root ref. */
+export const ROOT_PARENT_TICK = 0;
+export const ROOT_PARENT_INDEX = 4_294_967_295;
+/** bpp9000 shift cap (`ADVANCE_THRESHOLD` frames stop at the anchor limit). */
+export const MAX_SHIFT = 168;
+/** First-frame target width; an error count is in `[0, FRAME_WIDTH]`. */
+export const FRAME_WIDTH = 8_760n;
+
+export interface Rating {
+  score: bigint;
+  shift: number;
+}
+
+export function isRootParent(parent: { tick: number; index: number }): boolean {
+  return parent.tick === ROOT_PARENT_TICK && parent.index === ROOT_PARENT_INDEX;
+}
+
+/** Core `Rating::clearsFloor`: any advanced frame clears the frame-0 floor. */
+export function clearsRatingFloor(rating: Rating, threshold: bigint): boolean {
+  return rating.shift > 0 || rating.score <= threshold;
+}
+
+/** Core `Rating::isBetterThan`: higher shift wins; then lower error wins. */
+export function ratingBeatsParent(child: Rating, parent: Rating): boolean {
+  if (child.shift !== parent.shift) return child.shift > parent.shift;
+  return child.score < parent.score;
+}
+
+/**
+ * Deterministic PPLNS weight. The raw error count is lower-is-better, so it is
+ * inverted before it is used as credit; shift scales the weight. Always > 0.
+ */
+export function shareCreditWeight(score: bigint, shift: number): bigint {
+  const error = score < 0n ? 0n : score > FRAME_WIDTH ? FRAME_WIDTH : score;
+  const quality = FRAME_WIDTH - error;
+  const frame = Math.max(shift, 0);
+  return (quality > 0n ? quality : 1n) * BigInt(frame + 1);
+}
+
+export type ShareRatingRejection =
+  | "SHIFT_UNAVAILABLE"
+  | "SHIFT_ABOVE_LIMIT"
+  | "SCORE_ABOVE_THRESHOLD"
+  | "PARENT_RATING_UNAVAILABLE"
+  | "PARENT_NOT_BEATEN";
+
+export interface ShareRatingInput {
+  score: bigint;
+  shift: number | undefined;
+  shiftLimit: number | undefined;
+  threshold: bigint;
+  parent: { score: bigint; shift: number } | undefined;
+  parentIsRoot: boolean;
+  /** Parent shift recorded on the job; a scorer rating must agree with it. */
+  jobParentShift: number;
+}
+
+/**
+ * Local depth gate. Consensus acceptance is: the child clears the frame-0
+ * floor, its shift does not exceed the anchor's shift limit, and a non-root
+ * child strictly beats its parent re-rated on the child's task data. The
+ * recorded parent score is never sufficient, and missing inputs fail closed.
+ */
+export function evaluateShareRating(
+  input: ShareRatingInput,
+): { ok: true } | { ok: false; reason: ShareRatingRejection } {
+  const { shift, shiftLimit } = input;
+  if (shift === undefined || !Number.isInteger(shift) || shift < 0) {
+    return { ok: false, reason: "SHIFT_UNAVAILABLE" };
+  }
+  if (shiftLimit === undefined || !Number.isInteger(shiftLimit) || shiftLimit < 0) {
+    return { ok: false, reason: "SHIFT_UNAVAILABLE" };
+  }
+  if (shift > MAX_SHIFT || shift > shiftLimit) {
+    return { ok: false, reason: "SHIFT_ABOVE_LIMIT" };
+  }
+  if (!clearsRatingFloor({ score: input.score, shift }, input.threshold)) {
+    return { ok: false, reason: "SCORE_ABOVE_THRESHOLD" };
+  }
+  if (input.parentIsRoot) return { ok: true };
+
+  const parent = input.parent;
+  if (parent === undefined || !Number.isInteger(parent.shift) || parent.shift < 0) {
+    return { ok: false, reason: "PARENT_RATING_UNAVAILABLE" };
+  }
+  if (parent.shift !== input.jobParentShift) {
+    // The scorer must rate the exact parent carried by the job. A disagreement
+    // is a scorer/job binding failure, not a share outcome.
+    return { ok: false, reason: "PARENT_RATING_UNAVAILABLE" };
+  }
+  if (!ratingBeatsParent({ score: input.score, shift }, parent)) {
+    return { ok: false, reason: "PARENT_NOT_BEATEN" };
+  }
+  return { ok: true };
+}
+
 /** Canonical payload hash used to detect a conflicting re-issue of a jobId. */
 export function jobPayloadHash(job: MiningJob): string {
   return sha256Hex(encodeMessagePack(miningJobToPayload(job)));
@@ -21,6 +117,7 @@ export function miningJobToPayload(job: MiningJob): JobPayload {
       tick: job.parent.tick,
       index: job.parent.index,
       score: job.parent.score.toString(),
+      shift: job.parent.shift,
       ann: job.parent.ann,
     },
     task: {
@@ -51,6 +148,8 @@ export function miningJobFromPayload(payload: JobPayload): MiningJob {
       tick: payload.parent.tick,
       index: payload.parent.index,
       score: BigInt(payload.parent.score),
+      // Legacy jobs predate the field; a missing shift is the root's 0.
+      shift: payload.parent.shift ?? 0,
       ann: payload.parent.ann,
     },
     task: {
@@ -94,5 +193,16 @@ export function assertServableJob(job: MiningJob): void {
   }
   if (job.thresholds.pool <= 0n || job.thresholds.network <= 0n) {
     throw new Error(`job ${job.jobId} thresholds must be positive`);
+  }
+  if (!Number.isInteger(job.parent.shift) || job.parent.shift < 0 || job.parent.shift > MAX_SHIFT) {
+    throw new Error(`job ${job.jobId} parent shift must be in 0..${MAX_SHIFT}`);
+  }
+  if (job.parent.tick === ROOT_PARENT_TICK) {
+    if (job.parent.index !== ROOT_PARENT_INDEX) {
+      throw new Error(`job ${job.jobId} uses a non-root tick-0 parent reference`);
+    }
+    if (job.parent.shift !== 0) {
+      throw new Error(`job ${job.jobId} root parent shift must be 0`);
+    }
   }
 }

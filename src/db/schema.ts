@@ -119,5 +119,6 @@ export type Verification = typeof verification.$inferSelect;
 export type Miner = typeof miners.$inferSelect;
 
 export * from "../jobs/schema.ts";
+export * from "../ledger/schema.ts";
 export * from "../mining/schema.ts";
 export * from "../rigs/schema.ts";

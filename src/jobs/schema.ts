@@ -70,6 +70,14 @@ export const providerJobIdentities = pgTable(
     anchorTick: bigint("anchor_tick", { mode: "number" }).notNull(),
     /** Provider error-count maximum carried in the job; lower scores are better. */
     poolThreshold: numeric("pool_threshold", { precision: 78, scale: 0 }).notNull(),
+    /** Selected parent reference; null only for legacy rows. */
+    parentTick: bigint("parent_tick", { mode: "number" }),
+    parentIndex: bigint("parent_index", { mode: "number" }),
+    parentShift: integer("parent_shift"),
+    parentDepth: integer("parent_depth"),
+    /** Provider task-data shift limit for the job's anchor. */
+    taskShiftLimit: integer("task_shift_limit"),
+    parentAnnSha256: bytea("parent_ann_sha256"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -85,8 +93,8 @@ export const providerJobIdentities = pgTable(
  * survives restarts; `idempotencyKey` is derived from the immutable submission
  * payload and `solutionHash` is unique, so a retry can never create a second
  * provider submission for the same solution. `state` is one of `pending`,
- * `submitting`, `awaiting_verdict`, `accepted`, `rejected`, `duplicate`,
- * `stale`, `failed`, or `blocked`.
+ * `submitting`, `awaiting_verdict`, `accepted_uncommitted`, `accepted`,
+ * `rejected`, `duplicate`, `stale`, `failed`, `blocked`, or `final_conflict`.
  */
 export const providerSubmissions = pgTable(
   "provider_submissions",
@@ -124,3 +132,41 @@ export const providerSubmissions = pgTable(
 export type ProviderIdentityLeaseRow = typeof providerIdentityLeases.$inferSelect;
 export type ProviderJobIdentityRow = typeof providerJobIdentities.$inferSelect;
 export type ProviderSubmissionRow = typeof providerSubmissions.$inferSelect;
+
+/**
+ * Observed provider tree node state and this pool's own child issuance.
+ *
+ * The provider tree is authoritative; this table only persists what the pool
+ * selected and how many jobs it issued from that parent. A parent is skipped
+ * once `max(provider childCount, issuedChildren)` reaches the pool's breadth
+ * cap, which keeps one frontier node from consuming the shared epoch budget.
+ */
+export const providerParentStates = pgTable(
+  "provider_parent_states",
+  {
+    identity: text("identity").notNull(),
+    epoch: integer("epoch").notNull(),
+    tick: bigint("tick", { mode: "number" }).notNull(),
+    index: bigint("index", { mode: "number" }).notNull(),
+    score: numeric("score", { precision: 78, scale: 0 }),
+    shift: integer("shift"),
+    depth: integer("depth"),
+    childCount: integer("child_count"),
+    anchorTick: bigint("anchor_tick", { mode: "number" }),
+    annSha256: bytea("ann_sha256"),
+    /** Jobs this pool issued from the parent in this epoch. */
+    issuedChildren: integer("issued_children").notNull().default(0),
+    observedAt: timestamp("observed_at", { withTimezone: true }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.identity, table.epoch, table.tick, table.index] }),
+    index("provider_parent_states_identity_epoch_shift_idx").on(
+      table.identity,
+      table.epoch,
+      table.shift,
+    ),
+  ],
+);
+
+export type ProviderParentStateRow = typeof providerParentStates.$inferSelect;

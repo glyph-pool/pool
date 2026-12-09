@@ -185,8 +185,9 @@ Indexes: `(status, opened_at)`; unique `epoch_index` supports lookup and close l
 | `seed` | bytea not null | 32-byte computor identity public key (bpp9000 ant); not a random seed |
 | `parent_tick` | bigint not null | |
 | `parent_index` | integer not null | |
-| `parent_score` | numeric(78,0) not null | |
-| `parent_ann` | bytea not null | 1–4096 opaque bytes; never logged or hex-encoded |
+| `parent_score` | numeric(78,0) not null | Recorded parent error count; advisory only |
+| `parent_shift` | integer not null default 0 | Parent achieved shift; 0 for root/legacy |
+| `parent_ann` | bytea not null | Canonical 34,816-byte provider ANN; never logged or hex-encoded |
 | `ann_sha256` | bytea not null | Hash of `parent_ann` |
 | `ann_size` | integer not null | Bytes |
 | `task_id` | text not null | |
@@ -223,7 +224,10 @@ Constraints: unique `(epoch_id, job_seq)`; unique GPP/1 `id`; check `deadline_at
 | `solution` | bytea null | Full 32-byte Qubic nonce for bpp9000; required while unresolved |
 | `solution_ref` | text null | R2 object key after archival |
 | `solution_hash` | bytea not null | SHA-256 of the exact solution bytes |
-| `score` | numeric(78,0) null | Scorer result; null only when the scorer returned no score |
+| `score` | numeric(78,0) null | Scorer error count; null only when the scorer returned no score |
+| `shift` | integer null | Child shifted frames used for acceptance and credit |
+| `parent_score` | numeric(78,0) null | Parent re-rated on this share's task data |
+| `parent_shift` | integer null | Parent shift used for that re-rating |
 | `status` | text not null | `scorer_rejected`, `submitted`, `accepted`, `rejected`, `submit_failed`, `void` |
 | `received_at` | timestamptz not null | Frame receipt time |
 | `scored_at`, `submitted_at`, `resolved_at` | timestamptz null | |
@@ -263,6 +267,7 @@ is retained for audit. Database disk encryption and R2 encryption at rest are ma
 | `share_id` | uuid not null FK → shares | |
 | `revision` | integer not null default 1 | Provider may revise |
 | `verdict` | text not null | `accepted`, `rejected`, `orphaned`, `stale` |
+| `shift` | integer null | Shift of the verdict it qualifies |
 | `reason_code` | text null | Provider code, sanitized |
 | `provider_solution_id` | text null | |
 | `attestation_id` | text null | |
@@ -283,7 +288,7 @@ append-only; the latest revision is authoritative. A revision change writes an a
 | `share_id` | uuid null FK → shares | Set for share credits |
 | `adjusts_share_id` | uuid null FK → shares | Set for late-verdict adjustments |
 | `verdict_id` | uuid null FK → verdicts | Verdict that justified the credit |
-| `weight` | numeric(78,0) not null | GPP/1 per-share credit score, used as the PPLNS weight; **not currency** |
+| `weight` | numeric(78,0) not null | PPLNS weight `max(8760 - min(error, 8760), 1) * (shift + 1)`; **not currency** |
 | `status` | text not null | `pending`, `final`, `void` |
 | `created_at`, `finalized_at` | timestamptz null | |
 

@@ -17,7 +17,13 @@ export interface MiningJob {
   anchor: { tick: number; digest: Uint8Array };
   /** bpp9000 ant computor identity public key (32 bytes), not a random seed. */
   seed: Uint8Array;
-  parent: { tick: number; index: number; score: bigint; ann: Uint8Array };
+  /**
+   * Parent node. `score` is the parent's recorded error count and is advisory
+   * only: acceptance compares the child against the parent re-rated on the
+   * child's task data. `shift` is the parent's achieved shift (0 for the
+   * virtual root and for legacy jobs that predate the field).
+   */
+  parent: { tick: number; index: number; score: bigint; shift: number; ann: Uint8Array };
   task: {
     topologyHash: Uint8Array;
     dataHash: Uint8Array;
@@ -47,6 +53,12 @@ export interface JobSnapshot {
    * alongside `job.seed` (identity public key).
    */
   epochMiningSeed?: Uint8Array;
+  /**
+   * Provider task-data shift limit, verified against the anchor. Local
+   * acceptance rejects any child whose shift exceeds it. `undefined` means the
+   * provider limit is not known and no share for this snapshot may be accepted.
+   */
+  shiftLimit?: number;
 }
 
 /**
@@ -67,11 +79,18 @@ export class JobSourceUnavailableError extends Error {
 export interface ShareScore {
   /**
    * Pool re-score: an unsigned bpp9000 error count where lower is better.
-   * A share is eligible when `score <= job.thresholds.pool`; ranking is
-   * ascending by score.
+   * Eligibility is `shift > 0 || score <= job.thresholds.pool`, never a bare
+   * `score <= threshold` comparison. Ranking is higher shift, then lower score.
    */
   score: bigint;
+  /** Advanced frames reached by the child. Required for local acceptance. */
   shift?: number;
+  /**
+   * The parent network's rating on the child's task data, before mutation.
+   * Required for non-root children; the recorded `job.parent.score` is not a
+   * substitute. When absent, acceptance fails closed.
+   */
+  parent?: { score: bigint; shift: number };
   ranking?: Uint8Array;
 }
 
@@ -83,6 +102,11 @@ export interface ShareScoringInput {
   solution: Uint8Array;
   /** 32-byte epoch mining seed from the verified glyph-task-v1 artifact. */
   epochMiningSeed?: Uint8Array;
+  /**
+   * Provider task-data shift limit for the job anchor. Required to reject a
+   * child above the provider limit; absent means acceptance must fail closed.
+   */
+  shiftLimit?: number;
 }
 
 // The scorer receives `job.seed`, which is the 32-byte computor identity

@@ -39,7 +39,13 @@ import type {
 } from "../protocol/messages.ts";
 import { authenticateRigToken, type RigIdentity } from "../rigs/index.ts";
 import { bytesToHex, sha256, sha256Hex } from "./hash.ts";
-import { assertServableJob, miningJobToPayload } from "./job.ts";
+import {
+  assertServableJob,
+  evaluateShareRating,
+  isRootParent,
+  MAX_SHIFT,
+  miningJobToPayload,
+} from "./job.ts";
 import { type ResumeClientBinding, ResumeTokenStore } from "./resume.ts";
 import {
   type MiningStore,
@@ -96,6 +102,8 @@ interface SessionState {
   epoch: EpochState | null;
   difficulty: MiningDifficulty | null;
   epochMiningSeed: Uint8Array | null;
+  /** Provider task-data shift limit for the current snapshot. */
+  shiftLimit: number | null;
   currentJobId: string | null;
   pendingShares: Set<string>;
   lastSeenAt: number;
@@ -147,6 +155,7 @@ function createState(now: () => number): SessionState {
     epoch: null,
     difficulty: null,
     epochMiningSeed: null,
+    shiftLimit: null,
     currentJobId: null,
     pendingShares: new Set<string>(),
     lastSeenAt: now(),
@@ -340,6 +349,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       duplicate,
       ...(stored.reasonCode === null ? {} : { reasonCode: stored.reasonCode }),
       ...(stored.score === null ? {} : { score: stored.score.toString() }),
+      ...(stored.shift === null ? {} : { shift: stored.shift }),
       ...(stored.credit === null ? {} : { credit: stored.credit.toString() }),
       ...(stored.providerStatus === null && stored.providerReference === null
         ? {}
@@ -377,6 +387,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         acceptedShares: credit.acceptedShares,
         creditedScore: credit.creditedScore.toString(),
         pendingScore: credit.pendingScore.toString(),
+        ...(credit.creditedShift > 0 ? { creditedShift: credit.creditedShift } : {}),
         unit: "score",
       });
     } catch (error) {
@@ -420,9 +431,34 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
     state.epochMiningSeed = snapshot.epochMiningSeed ?? null;
+    if (snapshot.shiftLimit !== undefined) {
+      if (
+        !Number.isInteger(snapshot.shiftLimit) ||
+        snapshot.shiftLimit < 0 ||
+        snapshot.shiftLimit > MAX_SHIFT
+      ) {
+        logError("gpp_shift_limit_invalid", {
+          sessionId: state.sessionId,
+          shiftLimit: snapshot.shiftLimit,
+        });
+        sendError(state, "PROVIDER_UNAVAILABLE", "provider shift limit is malformed", {
+          retryAfterMs: 5_000,
+        });
+        return;
+      }
+      state.shiftLimit = snapshot.shiftLimit;
+    } else {
+      state.shiftLimit = null;
+    }
 
     if (snapshot.job) {
       const job = snapshot.job;
+      if (state.shiftLimit === null) {
+        sendError(state, "PROVIDER_UNAVAILABLE", "provider task shift limit is unavailable", {
+          retryAfterMs: 5_000,
+        });
+        return;
+      }
       if (!snapshot.epoch || job.epoch !== snapshot.epoch.epoch) {
         logError("gpp_job_epoch_mismatch", {
           sessionId: state.sessionId,
@@ -854,17 +890,27 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
 
     let score: bigint;
+    let shift: number | undefined;
+    let parentRating: { score: bigint; shift: number } | undefined;
     try {
       const result = await scorer.scoreShare({
         job,
         nonce,
         solution: payload.solution,
         ...(state.epochMiningSeed === null ? {} : { epochMiningSeed: state.epochMiningSeed }),
+        ...(state.shiftLimit === null ? {} : { shiftLimit: state.shiftLimit }),
       });
       if (result.score < 0n) {
         throw new ShareInvalidError("scorer returned a negative score");
       }
       score = result.score;
+      shift = result.shift;
+      if (result.parent !== undefined) {
+        if (result.parent.score < 0n) {
+          throw new ShareInvalidError("scorer returned a negative parent score");
+        }
+        parentRating = result.parent;
+      }
     } catch (error) {
       if (error instanceof ScorerUnavailableError) {
         sendError(
@@ -889,14 +935,46 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       throw error;
     }
 
-    // bpp9000 scores are error counts: lower is better, and a solution is
-    // eligible when its error count is at most the pool threshold.
-    if (score > job.thresholds.pool) {
+    // Local depth gate. A shift-only result above the frame-0 threshold is
+    // valid; a non-root child must strictly beat its parent re-rated on this
+    // task data. Missing scorer inputs are a scorer failure, not a verdict.
+    if (shift === undefined) {
+      sendError(state, "SCORER_UNAVAILABLE", "scorer did not report a shift", {
+        ref: envelope.id,
+        retryAfterMs: 5_000,
+      });
+      return;
+    }
+    const evaluation = evaluateShareRating({
+      score,
+      shift,
+      shiftLimit: state.shiftLimit ?? undefined,
+      threshold: job.thresholds.pool,
+      parent: parentRating,
+      parentIsRoot: isRootParent(job.parent),
+      jobParentShift: job.parent.shift,
+    });
+    if (!evaluation.ok) {
+      if (
+        evaluation.reason === "SHIFT_UNAVAILABLE" ||
+        evaluation.reason === "PARENT_RATING_UNAVAILABLE"
+      ) {
+        sendError(
+          state,
+          "SCORER_UNAVAILABLE",
+          `scorer cannot prove depth acceptance (${evaluation.reason})`,
+          { ref: envelope.id, retryAfterMs: 5_000 },
+        );
+        return;
+      }
       await recordAndSendVerdict(state, payload, nonce, {
         status: "rejected",
         final: true,
-        reasonCode: "SCORE_ABOVE_THRESHOLD",
+        reasonCode: evaluation.reason,
         score,
+        shift,
+        ...(parentRating === undefined ? {} : { parentScore: parentRating.score }),
+        ...(parentRating === undefined ? {} : { parentShift: parentRating.shift }),
       });
       return;
     }
@@ -905,6 +983,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       status: "accepted",
       final: false,
       score,
+      shift,
+      ...(parentRating === undefined ? {} : { parentScore: parentRating.score }),
+      ...(parentRating === undefined ? {} : { parentShift: parentRating.shift }),
     });
     if (outcome.kind === "solution_conflict") {
       sendVerdictPayload(state, {

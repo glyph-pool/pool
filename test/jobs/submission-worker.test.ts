@@ -7,11 +7,13 @@ import { createProviderJobSource } from "../../src/jobs/provider-source.ts";
 import {
   providerIdentityLeases,
   providerJobIdentities,
+  providerParentStates,
   providerSubmissions,
 } from "../../src/jobs/schema.ts";
 import { ProviderSubmissionWorker } from "../../src/jobs/submission-worker.ts";
 import { taskArtifactStore } from "../../src/mining/artifacts.ts";
 import { bytesToHex } from "../../src/mining/hash.ts";
+import { shareCreditWeight } from "../../src/mining/job.ts";
 import { jobs, shares, taskArtifacts, verdicts } from "../../src/mining/schema.ts";
 import { miningStore } from "../../src/mining/store.ts";
 import type { MiningJob } from "../../src/mining/types.ts";
@@ -19,9 +21,12 @@ import { createProviderClient } from "../../src/provider/index.ts";
 import { TOKEN } from "../provider/fixtures.ts";
 import {
   defaultAcceptedReply,
+  defaultLookupReply,
   type FixtureProvider,
   setAnchor,
   startFixtureProvider,
+  TEST_IDENTITY,
+  TEST_SPECTRUM_DIGEST,
 } from "./support.ts";
 
 const providers: FixtureProvider[] = [];
@@ -30,6 +35,18 @@ const artifactHashes = new Set<string>();
 
 async function cleanup(): Promise<void> {
   for (const userId of userIds.splice(0)) {
+    const leases = await db
+      .select({ identity: providerIdentityLeases.identity })
+      .from(providerIdentityLeases)
+      .where(eq(providerIdentityLeases.userId, userId));
+    if (leases.length > 0) {
+      await db.delete(providerParentStates).where(
+        inArray(
+          providerParentStates.identity,
+          leases.map((lease) => lease.identity),
+        ),
+      );
+    }
     await db.execute(
       sql`delete from shares where job_id in (select id from jobs where user_id = ${userId})`,
     );
@@ -106,7 +123,15 @@ function solution(first = 1): Uint8Array {
 async function recordAccepted(
   userId: string,
   jobId: string,
-  options: { solution: Uint8Array; nonce: bigint; score: bigint; receivedAt: Date },
+  options: {
+    solution: Uint8Array;
+    nonce: bigint;
+    score: bigint;
+    shift?: number;
+    parentScore?: bigint;
+    parentShift?: number;
+    receivedAt: Date;
+  },
 ): Promise<string> {
   const share = await miningStore.recordShare({
     userId,
@@ -115,7 +140,14 @@ async function recordAccepted(
     nonce: options.nonce,
     solution: options.solution,
     receivedAt: options.receivedAt,
-    verdict: { status: "accepted", final: false, score: options.score },
+    verdict: {
+      status: "accepted",
+      final: false,
+      score: options.score,
+      shift: options.shift ?? 0,
+      ...(options.parentScore === undefined ? {} : { parentScore: options.parentScore }),
+      ...(options.parentShift === undefined ? {} : { parentShift: options.parentShift }),
+    },
   });
   return share.id;
 }
@@ -185,7 +217,7 @@ describe("ProviderSubmissionWorker", () => {
     expect(providerVerdict).toMatchObject({
       status: "accepted",
       final: true,
-      credit: "4000",
+      credit: shareCreditWeight(4_100n, 0).toString(),
       providerReference: `ant-${bytesToHex(bytes).slice(0, 16)}`,
     });
 
@@ -482,5 +514,120 @@ describe("ProviderSubmissionWorker", () => {
     const share = await shareRow(shareId);
     expect(share?.final).toBe(true);
     expect(share?.status).toBe("stale");
+  });
+
+  it("holds provider acceptance as accepted_uncommitted until onchain, then credits", async () => {
+    clock = 18_000_000;
+    const { provider, userId, job, worker } = await setup();
+    provider.lookupReply = (dedupIds) => ({
+      status: 200,
+      body: {
+        count: dedupIds.length,
+        solutions: dedupIds.map((dedupId) => ({
+          dedupId,
+          epoch: 243,
+          identity: TEST_IDENTITY,
+          source: "ant-direct",
+          seed: TEST_SPECTRUM_DIGEST,
+          nonce: "0".repeat(64),
+          status: "scored",
+          stagedAt: "2026-12-09T14:14:41.653524Z",
+          onchain: null,
+          computedScore: 4_100,
+        })),
+      },
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 9n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    expect(provider.submissions).toHaveLength(1);
+    expect((await submissionRow(shareId))?.state).toBe("accepted_uncommitted");
+    expect((await shareRow(shareId))?.final).toBe(false);
+    expect(await shareVerdicts(shareId)).toHaveLength(1);
+
+    provider.lookupReply = defaultLookupReply;
+    clock += 2_000;
+    await worker.runOnce();
+    const share = await shareRow(shareId);
+    expect(share?.final).toBe(true);
+    expect(share?.status).toBe("accepted");
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict).toMatchObject({
+      status: "accepted",
+      final: true,
+      credit: shareCreditWeight(4_100n, 0).toString(),
+    });
+    expect((await submissionRow(shareId))?.state).toBe("accepted");
+    expect(provider.submissions).toHaveLength(1);
+  });
+
+  it("turns a retraction before onchain into a final rejection with no credit", async () => {
+    clock = 19_000_000;
+    const { provider, userId, job, worker } = await setup();
+    provider.submitReply = defaultAcceptedReply;
+    provider.lookupReply = (dedupIds) => ({
+      status: 200,
+      body: {
+        count: dedupIds.length,
+        solutions: dedupIds.map((dedupId) => ({
+          dedupId,
+          epoch: 243,
+          identity: TEST_IDENTITY,
+          source: "ant-direct",
+          seed: TEST_SPECTRUM_DIGEST,
+          nonce: "0".repeat(64),
+          status: "rejected",
+          stagedAt: "2026-12-09T14:14:41.653524Z",
+          onchain: null,
+          rejectReason: "parent_gone",
+        })),
+      },
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 10n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    const share = await shareRow(shareId);
+    expect(share?.final).toBe(true);
+    expect(share?.status).toBe("rejected");
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict).toMatchObject({ status: "rejected", credit: null });
+    expect((await submissionRow(shareId))?.state).toBe("rejected");
+  });
+
+  it("submits a shifted share above the frame-0 threshold and credits by weight", async () => {
+    clock = 20_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 11n,
+      score: 5_000n, // above the 4350 frame-0 threshold, valid at shift > 0
+      shift: 3,
+      receivedAt: new Date(clock),
+    });
+
+    const summary = await worker.runOnce();
+    expect(summary.submitted).toBe(1);
+    expect(provider.submissions).toHaveLength(1);
+    const share = await shareRow(shareId);
+    expect(share?.final).toBe(true);
+    expect(share?.status).toBe("accepted");
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3).toString());
   });
 });

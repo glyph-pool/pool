@@ -29,8 +29,13 @@ export type GppErrorCode =
   | "ARTIFACT_MISSING"
   | "ARTIFACT_HASH_MISMATCH"
   | "SCORE_ABOVE_THRESHOLD"
+  | "SHIFT_UNAVAILABLE"
+  | "SHIFT_ABOVE_LIMIT"
+  | "PARENT_RATING_UNAVAILABLE"
+  | "PARENT_NOT_BEATEN"
   | "PROVIDER_REJECTED"
   | "PROVIDER_STALE"
+  | "PROVIDER_UNCOMMITTED"
   | "PROVIDER_UNAVAILABLE"
   | "PROVIDER_DEGRADED"
   | "PROVIDER_TIMEOUT"
@@ -76,8 +81,13 @@ export const ERROR_META: Readonly<Record<GppErrorCode, ErrorMeta>> = {
   ARTIFACT_MISSING: { retryable: false },
   ARTIFACT_HASH_MISMATCH: { retryable: false },
   SCORE_ABOVE_THRESHOLD: { retryable: false },
+  SHIFT_UNAVAILABLE: { retryable: false },
+  SHIFT_ABOVE_LIMIT: { retryable: false },
+  PARENT_RATING_UNAVAILABLE: { retryable: false },
+  PARENT_NOT_BEATEN: { retryable: false },
   PROVIDER_REJECTED: { retryable: false },
   PROVIDER_STALE: { retryable: false },
+  PROVIDER_UNCOMMITTED: { retryable: false },
   PROVIDER_UNAVAILABLE: { retryable: true },
   PROVIDER_DEGRADED: { retryable: true },
   PROVIDER_TIMEOUT: { retryable: true },

@@ -1,290 +1,238 @@
-# Payouts, ledger and reconciliation
+# Payouts, ledger and settlement
 
-Status: scaffold. This is the accounting contract for `src/ledger` and `src/payouts`; no payout code
-is implemented. All amounts are integers in the smallest indivisible unit. Floating point is never
-used.
+Status: implemented in `src/ledger` for accounting modes, confirmed-share credits, external revenue
+settlement, deterministic distribution and withdrawal requests. There is no automated transfer: the
+Qubic provider API exposes no earnings, transfer or withdrawal endpoint. All amounts are integers in
+queue units (`QU`); floating point is never used.
 
-## 1. Accounting model
+## 1. Custody boundary
 
-PPLNS needs the epoch's provider-confirmed revenue, which is only known at close. Therefore:
+The provider is an identity/hosting/submission service, not a payment processor. It owns seeds,
+hosting, solution validation, on-chain deposits/commits and computor revenue. The pool has no
+provider withdrawal API and no custody of provider balances.
 
-- **Share verdicts create score weights, not currency.** An accepted share inserts one `credits` row
-  whose `weight` is a positive integer. This is the miner's contribution to the PPLNS window.
-- **Currency exists only in the double-entry ledger.** Revenue recognition and distribution postings
-  happen at epoch close. There is no per-share currency credit.
-- Miner-facing "pending" values are derived from weights and the current epoch estimate; they are
-  never presented as a final balance.
+Consequences, enforced by the implementation:
 
-Chart of accounts (all integer units, one currency per transaction):
+- **Revenue is never inferred.** Neither a provider balance nor a balance delta is revenue. Balance
+  deltas mix 1,000,000 QU solution deposits, refunds, top-ups and withdrawals. Revenue exists only
+  after an operator imports an out-of-band settlement statement with a source and reference.
+- `GET /v1/ant/balance/{identity}` is a spectrum/deposit balance, not an earnings statement. The
+  ledger records an external claim (`asset:provider-receivable`) only for imported statement amounts.
+- A payout marked `paid` records an external transfer reference supplied by an operator. The pool
+  cannot call a provider transfer endpoint, so it never invents a transaction hash and cannot mark a
+  payout paid without a reference.
+- The signer/KMS that performs the actual transfer is outside this service. This repository stores
+  the request, the two-party state transitions and the external reference; it never holds a payout
+  private key.
+
+## 2. Chart of accounts and postings
+
+Every amount is a non-negative integer stored as `numeric(38,0)` (weights as `numeric(78,0)`) and
+handled as `bigint` in code. Balances are derived from entries, never stored in a mutable column.
 
 | Account | Normal side | Meaning |
 | --- | --- | --- |
-| `asset:provider-balance` | debit | Pool funds held at the provider |
-| `income:epoch:<epochId>` | credit | Provider-confirmed revenue for the epoch, zeroed at distribution |
-| `liability:miner:<minerId>:payable` | credit | Closed, owed to a miner |
-| `liability:payout:<payoutId>` | credit | Amounts in a signed/in-flight payout batch |
-| `income:fee` | credit | Pool fee revenue |
-| `equity:treasury` | credit | Retained pool funds and unallocated amounts |
-| `expense:provider-fees` | debit | Provider fees, when itemized by the provider |
-| `asset:payout-in-transit` | debit | Signed but not yet confirmed payout batches |
+| `asset:provider-receivable` | debit | Externally settled revenue claim; extinguished by confirmed payouts |
+| `income:epoch:<revenueEpoch>` | credit | Imported revenue recognized for one revenue epoch |
+| `income:fee` | credit | Pool fee withheld from revenue |
+| `liability:miner:<userId>:payable` | credit | Distributed, withdrawable miner balance |
+| `liability:payout:<payoutId>` | credit | Funds reserved for one withdrawal request |
+| `equity:treasury` | credit | Unallocated revenue (no eligible weight/unmapped identity) |
 
 Posting flows:
 
-1. **Revenue recognition** (when the provider confirms epoch earnings `R`):
-   debit `asset:provider-balance` `R`, credit `income:epoch:<id>` `R`.
-2. **Distribution** (at close, after PPLNS):
-   debit `income:epoch:<id>` `R`, credit `liability:miner:<id>:payable` for each `P_i`, credit
-   `income:fee` for the fee, and credit `equity:treasury` for any unallocated remainder. The fee is
-   part of `R`; the sum of all credits equals `R`.
-3. **Payout signing**: debit each miner payable `P_i`, credit `liability:payout:<id>` `P_i`; or keep
-   the payable until confirmation and only move the batch into clearing when signed. Either way the
-   batch total equals the sum of items and the clearing account nets to zero on confirmation.
-4. **Payout confirmation**: debit `liability:payout:<id>`, credit `asset:provider-balance`.
-5. **Failure/reversal**: the exact reverse of the signing transaction; the amount returns to
-   `liability:miner:<id>:payable`. A confirmed on-chain payout is never reversed by editing a row;
-   a new adjustment is posted.
+1. **Revenue recognition** (`kind = revenue`): debit `asset:provider-receivable`, credit
+   `income:epoch:<e>` by the imported statement amount. One transaction per imported line.
+2. **Distribution** (`kind = distribution`): debit `income:epoch:<e>` by total imported gross; credit
+   each miner's payable, `income:fee` and `equity:treasury`. Credits equal the gross exactly.
+3. **Payout reserve** (`kind = payout_reserve`): debit the miner payable, credit
+   `liability:payout:<id>`.
+4. **Payout release** (`kind = payout_release`): exact reverse of the reserve on cancellation.
+5. **Payout paid** (`kind = payout_paid`): debit `liability:payout:<id>`, credit
+   `asset:provider-receivable`, after an external transfer reference is recorded.
 
-Provider fees are either already netted out of `R` (preferred, if the provider reports distributable
-revenue) or itemized as `expense:provider-fees` with a corresponding credit. The choice is fixed per
-epoch in `epochs.config` and must match the receipt.
+Every transaction is written through `postTransaction`/`postTransactionTx`:
 
-## 2. PPLNS definition
+- at least two lines; exactly one positive side per line; `Σ debit = Σ credit > 0`;
+- integer-only amounts, one currency (`QU`);
+- a unique `idempotency_key` plus a canonical request hash: the same key and request returns the
+  stored transaction, the same key with different content is a conflict;
+- append-only: corrections are new `adjustment`/`reversal` transactions referencing the original,
+  never updates or deletes of entries;
+- a liability may not go negative and an asset may not go negative in its normal direction. A payout
+  therefore cannot exceed the miner's payable, and marking paid cannot exceed recognized revenue.
+  Per-account advisory locks make this guard correct under concurrent postings.
 
-For epoch `e`:
+`ledgerIntegrity()` independently re-checks every transaction's stored total against both sides of
+its entries; `GET /v1/admin/accounting/integrity` exposes it.
 
-- `W_e` is the PPLNS window: the last `N` accepted share credits in provider receipt order,
-  constrained to at most `K` epochs (`windowEpochs`). Both `N` and `K` are snapshotted into
-  `epochs.config` when the epoch opens; a config change applies to the next epoch.
-- `w_s` is the weight of share `s`: the scorer's integer score when the share was accepted by the
-  provider. If the local scorer produced no score for a provider-accepted share, the job difficulty
-  is used and an audit event records the fallback.
-- A share contributes to `W_e` only if its provider verdict at close is `accepted`. Rejected,
-  orphaned, stale or unresolved shares contribute zero.
-- `W_i = Σ_{s ∈ W_e, miner(s)=i} w_s` is the miner's weight, and `W = Σ_i W_i`.
-- `R_e` is the provider-confirmed distributable revenue for the epoch, excluding provider fees.
-- `f` is the pool fee in basis points, snapshotted at epoch open. `fee = floor(R_e · f / 10 000)`
-  and `D_e = R_e − fee`.
+## 3. Accounting modes
 
-If `W = 0`, no distribution occurs: `R_e` is posted to `equity:treasury` and the epoch closes with
-an audit event. If `R_e ≤ 0`, no payout is created and the variance is investigated.
+`account_modes` stores one row per subject (`user` or `rig`) with mode `solo` or `pplns`. A rig row
+overrides the owning user's row; absent rows default to `pplns`. The mode is snapshotted on each
+share credit, so later mode changes do not rewrite history.
 
-Raw payout:
+**Solo.** Revenue is per provider identity. The operator must create an explicit
+`identity_bindings` row (`identity -> userId`, optional rig) and set the bound subject to `solo`. A
+solo identity's imported revenue is paid to that subject only. An unbound identity has no solo owner;
+its revenue joins the PPLNS pool instead. Solo binding is never inferred from provider assignments or
+leases.
 
-$$
-P_i^{raw} = \frac{D_e \cdot W_i}{W}
-$$
+**PPLNS.** Revenue is pooled across confirmed work for the epoch and split by frozen weights.
+`ledger_epoch_windows` stores `work_epoch`, `revenue_epoch`, `window_epochs` and the fee snapshot. The
+revenue epoch must be later than the work epoch: revenue is paid one epoch after the work that
+qualified the identity, so the mapping is explicit and never guessed. A window covers the last
+`windowEpochs` work epochs ending at `work_epoch`.
 
-Base and remainder:
+## 4. Confirmed share credit
 
-$$
-P_i^{base} = \left\lfloor \frac{D_e \cdot W_i}{W} \right\rfloor, \qquad
-r_i = (D_e \cdot W_i) \bmod W
-$$
+A `share_credits` row is the only way a share acquires a PPLNS weight. It exists only when all of the
+following hold:
 
-Let `Δ = D_e − Σ_i P_i^base`. Sort miners by descending `r_i`, then ascending miner UUID as a
-deterministic tie-break, and add one unit to the first `Δ` miners. Then:
+1. the share has a provider-final `accepted` verdict (`verdicts.stage = provider`, `status =
+   accepted`, `final = true`);
+2. the work epoch matches the requested epoch;
+3. the caller supplies explicit evidence:
+   - `evidence = 'onchain'`: every credited share carries `onchainTick` and `onchainIndex` proof; or
+   - `evidence = 'epoch_close'`: an explicit reconciliation reference covering the epoch's final
+     share set.
 
-$$
-\sum_i P_i = D_e
-$$
+Pending, retracted, rejected and unresolved shares are not selectable. Provider acceptance without
+an on-chain commit is provisional; the epoch-close path is an operator reconciliation, not an
+inference. One `share_id` can be credited once (unique constraint), and the batch idempotency key plus
+the confirmed share-set hash prevent replay with a changed set.
 
-exactly, in integer units, with no dust and no floating-point rounding. The deterministic order is
-part of the published payout snapshot so anyone can recompute it.
+Weight is the published, versioned transform `bpp9000_quality_v1` (the bpp9000 score is an error
+count, lower better):
 
-Minimum payout `m` (config): items with `P_i < m` are not included in the signed batch. Their amount
-stays in `liability:miner:<id>:payable` and rolls into a later batch. Amounts are never forfeited or
-moved to the treasury because they are small.
+```
+quality = max(8760 - providerScore, 1)        // 8760 = full frame error count
+weight  = quality * (providerShift + 1)       // shift in [0, 168]
+```
 
-Batches are capped by item count and total amount. A large epoch may produce several batches, each
-with its own idempotency key and receipt; the union must equal the epoch distribution exactly.
+It is integer-only and deterministic, strictly decreases with error and strictly increases with
+shift. A perfect score gets the maximum weight; the error ceiling gets weight 1, never zero. The
+provider-computed score is authoritative when present. Shift comes from the evidence when supplied,
+otherwise from the persisted provider verdict/share row, otherwise 0; the fallback is conservative
+and never over-rewards.
 
-## 3. Epoch close
+## 5. Revenue settlement import
 
-The closer runs as a leader-elected job and is idempotent. Each step records its state before moving
-on, so a crash resumes rather than recomputes.
+`revenue_settlements` accepts either one `scope = 'epoch'` total or one row per identity
+(`scope = 'identity'`) for the same revenue epoch. The two scopes cannot be mixed in one epoch. Each
+row requires `amount > 0`, an external `source`, a `reference`, and is deduplicated by
+`(revenueEpoch, identity)` and by a derived idempotency key. Re-importing the same line returns the
+stored settlement; a different amount or reference is a conflict.
 
-| Step | Action | Failure behaviour |
-| --- | --- | --- |
-| 0 | Confirm provider phase is closed/final; SSE is caught up; assignments drained | Wait and retry; never close early |
-| 1 | Acquire advisory lock on `epochs.epoch_index`; transition `open → closing` | Another closer holds the lock; exit |
-| 2 | Stop accepting new shares for the epoch; in-flight shares get a bounded grace window | Unfinished shares stay pending; excluded from this close |
-| 3 | Resolve every unresolved share via `solutions/{dedupId}` until the resolution deadline | Unresolved shares are excluded and carried to the next epoch's reconciliation |
-| 4 | Freeze `W_e` and total weights; hash the ordered share set | Any mismatch aborts and pages |
-| 5 | Obtain provider-confirmed revenue `R_e`, epoch balance and attestations | Hold in `closing`; do not estimate |
-| 6 | Compute fee, `D_e`, `P_i`, minimum-payout carries, deterministic tie-breaks | Recompute from frozen snapshot only |
-| 7 | Post revenue recognition and distribution ledger transactions | Transaction rolls back atomically |
-| 8 | Create `payouts` and `payout_items` in `draft` with the distribution txn ID | Retry with the same epoch key |
-| 9 | Compute the ledger transaction hash chain and epoch Merkle root; store it | Retry; root is deterministic |
-| 10 | Transition `closed`, then `settled` only after approval/signing/confirmation | Late verdicts become next-epoch adjustments |
+`asset:provider-receivable` is a claim on the external statement, not an API-queryable liquid
+balance. The pool never derives revenue from provider balance snapshots.
 
-Closing is blocked if any of these hold:
+## 6. Distribution
 
-- provider balance and verdict totals disagree beyond zero tolerance;
-- a share accepted by the provider has no credit weight;
-- the ledger does not balance;
-- the epoch root was already published with a different value;
-- the payout destination of an included miner is missing or unverified.
+`POST /v1/admin/accounting/epochs/{revenueEpoch}/distribute` is idempotent per revenue epoch. It:
 
-## 4. Reconciliation
+1. loads the accounting window and imported settlements;
+2. freezes the final credit set in the window and hashes it (`weightsHash`); if a hash is already
+   frozen and the credit set changed, distribution aborts instead of paying twice;
+3. computes `fee = floor(gross * feeBps / 10_000)` per revenue source and `net = gross - fee`;
+4. sends solo-identity net revenue to the bound solo subject;
+5. pools epoch-scope totals and identity-scope revenue owned by unbound or PPLNS subjects;
+6. splits the pool by `W_i = Σ weight` with integer largest-remainder rounding:
+   `base_i = floor(pool * W_i / W)`, then one extra unit for the largest remainders, ties broken by
+   ascending `userId`; the allocation sums exactly to the pool;
+7. routes zero-weight or unmapped pool revenue to `equity:treasury` (never lost, never an IOU);
+8. posts one balanced distribution transaction and stores `epoch_allocations`.
 
-Three independent reconciliations run before and after settlement.
+There is no floating point and no dust. Re-running distribution returns the same transaction and
+allocations. Fee and revenue parameters are frozen in the window and cannot change after import.
 
-### 4.1 Verdict reconciliation
+## 7. Payout lifecycle
 
-For each share in the epoch:
+Destinations are Qubic identities: 60 uppercase letters encoding four canonical 8-byte fragments and
+an in-range 18-bit checksum fragment. A user registers an address (`PUT /v1/me/payout-destination`),
+which resets it to `unverified`; an admin verifies it. Changing a destination and withdrawing cannot
+be combined, because a payout requires a pre-existing verified destination.
 
-- provider verdict `accepted` must have exactly one final weight credit;
-- `rejected`, `orphaned` or `stale` must have no weight;
-- every `provider_dedup_id` must resolve to exactly one provider solution;
-- late or revised verdicts are adopted as new `verdicts` revisions and applied as next-epoch
-  adjustments, never as edits to a closed epoch.
+State machine for `payout_requests`:
 
-### 4.2 Balance reconciliation
+```
+requested --approve--> approved --mark paid(txReference)--> paid
+    |                      |
+    +------cancel----------+--> cancelled  (reserve released)
+```
 
-With `B_open` and `B_close` the provider balance at epoch start and after settlement:
+- **Request**: requires `Idempotency-Key`, a verified destination and sufficient derived payable.
+  The ledger reserves the amount immediately (`payable -> liability:payout:<id>`). Overdraw is
+  refused; the same key with the same amount replays the request, a different amount conflicts.
+- **Approve**: admin only, from `requested`; idempotent.
+- **Mark paid**: admin only, from `approved`, and requires a real external transaction reference
+  matching `^[A-Za-z0-9][A-Za-z0-9:._-]{7,127}$`. The reserve is extinguished against the recognized
+  receivable. Empty or malformed references are rejected, and the ledger refuses to claim more paid
+  funds than have been recognized.
+- **Cancel**: releases the reserve back to payable. A `paid` request cannot be cancelled, and a
+  cancelled one cannot be paid.
 
-$$
-B_{open} + \sum R_e - \sum \text{confirmed payouts} = B_{close}
-$$
+No endpoint reports `paid` without an external reference. There is no automatic payout and no
+provider transfer call.
 
-The comparison uses provider-confirmed amounts only. Pending/in-flight payouts are excluded from
-the right side and tracked in clearing. Tolerance is **zero**; any difference blocks payout approval
-and raises a critical incident. A difference caused by provider reporting lag is resolved by
-re-reading `balance`, `metrics` and `attestations`, never by adjusting the ledger to match.
+## 8. API surface
 
-### 4.3 Share-to-ledger reconciliation
+All responses are `Cache-Control: no-store`; cookie mutations enforce trusted-origin/`Sec-Fetch-Site`
+checks and rate limits; errors are typed `application/problem+json`.
 
-- Sum of accepted weights in the frozen window equals the sum of credits used in the formula.
-- Sum of payout items plus minimum-payout carries equals the distribution transaction.
-- Sum of distribution transaction entries equals `R_e`.
-- Epoch Merkle root recomputes from entries.
+User (session auth):
 
-## 5. Double-entry invariants
+- `GET|PUT /v1/me/accounting-mode`
+- `GET /v1/me/ledger/balance` — derived available/reserved/paid
+- `GET /v1/me/ledger/credits?epoch=&limit=` — weight summary and credit detail, never currency
+- `GET /v1/me/ledger/allocations`
+- `GET|PUT /v1/me/payout-destination`
+- `GET /v1/me/payouts`, `POST /v1/me/payouts`, `POST /v1/me/payouts/{id}/cancel`
 
-These are enforced in code and by database constraints/triggers:
+Admin:
 
-1. Every transaction has at least two entries; `Σ debit = Σ credit > 0`; one currency.
-2. Debit and credit are non-negative; exactly one side is positive per entry.
-3. Entries are immutable. Corrections are reversal/adjustment transactions with a reference to the
-   original transaction.
-4. `liability:miner:*:payable` never goes negative. An overpayment risk is held in
-   `equity:treasury` or blocked, never represented as a negative payable.
-5. `liability:payout:<id>` equals the unsigned items of that batch and reaches zero after
-   confirmation or reversal.
-6. A payout's `gross = fee + net`; the sum of items equals `net` less carries.
-7. `asset:provider-balance` changes only via provider-confirmed revenue and confirmed payouts.
-8. No balance is stored as a mutable column. Balances are derived from entries; cached balances are
-   rebuildable and labeled as caches.
-9. Reserved/held amounts are explicit accounts, not comments or flags on entries.
-10. Every entry references an epoch, payout, share or adjustment through `ref_type`/`ref_id` or a
-    transaction header.
+- `PUT /v1/admin/accounting/modes`
+- `PUT|DELETE /v1/admin/accounting/identities/{identity}/binding`
+- `POST /v1/admin/accounting/credits`
+- `POST /v1/admin/accounting/settlements`
+- `POST /v1/admin/accounting/epochs/{revenueEpoch}/distribute`
+- `GET /v1/admin/accounting/epochs/{revenueEpoch}`
+- `GET /v1/admin/accounting/integrity`, `GET /v1/admin/accounting/audit`
+- `GET /v1/admin/payouts`, `GET /v1/admin/payouts/{id}`
+- `POST /v1/admin/payouts/{id}/approve|paid|cancel`
+- `POST /v1/admin/payout-destinations/{userId}/verify`
 
-## 6. Signer isolation and KMS
+Every accounting/payout mutation appends a `ledger_audit_events` row with actor, action, target and
+redacted metadata.
 
-The payout signer is a separate service, outside the pool image and process:
+## 9. Invariants
 
-- **No database credentials.** It receives a payout request, approval bundle and canonical batch;
-  it does not query the pool database.
-- **No provider credentials.** It cannot read assignments or submit mining solutions.
-- **Non-exportable key.** The signing key lives in KMS/HSM; the signer calls `Sign` and never sees
-  private key material. Key use is restricted to the signer's IAM role and a dedicated key ID.
-- **mTLS + request authentication.** Only the pool's payout role can call the signer. Requests also
-  carry a short-lived, audience-bound token and an idempotency key.
-- **Policy engine.** The signer independently checks:
-  - epoch is not already signed and the batch ID is unused;
-  - canonical batch hash matches the approved hash;
-  - sum of items equals the approved total;
-  - per-item cap, batch cap and daily cap;
-  - every destination is on the approved allowlist derived from provider identities;
-  - two distinct admin approvals are present, each bound to a fresh step-up session and recorded
-    with an approval signature from an admin-held key (passkey/security key), not a reusable
-    password;
-  - approvals are fresh (within 30 minutes) and the approvers are not the batch creator.
-- **Replay protection.** `signer_request_id`, epoch, and a monotonic nonce are stored; a repeated
-  request returns the original signature, a conflicting one is rejected.
-- **Audit.** Every sign attempt, policy decision and signature is logged with the batch hash,
-  approver IDs, key ID and outcome.
-
-The pool process never holds a signing key, never constructs a raw transaction outside the signer's
-canonical format, and cannot bypass the signer by calling the provider directly.
-
-## 7. Signed receipts
-
-A receipt is produced for every signed batch and every epoch distribution. Canonical JSON uses
-RFC 8785 JCS; the hash is SHA-256 over the canonical bytes, domain-separated by the receipt type.
-
-Receipt fields:
-
-| Field | Meaning |
-| --- | --- |
-| `version` | Receipt format version |
-| `pool` | Pool identifier and domain |
-| `epoch` | Epoch index and epoch UUID |
-| `ledgerRoot` | Merkle root of the epoch's ledger transactions |
-| `shareSetHash` | Hash of the frozen ordered accepted share set |
-| `gross`, `fee`, `net` | Integer amounts |
-| `itemRoot` | Merkle root of payout items (miner ID hash, amount, destination hash) |
-| `previousReceiptHash` | Chain link to the previous epoch receipt |
-| `signerKeyId`, `algorithm` | KMS key identity |
-| `signedAt` | UTC timestamp |
-| `transactions` | Confirmed payout transaction IDs (or empty until confirmed) |
-
-The receipt is signed by KMS, stored immutably, and referenced by `payouts.receipt_hash`. Miners can
-verify:
-
-1. their item is included in `itemRoot`;
-2. the item root and distribution are included in `ledgerRoot`;
-3. the receipt signature corresponds to the published pool key;
-4. the previous receipt hash chain is unbroken.
-
-A receipt is published only after every batch of the epoch is signed or explicitly carried. A
-partially signed epoch publishes a partial receipt marked `complete: false`; the final receipt
-supersedes it with the same `previousReceiptHash` link.
-
-## 8. Ledger hash publication
-
-- Each `ledger_transactions` row stores `prev_hash` and `hash`, forming a hash chain:
-  `H = SHA-256(domain || prev_hash || canonical(txn))`.
-- The epoch Merkle root is computed over transaction hashes in `(created_at, id)` order. The root,
-  share-set hash and receipt hash are stored on the epoch and published.
-- Publication channels:
-  - `GET /v1/public/epochs/{epochIndex}` includes `ledgerRoot`, `receiptHash` and `publishedAt`;
-  - an immutable JSON object under the public R2 bucket (`ledger/<epoch>.json`) with the root,
-    receipts and payout transaction IDs;
-  - the admin receipt endpoint returns the full canonical receipt and proofs.
-- Re-publication with a different root is impossible; the closer compares the stored root before
-  writing. A corrupted root blocks settlement and pages.
-- Roots are retained for the life of the financial record (7 years).
-
-## 9. No custody shortcuts
-
-Forbidden, without exception:
-
-- private keys in the pool process, environment, database, logs or repo;
-- manual SQL balance edits, "adjust credit" endpoints, or off-ledger IOUs;
-- paying from the API process or bypassing the signer;
-- skipping the ledger because "the provider already tracks it";
-- treating an unconfirmed/unsigned payout as final;
-- paying a destination that is not bound to the miner's verified provider identity;
-- changing a payout destination and paying in the same request (cooling period and re-verification
-  apply);
-- deleting or rewriting ledger entries to fix a discrepancy;
-- using Glyph API or public network data to decide payouts;
-- contacting a Qubic node directly.
-
-A payout incident is handled by stopping payouts, preserving the ledger, reconciling with the
-provider and publishing an incident note with the affected epochs. Corrections are new transactions.
+1. Every ledger transaction balances: `Σ debit = Σ credit > 0`; entries are append-only.
+2. No float; all amounts and weights are integers in `QU`/weight units.
+3. A credit exists iff a provider-final accepted share and explicit evidence exist, exactly once per
+   share. Pending/retracted shares have zero weight.
+4. Revenue is recognized exactly once per settlement line and only from an external statement
+   reference; a closed/settled epoch is immutable.
+5. Distribution conserves revenue: user nets + fee + treasury = imported gross, in exact integers.
+6. The credit set hash is frozen at distribution; a changed set aborts.
+7. Miner payable never goes negative; payouts reserve before approval and release only on
+   cancellation.
+8. `paid` requires an approved request and a real external transaction reference; no fake paid state.
+9. Changing a payout destination resets verification and never happens in the same request as a
+   withdrawal.
 
 ## 10. Failure handling
 
 | Failure | Behaviour |
 | --- | --- |
-| Provider balance mismatch | Block approval; keep epoch `closing`; page on-call |
-| Late accepted verdict | Add weight/amount as next-epoch adjustment; never reopen a settled payout |
-| Late rejected verdict after payout | Negative adjustment against future payable; no chain clawback |
-| Signer unavailable | Payout stays `approved`; retry idempotently; no manual signature |
-| Signer policy rejection | Payout `failed`; audit; requires a new approval after fixing the cause |
-| Broadcast ambiguous | Query provider transaction/balance; never re-sign a new nonce blindly |
-| Confirmed but receipt write failed | Rebuild receipt from stored ledger; the root is deterministic |
-| Duplicate close job | Advisory lock + epoch status guard; one distribution transaction |
-| Treasury shortfall | Halt payouts; investigate; no partial IOU distribution |
+| No provider earnings/withdraw API | Block automatic payout; require an external statement and external signer |
+| Balance delta contaminated by deposits/top-ups | Never used as revenue; import refuses without source/reference |
+| Share accepted but not on-chain | Excluded unless an explicit epoch-close reconciliation is supplied |
+| Pending/retracted verdict | Zero weight; cannot be credited |
+| Late verdict after settlement | Next-epoch transaction/adjustment; never reopen a settled epoch |
+| Credit set changed after freeze | Distribution aborts on the weights hash |
+| Zero total weight | Revenue goes to `equity:treasury` and is audited |
+| Overdraw request | `insufficient_funds`; no reserve is posted |
+| Paid claim without reference | Rejected; `paid` is never inferred |
+| Settlement amount conflict | `settlement_conflict`; the original line is unchanged |
+| Ledger integrity failure | Admin integrity endpoint returns 409 and settlement should stop |

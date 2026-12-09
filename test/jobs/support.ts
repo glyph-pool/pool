@@ -1,9 +1,12 @@
 import type {
   AntAnchor,
   AntContext,
+  AntParentAnn,
   AntRootAnn,
   AntSubmit,
   AntTaskData,
+  AntTree,
+  AntTreeNode,
   Assignments,
   SolutionLookup,
 } from "../../src/provider/index.ts";
@@ -40,6 +43,9 @@ export interface FixtureProvider {
     anchor: AntAnchor;
     taskData: AntTaskData;
     rootAnn: AntRootAnn;
+    tree: AntTree;
+    parentAnns: Record<string, AntParentAnn>;
+    treeIdentityOverride?: string;
   };
   submissions: MockSubmission[];
   lookups: { dedupIds: string[] }[];
@@ -79,7 +85,12 @@ export function defaultLookupReply(dedupIds: string[]): MockReply {
     nonce: "0".repeat(64),
     status: "scored" as const,
     stagedAt: "2026-12-09T14:14:41.653524Z",
-    onchain: null,
+    onchain: {
+      tick: 93_225_929,
+      index: 1,
+      depth: 2,
+      committedSeenAt: "2026-12-09T14:15:01.000000Z",
+    },
     computedScore: 4_100,
   }));
   return { status: 200, body: { count: solutions.length, solutions } satisfies SolutionLookup };
@@ -92,6 +103,16 @@ export async function startFixtureProvider(): Promise<FixtureProvider> {
     anchor: clone(loadFixture<AntAnchor>("anchor")),
     taskData: clone(loadFixture<AntTaskData>("task-data")),
     rootAnn: clone(loadFixture<AntRootAnn>("root-ann")),
+    tree: {
+      mode: "live" as const,
+      identity: TEST_IDENTITY,
+      epoch: 243,
+      tick: 93_225_925,
+      count: 0,
+      nextCursor: null,
+      nodes: [] as AntTreeNode[],
+    },
+    parentAnns: {} as Record<string, AntParentAnn>,
   };
 
   const provider: Omit<FixtureProvider, "server" | "close"> & {
@@ -123,6 +144,43 @@ export async function startFixtureProvider(): Promise<FixtureProvider> {
     }
     if (request.method === "GET" && url.pathname === "/v1/ant/task-data") {
       sendJson(response, 200, provider.state.taskData);
+      return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/v1/ant/tree/")) {
+      const requested = decodeURIComponent(url.pathname.split("/")[4] ?? "");
+      sendJson(response, 200, {
+        ...provider.state.tree,
+        identity: provider.state.treeIdentityOverride ?? requested,
+        epoch: provider.state.context.epoch,
+      });
+      return;
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/v1/ant/parents/")) {
+      const parts = url.pathname.split("/");
+      const tick = Number(parts[4] ?? "");
+      const index = Number(parts[5] ?? "");
+      const entry = provider.state.parentAnns[`${tick}:${index}`];
+      if (entry) {
+        sendJson(response, 200, entry);
+        return;
+      }
+      if (tick === 0 && index === 4_294_967_295) {
+        sendJson(response, 200, {
+          mode: "live",
+          parentTick: 0,
+          parentIndex: 4_294_967_295,
+          epoch: provider.state.context.epoch,
+          status: "is_root",
+        } satisfies AntParentAnn);
+        return;
+      }
+      sendJson(response, 200, {
+        mode: "live",
+        parentTick: tick,
+        parentIndex: index,
+        epoch: provider.state.context.epoch,
+        status: "not_found",
+      } satisfies AntParentAnn);
       return;
     }
     if (request.method === "GET" && url.pathname.startsWith("/v1/ant/roots/")) {
@@ -173,6 +231,7 @@ export function setEpoch(state: FixtureProvider["state"], epoch: number): void {
   state.assignments.epoch = epoch;
   state.anchor.epoch = epoch;
   state.taskData.epoch = epoch;
+  state.tree.epoch = epoch;
   if (state.context.phase) state.context.phase.epoch = epoch;
 }
 
@@ -184,8 +243,25 @@ export function setAnchor(
   state.anchor.tick = tick;
   state.anchor.digest = digest;
   state.taskData.anchorTick = tick;
+  state.context.tick = Math.max(state.context.tick, tick + 1);
+  state.tree.tick = state.context.tick;
 }
 
 export function acceptedPayloads(provider: FixtureProvider): AntSubmit[] {
   return provider.submissions.map((submission) => submission.payload);
+}
+
+/** Builds a provider tree node plus its parent-ANN response for depth tests. */
+export function addTreeParent(provider: FixtureProvider, node: AntTreeNode, ann: Uint8Array): void {
+  provider.state.tree.nodes = [...(provider.state.tree.nodes ?? []), node];
+  provider.state.tree.count = provider.state.tree.nodes.length;
+  provider.state.parentAnns[`${node.selfTick}:${node.selfIndex}`] = {
+    mode: "live",
+    parentTick: node.selfTick,
+    parentIndex: node.selfIndex,
+    epoch: provider.state.context.epoch,
+    status: "ok",
+    annBytes: ann.byteLength,
+    annHex: Buffer.from(ann).toString("hex"),
+  };
 }

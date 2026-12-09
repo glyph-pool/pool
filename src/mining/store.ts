@@ -26,6 +26,7 @@ export interface StoredVerdict {
   final: boolean;
   reasonCode: string | null;
   score: bigint | null;
+  shift: number | null;
   credit: bigint | null;
   providerStatus: string | null;
   providerReference: string | null;
@@ -43,6 +44,9 @@ export interface StoredShare {
   solution: Uint8Array;
   solutionHash: Uint8Array;
   score: bigint | null;
+  shift: number | null;
+  parentScore: bigint | null;
+  parentShift: number | null;
   status: ShareStatus;
   final: boolean;
   receivedAt: Date;
@@ -54,6 +58,11 @@ export interface RecordShareVerdict {
   final: boolean;
   reasonCode?: string;
   score?: bigint;
+  /** Child shift; persisted so credit never depends on a re-score. */
+  shift?: number;
+  /** Parent rating on the child's task data, for audit and re-validation. */
+  parentScore?: bigint;
+  parentShift?: number;
 }
 
 export interface RecordShareInput {
@@ -71,6 +80,8 @@ export interface CreditSnapshot {
   acceptedShares: number;
   creditedScore: bigint;
   pendingScore: bigint;
+  /** Sum of shifts on final credited shares. */
+  creditedShift: number;
 }
 
 /** Durable access used by the session gateway. Implemented on Postgres here. */
@@ -97,6 +108,7 @@ function mapJob(row: JobRow): StoredJob {
         tick: row.parentTick,
         index: row.parentIndex,
         score: row.parentScore,
+        shift: row.parentShift,
         ann: row.parentAnn,
       },
       task: {
@@ -134,6 +146,7 @@ function mapVerdict(row: VerdictRow): StoredVerdict {
     final: row.final,
     reasonCode: row.reasonCode,
     score: row.score === null ? null : BigInt(row.score),
+    shift: row.shift,
     credit: row.credit === null ? null : BigInt(row.credit),
     providerStatus: row.providerStatus,
     providerReference: row.providerReference,
@@ -153,6 +166,9 @@ function mapShare(row: ShareRow, shareVerdicts: VerdictRow[]): StoredShare {
     solution: row.solution,
     solutionHash: row.solutionHash,
     score: row.score === null ? null : BigInt(row.score),
+    shift: row.shift,
+    parentScore: row.parentScore === null ? null : BigInt(row.parentScore),
+    parentShift: row.parentShift,
     status: row.status as ShareStatus,
     final: row.final,
     receivedAt: row.receivedAt,
@@ -192,6 +208,7 @@ export class PostgresMiningStore implements MiningStore {
         parentTick: job.parent.tick,
         parentIndex: job.parent.index,
         parentScore: job.parent.score.toString(),
+        parentShift: job.parent.shift,
         parentAnn: job.parent.ann,
         annSha256: sha256(job.parent.ann),
         taskTopologyHash: job.task.topologyHash,
@@ -268,6 +285,10 @@ export class PostgresMiningStore implements MiningStore {
           solution: input.solution,
           solutionHash,
           score: input.verdict.score === undefined ? null : input.verdict.score.toString(),
+          shift: input.verdict.shift ?? null,
+          parentScore:
+            input.verdict.parentScore === undefined ? null : input.verdict.parentScore.toString(),
+          parentShift: input.verdict.parentShift ?? null,
           status,
           final: input.verdict.final,
           receivedAt: input.receivedAt,
@@ -287,6 +308,7 @@ export class PostgresMiningStore implements MiningStore {
           final: input.verdict.final,
           reasonCode: input.verdict.reasonCode ?? null,
           score: input.verdict.score === undefined ? null : input.verdict.score.toString(),
+          shift: input.verdict.shift ?? null,
           duplicate: false,
           revision: 1,
         })
@@ -327,6 +349,7 @@ export class PostgresMiningStore implements MiningStore {
         status: verdicts.status,
         final: verdicts.final,
         credit: verdicts.credit,
+        shift: verdicts.shift,
       })
       .from(verdicts)
       .innerJoin(shares, eq(verdicts.shareId, shares.id))
@@ -335,18 +358,20 @@ export class PostgresMiningStore implements MiningStore {
 
     let acceptedShares = 0;
     let creditedScore = 0n;
+    let creditedShift = 0;
     const pendingScore = 0n;
     for (const row of rows) {
       if (row.final && row.stage === "provider" && row.status === "accepted") {
         acceptedShares += 1;
         creditedScore += BigInt(row.credit ?? "0");
+        creditedShift += row.shift ?? 0;
       }
       // Provisional pool acceptance carries no credit. Its score is an error
       // count, not a weight, so it is never summed into credit. Pending credit
       // is published only once the provider mapping supplies it.
     }
 
-    return { epoch, acceptedShares, creditedScore, pendingScore };
+    return { epoch, acceptedShares, creditedScore, pendingScore, creditedShift };
   }
 }
 

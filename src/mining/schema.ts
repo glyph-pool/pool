@@ -48,6 +48,8 @@ export const jobs = pgTable(
     parentTick: bigint("parent_tick", { mode: "number" }).notNull(),
     parentIndex: bigint("parent_index", { mode: "number" }).notNull(),
     parentScore: numeric("parent_score", { precision: 78, scale: 0 }).notNull(),
+    /** Parent's achieved shift; 0 for the virtual root and legacy rows. */
+    parentShift: integer("parent_shift").notNull().default(0),
     parentAnn: bytea("parent_ann").notNull(),
     annSha256: bytea("ann_sha256").notNull(),
     taskTopologyHash: bytea("task_topology_hash").notNull(),
@@ -97,6 +99,12 @@ export const shares = pgTable(
     solution: bytea("solution").notNull(),
     solutionHash: bytea("solution_hash").notNull(),
     score: numeric("score", { precision: 78, scale: 0 }),
+    /** Child shift from the scorer; null for legacy rows. */
+    shift: integer("shift"),
+    /** Parent network's error count re-rated on this share's task data. */
+    parentScore: numeric("parent_score", { precision: 78, scale: 0 }),
+    /** Parent shift the scorer used for that re-rating. */
+    parentShift: integer("parent_shift"),
     status: text("status").notNull(),
     final: boolean("final").notNull().default(false),
     receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
@@ -127,6 +135,7 @@ export const verdicts = pgTable(
     final: boolean("final").notNull(),
     reasonCode: text("reason_code"),
     score: numeric("score", { precision: 78, scale: 0 }),
+    shift: integer("shift"),
     credit: numeric("credit", { precision: 78, scale: 0 }),
     providerStatus: text("provider_status"),
     providerReference: text("provider_reference"),

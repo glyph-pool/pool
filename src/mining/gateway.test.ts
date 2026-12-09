@@ -59,6 +59,7 @@ function makeJob(overrides: Partial<MiningJob> = {}): MiningJob {
       tick: 93_225_923,
       index: 0,
       score: 0n,
+      shift: 0,
       ann: new Uint8Array(34_816).fill(3),
     },
     task: {
@@ -94,6 +95,7 @@ function makeJobSource(job: MiningJob | null): JobSource {
           effectiveFrom: now - 1_000,
         },
         epochMiningSeed,
+        shiftLimit: 6,
       };
     },
   };
@@ -101,10 +103,14 @@ function makeJobSource(job: MiningJob | null): JobSource {
 
 class CountingScorer implements ShareScorer {
   calls: ShareScoringInput[] = [];
-  constructor(private readonly score: bigint = DEFAULT_SCORE) {}
+  constructor(
+    private readonly score: bigint = DEFAULT_SCORE,
+    private readonly shift = 0,
+    private readonly parent: { score: bigint; shift: number } = { score: 5_000n, shift: 0 },
+  ) {}
   async scoreShare(input: ShareScoringInput) {
     this.calls.push(input);
-    return { score: this.score };
+    return { score: this.score, shift: this.shift, parent: this.parent };
   }
 }
 
@@ -473,9 +479,14 @@ describeWithBun("GPP/1 gateway session", () => {
 });
 
 describeWithBun("GPP/1 shares", () => {
-  async function readyWithJob(score = DEFAULT_SCORE, job = makeJob()) {
+  async function readyWithJob(
+    score = DEFAULT_SCORE,
+    job = makeJob(),
+    shift = 0,
+    parent = { score: 5_000n, shift: 0 },
+  ) {
     const identity = await createIdentity();
-    const scorer = new CountingScorer(score);
+    const scorer = new CountingScorer(score, shift, parent);
     const harness = await startHarness({ jobSource: makeJobSource(job), scorer });
     const { client, jobId } = await openReady(harness.port, identity.token);
     return { identity, scorer, harness, client, job, jobId };
@@ -589,6 +600,40 @@ describeWithBun("GPP/1 shares", () => {
       score: (DEFAULT_POOL_THRESHOLD + 1n).toString(),
     });
     expect(verdict.payload).not.toHaveProperty("credit");
+  });
+
+  it("accepts an advanced shift above the frame-0 threshold and records it", async () => {
+    const { client, jobId } = await readyWithJob(DEFAULT_POOL_THRESHOLD + 500n, makeJob(), 3, {
+      score: 5_000n,
+      shift: 0,
+    });
+    const shareId = uuidv7();
+    client.send("share", { shareId, jobId, nonce: "10", solution: solution(8) });
+
+    const verdict = await client.nextType("verdict");
+    expect(verdict.payload).toMatchObject({
+      shareId,
+      status: "accepted",
+      stage: "pool",
+      final: false,
+      shift: 3,
+      score: (DEFAULT_POOL_THRESHOLD + 500n).toString(),
+    });
+  });
+
+  it("rejects a child that does not beat its parent on the same task data", async () => {
+    const { client, jobId } = await readyWithJob(4_000n, makeJob(), 0, { score: 4_000n, shift: 0 });
+    const shareId = uuidv7();
+    client.send("share", { shareId, jobId, nonce: "11", solution: solution(9) });
+
+    const verdict = await client.nextType("verdict");
+    expect(verdict.payload).toMatchObject({
+      shareId,
+      status: "rejected",
+      stage: "pool",
+      reasonCode: "PARENT_NOT_BEATEN",
+      shift: 0,
+    });
   });
 
   it("returns a typed unavailable error and writes no share when the scorer is down", async () => {

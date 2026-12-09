@@ -1,12 +1,14 @@
 import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import { bytesToHex } from "../mining/hash.ts";
+import { evaluateShareRating, isRootParent, MAX_SHIFT, shareCreditWeight } from "../mining/job.ts";
 import { jobs, shares, verdicts } from "../mining/schema.ts";
 import { submissionIdempotencyKey } from "../provider/idempotency.ts";
 import type {
   AntSubmit,
   LookupOptions,
   SolutionLookup,
+  SolutionReceipt,
   SolutionVerdict,
   SubmissionOptions,
 } from "../provider/index.ts";
@@ -34,6 +36,11 @@ export interface ProviderSubmissionWorkerOptions {
   lockTtlMs?: number;
   /** Best-effort provider re-score lookup after acceptance; never changes credit. */
   resolveProviderScore?: boolean;
+  /**
+   * How long an accepted-but-not-onchain solution is reconciled before it is
+   * finalized stale with no credit. Zero disables expiry (sweep forever).
+   */
+  uncommittedTimeoutMs?: number;
   onError?: (event: { shareId: string; message: string }) => void;
 }
 
@@ -56,6 +63,7 @@ interface FinalizeOutcome {
   providerVerdict?: string;
   providerReference?: string;
   providerScore?: bigint;
+  providerShift?: number;
 }
 
 interface Candidate {
@@ -66,12 +74,17 @@ interface Candidate {
   solution: Uint8Array;
   solutionHash: Uint8Array;
   score: bigint | null;
+  shift: number | null;
+  parentScore: bigint | null;
+  parentShift: number | null;
   epoch: number;
   anchorTick: number;
   parentTick: number;
   parentIndex: number;
+  jobParentShift: number;
   identity: string | null;
   poolThreshold: string | null;
+  taskShiftLimit: number | null;
 }
 
 interface ClaimedSubmission {
@@ -81,7 +94,14 @@ interface ClaimedSubmission {
 
 type SubmissionTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-const SUBMISSION_STATES = ["pending", "awaiting_verdict", "submitting"] as const;
+const SUBMISSION_STATES = [
+  "pending",
+  "awaiting_verdict",
+  "accepted_uncommitted",
+  "submitting",
+] as const;
+
+const ACCEPTED_UNCOMMITTED = "accepted_uncommitted";
 
 function providerReasonCode(verdict: SolutionVerdict["verdict"]): string {
   switch (verdict) {
@@ -147,6 +167,7 @@ export class ProviderSubmissionWorker {
   readonly #maxBackoffMs: number;
   readonly #lockTtlMs: number;
   readonly #resolveProviderScore: boolean;
+  readonly #uncommittedTimeoutMs: number;
   readonly #onError: ((event: { shareId: string; message: string }) => void) | undefined;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #running = false;
@@ -160,12 +181,14 @@ export class ProviderSubmissionWorker {
     this.#maxBackoffMs = options.maxBackoffMs ?? 60_000;
     this.#lockTtlMs = options.lockTtlMs ?? 30_000;
     this.#resolveProviderScore = options.resolveProviderScore ?? true;
+    this.#uncommittedTimeoutMs = options.uncommittedTimeoutMs ?? 3_600_000;
     this.#onError = options.onError;
     if (
       this.#batchSize <= 0 ||
       this.#baseBackoffMs <= 0 ||
       this.#maxBackoffMs < this.#baseBackoffMs ||
-      this.#lockTtlMs <= 0
+      this.#lockTtlMs <= 0 ||
+      this.#uncommittedTimeoutMs < 0
     ) {
       throw new Error("submission worker durations and batch size must be positive");
     }
@@ -241,12 +264,17 @@ export class ProviderSubmissionWorker {
         solution: shares.solution,
         solutionHash: shares.solutionHash,
         score: shares.score,
+        shift: shares.shift,
+        parentScore: shares.parentScore,
+        parentShift: shares.parentShift,
         epoch: jobs.epoch,
         anchorTick: jobs.anchorTick,
         parentTick: jobs.parentTick,
         parentIndex: jobs.parentIndex,
+        jobParentShift: jobs.parentShift,
         identity: providerJobIdentities.identity,
         poolThreshold: providerJobIdentities.poolThreshold,
+        taskShiftLimit: providerJobIdentities.taskShiftLimit,
       })
       .from(shares)
       .innerJoin(jobs, eq(jobs.id, shares.jobId))
@@ -268,6 +296,7 @@ export class ProviderSubmissionWorker {
       ...row,
       nonce: BigInt(row.nonce),
       score: row.score === null ? null : BigInt(row.score),
+      parentScore: row.parentScore === null ? null : BigInt(row.parentScore),
     }));
   }
 
@@ -311,18 +340,51 @@ export class ProviderSubmissionWorker {
       await this.#block(candidate, "job has no provider threshold mapping", now);
       return "blocked";
     }
-    // bpp9000 score is an error count: lower is better and the provider accepts
-    // `score <= threshold`. Re-check here so a gateway/mapping bug can never
-    // submit a known-unacceptable solution.
-    if (candidate.score > threshold) {
+    // Re-check the full depth gate before spending the provider deposit. The
+    // recorded parent score is never enough: a non-root child must beat its
+    // parent re-rated on this task data, and missing scorer inputs block.
+    const evaluation = evaluateShareRating({
+      score: candidate.score,
+      shift: candidate.shift ?? undefined,
+      shiftLimit: candidate.taskShiftLimit ?? undefined,
+      threshold,
+      parent:
+        candidate.parentScore === null || candidate.parentShift === null
+          ? undefined
+          : { score: candidate.parentScore, shift: candidate.parentShift },
+      parentIsRoot: isRootParent({
+        tick: candidate.parentTick,
+        index: candidate.parentIndex,
+      }),
+      jobParentShift: candidate.jobParentShift,
+    });
+    if (!evaluation.ok) {
+      if (
+        evaluation.reason === "SHIFT_UNAVAILABLE" ||
+        evaluation.reason === "PARENT_RATING_UNAVAILABLE"
+      ) {
+        await this.#block(
+          candidate,
+          `share cannot prove depth acceptance (${evaluation.reason})`,
+          now,
+        );
+        return "blocked";
+      }
       await this.#finalize(candidate, now, {
         status: "rejected",
-        reasonCode: "SCORE_ABOVE_THRESHOLD",
+        reasonCode: evaluation.reason,
+        ...(candidate.parentScore === null ? {} : { providerScore: candidate.parentScore }),
       });
       return "finalized";
     }
-    if (candidate.score > BigInt(Number.MAX_SAFE_INTEGER)) {
-      await this.#block(candidate, "claimed score does not fit the provider integer", now);
+    if (
+      candidate.score > BigInt(Number.MAX_SAFE_INTEGER) ||
+      !Number.isInteger(candidate.shift) ||
+      candidate.shift === null ||
+      candidate.shift < 0 ||
+      candidate.shift > MAX_SHIFT
+    ) {
+      await this.#block(candidate, "claimed score or shift does not fit the provider integer", now);
       return "blocked";
     }
 
@@ -405,6 +467,7 @@ export class ProviderSubmissionWorker {
         state: "submitting",
         attempts: sql`${providerSubmissions.attempts} + 1`,
         lockedUntil: new Date(now + this.#lockTtlMs),
+        submittedAt: sql`coalesce(${providerSubmissions.submittedAt}, ${nowDate.toISOString()}::timestamptz)`,
         updatedAt: nowDate,
       })
       .where(
@@ -440,17 +503,7 @@ export class ProviderSubmissionWorker {
     }
 
     if (verdict.status === "accepted" && verdict.verdict === "accepted") {
-      const providerScore = this.#resolveProviderScore
-        ? await this.#lookupProviderScore(verdict.dedupId)
-        : undefined;
-      const outcome: FinalizeOutcome = {
-        status: "accepted",
-        providerStatus: verdict.status,
-        providerVerdict: verdict.verdict,
-        providerReference: verdict.dedupId,
-      };
-      if (providerScore !== undefined) outcome.providerScore = providerScore;
-      await this.#finalize(candidate, now, outcome);
+      await this.#holdForOnchain(candidate, verdict.dedupId, now);
       return;
     }
 
@@ -476,16 +529,78 @@ export class ProviderSubmissionWorker {
     });
   }
 
+  /**
+   * Provider acceptance is provisional until the solution is committed
+   * on-chain. The share stays non-final with state `accepted_uncommitted`, so a
+   * later retraction cannot leave a credited verdict behind.
+   */
+  async #holdForOnchain(candidate: Candidate, reference: string, now: number): Promise<void> {
+    let receipt: SolutionReceipt | undefined;
+    try {
+      receipt = await this.#lookupReceipt(reference);
+    } catch {
+      receipt = undefined;
+    }
+    if (receipt?.onchain) {
+      await this.#finalize(candidate, now, {
+        status: "accepted",
+        providerStatus: "accepted",
+        providerVerdict: "accepted",
+        providerReference: reference,
+        ...(this.#resolveProviderScore && receipt.computedScore !== undefined
+          ? { providerScore: BigInt(receipt.computedScore) }
+          : {}),
+        ...(receipt.computedShift === undefined ? {} : { providerShift: receipt.computedShift }),
+      });
+      return;
+    }
+    if (receipt && (receipt.status === "rejected" || receipt.status === "expired")) {
+      const stale = receipt.status === "expired";
+      await this.#finalize(candidate, now, {
+        status: stale ? "stale" : "rejected",
+        reasonCode: stale ? "DEADLINE_PASSED" : "PROVIDER_REJECTED",
+        providerStatus: receipt.status,
+        providerVerdict: receipt.rejectReason ?? receipt.status,
+        providerReference: reference,
+      });
+      return;
+    }
+    await this.#scheduleRetry(candidate.shareId, now, {
+      state: ACCEPTED_UNCOMMITTED,
+      providerStatus: receipt?.status ?? "accepted",
+      providerVerdict: "accepted",
+      providerReference: reference,
+    });
+  }
+
+  async #lookupReceipt(dedupId: string): Promise<SolutionReceipt | undefined> {
+    const lookup = await this.#client.lookupSolutions([dedupId]);
+    return lookup.solutions?.find((entry) => entry.dedupId === dedupId);
+  }
+
   async #resolveVerdict(claimed: ClaimedSubmission, now: number): Promise<void> {
     const reference = claimed.row.providerReference;
     if (!reference) return;
+    const wasAccepted = claimed.row.providerVerdict === "accepted";
     try {
-      const lookup = await this.#client.lookupSolutions([reference]);
-      const receipt = lookup.solutions?.find((entry) => entry.dedupId === reference);
+      const receipt = await this.#lookupReceipt(reference);
       if (!receipt) {
         await this.#scheduleRetry(claimed.candidate.shareId, now, {
-          state: "awaiting_verdict",
+          state: wasAccepted ? ACCEPTED_UNCOMMITTED : "awaiting_verdict",
           providerReference: reference,
+        });
+        return;
+      }
+      if (receipt.onchain) {
+        await this.#finalize(claimed.candidate, now, {
+          status: "accepted",
+          providerStatus: "accepted",
+          providerVerdict: "accepted",
+          providerReference: reference,
+          ...(this.#resolveProviderScore && receipt.computedScore !== undefined
+            ? { providerScore: BigInt(receipt.computedScore) }
+            : {}),
+          ...(receipt.computedShift === undefined ? {} : { providerShift: receipt.computedShift }),
         });
         return;
       }
@@ -494,6 +609,7 @@ export class ProviderSubmissionWorker {
           status: receipt.status === "expired" ? "stale" : "rejected",
           reasonCode: receipt.status === "expired" ? "DEADLINE_PASSED" : "PROVIDER_REJECTED",
           providerStatus: receipt.status,
+          providerVerdict: receipt.rejectReason ?? receipt.status,
           providerReference: reference,
         };
         if (receipt.computedScore !== undefined) {
@@ -502,14 +618,33 @@ export class ProviderSubmissionWorker {
         await this.#finalize(claimed.candidate, now, outcome);
         return;
       }
+
+      const accepted = wasAccepted || receipt.status === "scored";
+      if (accepted && this.#uncommittedTimedOut(claimed.row, now)) {
+        await this.#finalize(claimed.candidate, now, {
+          status: "stale",
+          reasonCode: "PROVIDER_UNCOMMITTED",
+          providerStatus: receipt.status,
+          providerVerdict: "uncommitted_timeout",
+          providerReference: reference,
+        });
+        return;
+      }
       await this.#scheduleRetry(claimed.candidate.shareId, now, {
-        state: "awaiting_verdict",
+        state: accepted ? ACCEPTED_UNCOMMITTED : "awaiting_verdict",
         providerStatus: receipt.status,
+        ...(accepted ? { providerVerdict: "accepted" } : {}),
         providerReference: reference,
       });
     } catch (error) {
       await this.#handleFailure(claimed.candidate, claimed.row, error, now);
     }
+  }
+
+  #uncommittedTimedOut(row: ProviderSubmissionRow, now: number): boolean {
+    if (this.#uncommittedTimeoutMs === 0) return false;
+    const since = (row.submittedAt ?? row.createdAt).getTime();
+    return now - since > this.#uncommittedTimeoutMs;
   }
 
   async #handleFailure(
@@ -556,22 +691,11 @@ export class ProviderSubmissionWorker {
     return "blocked";
   }
 
-  async #lookupProviderScore(dedupId: string): Promise<bigint | undefined> {
-    try {
-      const lookup = await this.#client.lookupSolutions([dedupId]);
-      const receipt = lookup.solutions?.find((entry) => entry.dedupId === dedupId);
-      if (receipt?.computedScore === undefined) return undefined;
-      return BigInt(receipt.computedScore);
-    } catch {
-      return undefined;
-    }
-  }
-
   async #scheduleRetry(
     shareId: string,
     now: number,
     fields: {
-      state: "pending" | "awaiting_verdict";
+      state: "pending" | "awaiting_verdict" | "accepted_uncommitted";
       providerStatus?: string;
       providerVerdict?: string;
       providerReference?: string;
@@ -663,13 +787,31 @@ export class ProviderSubmissionWorker {
   /** Finalize a share without a provider row (solution already submitted). */
   async #finalizeWithoutSubmission(candidate: Candidate, outcome: FinalizeOutcome): Promise<void> {
     await this.#database.transaction(async (tx) => {
-      await this.#writeFinalVerdict(tx, candidate, outcome);
+      const conflict = await this.#writeFinalVerdict(tx, candidate, outcome);
+      if (conflict) this.#reportFinalConflict(candidate.shareId, conflict);
     });
   }
 
   async #finalize(candidate: Candidate, now: number, outcome: FinalizeOutcome): Promise<void> {
     await this.#database.transaction(async (tx) => {
-      await this.#writeFinalVerdict(tx, candidate, outcome);
+      const conflict = await this.#writeFinalVerdict(tx, candidate, outcome);
+      if (conflict) {
+        this.#reportFinalConflict(candidate.shareId, conflict);
+        await tx
+          .update(providerSubmissions)
+          .set({
+            state: "final_conflict",
+            providerStatus: conflict.providerStatus ?? null,
+            providerVerdict: conflict.providerVerdict ?? null,
+            providerReference: conflict.providerReference ?? null,
+            lastError: `late ${conflict.status} outcome ignored: share is already final`,
+            lockedUntil: null,
+            nextAttemptAt: null,
+            updatedAt: new Date(now),
+          })
+          .where(eq(providerSubmissions.shareId, candidate.shareId));
+        return;
+      }
       await tx
         .update(providerSubmissions)
         .set({
@@ -694,27 +836,43 @@ export class ProviderSubmissionWorker {
     });
   }
 
+  /**
+   * Writes the provider verdict once. A share that is already final is never
+   * rewritten: a late retraction or revision is reported for operator
+   * reconciliation instead of silently reversing history.
+   */
   async #writeFinalVerdict(
     tx: SubmissionTransaction,
     candidate: Candidate,
     outcome: FinalizeOutcome,
-  ): Promise<void> {
+  ): Promise<FinalizeOutcome | null> {
     const current = await tx
-      .select({ final: shares.final, score: shares.score })
+      .select({
+        final: shares.final,
+        status: shares.status,
+        score: shares.score,
+        shift: shares.shift,
+      })
       .from(shares)
       .where(eq(shares.id, candidate.shareId))
       .limit(1)
       .for("update");
     const share = current[0];
-    if (!share) return;
+    if (!share) return null;
+    if (share.final) {
+      return share.status === outcome.status ? null : outcome;
+    }
     const score = share.score === null ? candidate.score : BigInt(share.score);
-    if (share.final) return;
-    if (outcome.status === "accepted" && score === null) {
+    if (outcome.status === "accepted" && (score === null || share.shift === null)) {
       outcome = { status: "rejected", reasonCode: "SHARE_INVALID" };
     }
-    const credit = outcome.status === "accepted" && score !== null ? score : null;
+    const shift = outcome.providerShift ?? share.shift ?? candidate.shift ?? 0;
     const verdictScore =
       outcome.providerScore === undefined ? (score === null ? null : score) : outcome.providerScore;
+    const credit =
+      outcome.status === "accepted" && verdictScore !== null
+        ? shareCreditWeight(verdictScore, shift)
+        : null;
 
     await tx
       .insert(verdicts)
@@ -725,6 +883,7 @@ export class ProviderSubmissionWorker {
         final: true,
         reasonCode: outcome.reasonCode ?? null,
         score: verdictScore === null ? null : verdictScore.toString(),
+        shift,
         credit: credit === null ? null : credit.toString(),
         providerStatus: outcome.providerStatus ?? null,
         providerReference: outcome.providerReference ?? null,
@@ -738,6 +897,16 @@ export class ProviderSubmissionWorker {
       .update(shares)
       .set({ status: outcome.status, final: true })
       .where(eq(shares.id, candidate.shareId));
+    return null;
+  }
+
+  #reportFinalConflict(shareId: string, outcome: FinalizeOutcome): void {
+    this.#report(
+      shareId,
+      new Error(
+        `provider outcome ${outcome.status} ignored: share is already final; reconcile out of band`,
+      ),
+    );
   }
 
   #errorMessage(error: unknown): string {

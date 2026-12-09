@@ -47,6 +47,11 @@ const parentSchema = z.object({
   tick: timestamp,
   index: z.number().int().min(0).max(4_294_967_295),
   score: decimal,
+  /**
+   * Parent's achieved shift. Absent on legacy/root jobs, where it means 0; new
+   * jobs always set it.
+   */
+  shift: z.number().int().min(0).max(168).optional(),
   ann: fixedBytes(ANN_BYTES),
 });
 
@@ -198,6 +203,7 @@ export const verdictPayloadSchema = z
     duplicate: z.boolean(),
     reasonCode: errorCode.optional(),
     score: decimal.optional(),
+    shift: z.number().int().min(0).max(168).optional(),
     credit: decimal.optional(),
     provider: z
       .object({
@@ -226,6 +232,7 @@ export const creditPayloadSchema = z.object({
   acceptedShares: z.number().int().min(0),
   creditedScore: decimal,
   pendingScore: decimal,
+  creditedShift: z.number().int().min(0).optional(),
   unit: z.literal("score"),
 });
 

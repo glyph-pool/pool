@@ -7,9 +7,9 @@ guide.
 
 ## 1. Overview
 
-The provider is the only Qubic path. The job manager turns provider state into
-GPP/1 root jobs, leases a provider identity to each rig, persists the mapping,
-and submits accepted shares to the provider exactly once.
+The provider is the only Qubic path. The job manager turns provider tree state
+into GPP/1 depth-aware jobs, leases a provider identity to each rig, persists the
+mapping, and submits accepted shares to the provider exactly once.
 
 ```text
 provider context/assignments/anchor
@@ -18,7 +18,7 @@ provider context/assignments/anchor
 ProviderJobSource ──► glyph-task-v1 artifact (TaskArtifactStore)
         │                    │
         ├── identity lease ──┤
-        ├── root ANN         │
+        ├── tree/parent ANN  │
         ▼                    ▼
    miningStore.saveJob   GET /v1/tasks/:sha256
         │
@@ -104,19 +104,60 @@ The URL base is configuration, never a provider/vendor host. A miner must verify
 the SHA-256 and size before scoring; the pool verifies the same values before
 issuing the job.
 
-## 4. Root job
+## 4. Parent selection and depth
 
-Every job is a root job on the selected assignment:
+For the leased identity the source reads `GET /v1/ant/tree/{identity}` page by
+page (at most `parentPolicy.maxTreePages`, 64 nodes per page) and rejects the
+tree unless its identity and epoch match the leased identity and the tree tick
+is at least the anchor tick.
+
+A stored node is eligible only when all of these hold:
+
+- `selfTick` is in the current epoch (`>= initialTick`) and not after the anchor;
+- `shift <= taskData.shiftLimit` and `shift <= 168`;
+- `anchorTick <= selfTick <= anchor`;
+- `1 <= depth < parentPolicy.maxDepth` (the pool's own depth cap);
+- effective children `< breadth cap`, where effective children is
+  `max(provider childCount, jobs this pool issued from that parent)` and the cap
+  is `min(pool maxParentChildren, provider maxChildrenPerParent)` when the
+  provider cap is non-zero.
+
+Eligible nodes are partitioned by headroom (`shift < shiftLimit`). Headroom
+candidates are considered first because only they can advance the frame; within
+each class the consensus ranking applies: **higher shift, then lower error**,
+with depth only as a diversity tie-break. The first
+`parentPolicy.maxParentAttempts` candidates have their ANN fetched from
+`GET /v1/ant/parents/{tick}/{index}/ann`; the response must be `ok`, report the
+same `parentTick`/`parentIndex`/`epoch`, and decode to exactly 34,816 bytes. A
+mismatched or unavailable ANN is skipped, never repaired.
+
+The virtual root is used **only** when the identity tree is empty (bootstrap):
 
 - `parent.tick = 0`
-- `parent.index = 4294967295` (uint32 max)
+- `parent.index = 4294967295` (uint32 max, the only root sentinel)
 - `parent.score = 4294967295`
+- `parent.shift = 0`
 - `parent.ann` = the identity's provider root ANN, exactly 34,816 bytes
-- `task` = the verified `glyph-task-v1` descriptor above
+
+When the tree is non-empty but no node is safe, **no job is issued**. Re-rooting
+would discard inherited shift and consume the shared epoch node budget. A malformed
+tree, parent ANN, or a tree from another identity/epoch fails closed.
+
+The pool also spaces new jobs per identity (`parentPolicy.identityJobIntervalMs`,
+default the provider refresh interval) and records every used parent in
+`provider_parent_states`. This is the pool's own breadth/depth throttle; the
+provider's protocol child cap is currently 0 (unbounded).
+
+Every job carries:
+
+- `parent.shift` from the selected node (0 for the root), including the GPP/1
+  wire payload; a legacy payload without the field decodes as 0;
+- `task` = the verified `glyph-task-v1` descriptor above (its `shiftLimit` is
+  also persisted with the job mapping for local re-validation);
 - `nonce.min = context.nonceRules.kMin`, `nonce.max = context.nonceRules.kMax`
   (epoch 243: `0..255`); this is the pool search-index range, not the provider
-  nonce.
-- `algorithm = { id: "bpp9000", version: <configured scorer build> }`
+  nonce;
+- `algorithm = { id: "bpp9000", version: <configured scorer build> }`.
 
 Two different 32-byte values are intentionally kept apart:
 
@@ -157,34 +198,44 @@ than rigs therefore produce deterministic queueing, not double assignment.
 3. **Lease** one eligible identity to the requesting rig for the epoch.
 4. **Fetch/cache** the identity root ANN and the task artifact for
    `(epoch, anchorTick, hashes)`.
-5. **Build** the root job, persist it with `miningStore.saveJob`, and persist
-   `provider_job_identities` (`jobId -> identity/epoch/rig/user/anchor/threshold`).
+5. **Select** the parent from the identity tree (or the root only for an empty
+   tree), persist the job with `miningStore.saveJob`, and persist
+   `provider_job_identities`
+   (`jobId -> identity/epoch/rig/user/anchor/threshold/parent/shift limit`).
    A re-issued job for the same identity/anchor retires the previous one.
 6. **Serve** `epoch`, `difficulty`, `job`, and `epochMiningSeed` as the GPP
    snapshot. Jobs are cached by `(epoch, anchorTick, identity)` while their
    deadline is live.
-7. **Accept** shares through the gateway. The pool scorer decides acceptance
-   with the same job inputs and the epoch mining seed.
+7. **Accept** shares through the gateway. The pool scorer re-scores with the
+   same job inputs and the epoch mining seed, including `parent.shift` and the
+   task `shiftLimit`; the depth gate is applied before recording.
 8. **Submit** accepted, non-final shares once (see below).
 9. **Finalize** the share only from a provider verdict.
 
 `saveJob` is idempotent for identical content and fails if a job ID is re-issued
 with different content. A new epoch or anchor always produces a new job ID.
 
-## 7. Score and threshold direction
+## 7. Score, shift, and local acceptance
 
-bpp9000 score is an **error count**. Lower is better.
+bpp9000 score is an **error count**. Lower is better, but shift wins first.
 
-- Provider acceptance: `score <= provider threshold` (context `threshold`, 4350
-  at epoch 243).
-- `job.thresholds.pool` carries that error-count maximum.
-- `job.thresholds.network` carries the provider `advanceThreshold`.
-- `difficulty.pool` and `difficulty.network` expose the same values.
+- Stage floor: `shift > 0 || score <= thresholds.pool`. The context threshold is
+  4350 at epoch 243; a shifted child may legitimately have a higher error.
+- Anchor bound: `shift <= taskData.shiftLimit` (6 at epoch 243) and `<= 168`.
+- Depth bound: a non-root child must strictly beat its parent **re-rated on the
+  child's task data** — higher shift, then lower error. The recorded
+  `parent.score` is never sufficient, and the scorer's parent shift must match
+  `job.parent.shift`.
+- Root children are exempt from the improvement rule but still obey the floor
+  and shift bound.
+- `job.thresholds.pool` carries the provider error-count threshold;
+  `job.thresholds.network` carries `advanceThreshold`; `difficulty` exposes both.
 
-The submission worker re-checks `score <= pool threshold` before submitting, so
-a stale or incorrect gateway comparison can never submit a known-unacceptable
-solution. Above-threshold shares are finalized as `rejected` with
-`SCORE_ABOVE_THRESHOLD` and receive no credit.
+The gateway and the submission worker both apply this gate. If the scorer
+cannot supply the child shift or the parent-on-task rating, the pool fails
+closed: the share is not submitted and no credit is written. A failed floor is
+`SCORE_ABOVE_THRESHOLD`; an over-limit shift is `SHIFT_ABOVE_LIMIT`; a
+non-improving child is `PARENT_NOT_BEATEN`. None receive credit.
 
 ## 8. Provider submission and exactly-once rules
 
@@ -216,10 +267,24 @@ network call and survives restarts.
   a share rejection.
 - **Provider `pending`**: state `awaiting_verdict`; later polls resolve by
   `dedupId` lookup and never resubmit.
-- **Accepted**: record a final provider verdict with `status = accepted`, the
-  provider status/verdict, dedup reference, provider score when available (via
-  lookup), and `credit = the share's verified score`. Only accepted verdicts
-  credit.
+- **Accepted**: provider acceptance is provisional until the solution has an
+  on-chain commit. The share stays non-final with submission state
+  `accepted_uncommitted`; the worker polls `lookupSolutions(dedupId)` until the
+  receipt has `onchain`, then writes a final accepted verdict with the dedup
+  reference, the provider-computed score/shift when present (otherwise the
+  verified local score/shift), and a deterministic weight credit.
+  A retraction (`rejected`, `expired`, `parent_gone`, `publish_failed`) before
+  onchain becomes a final rejection/stale with no credit.
+- **Uncommitted timeout**: if no onchain commit appears within
+  `uncommittedTimeoutMs` (default 1 hour), the share is finalized `stale` with
+  `PROVIDER_UNCOMMITTED` and no credit. A later commit is an operator
+  reconciliation, never a silent rewrite.
+- **Final history**: `#writeFinalVerdict` never overwrites a final share. A
+  late conflicting provider outcome is reported through `onError` and recorded
+  on the submission journal as `final_conflict` for out-of-band reconciliation.
+- **Credit weight**: `w = max(8760 - min(error, 8760), 1) * (shift + 1)`, a
+  positive integer that increases with shift and decreases with error. The raw
+  error count is never used directly as credit.
 - **Rejected/duplicate/expired**: final with no credit.
 
 The worker selects shares that are non-final and whose pool-stage verdict is
@@ -242,7 +307,14 @@ verdict is never overwritten.
 | Root ANN missing, wrong identity/epoch, wrong length | No job. |
 | No eligible/live assignment, or all leased | Snapshot has the epoch but no job (queued). |
 | Scorer not ready (`scorerReady`) | Snapshot has the epoch but no job. |
-| Score above provider maximum | Final `rejected` / `SCORE_ABOVE_THRESHOLD`, no provider call, no credit. |
+| Shift-0 score above provider maximum | Final `rejected` / `SCORE_ABOVE_THRESHOLD`, no provider call, no credit. |
+| Shift above anchor limit | Final `rejected` / `SHIFT_ABOVE_LIMIT`, no provider call. |
+| Non-improving child | Final `rejected` / `PARENT_NOT_BEATEN`, no provider call; the 1M QU deposit is never risked on an unproven child. |
+| Parent-on-task rating or shift missing | Submission blocked; never guessed or replaced by `parent.score`. |
+| Tree empty | Root bootstrap job. |
+| Tree non-empty but no safe parent | No job; never re-root. |
+| Tree/parent ANN wrong identity/epoch/length | Fail closed; no job. |
+| Accepted but not onchain | `accepted_uncommitted`, no credit, lookup sweep until commit/retraction/timeout. |
 | Unknown submit outcome | Same idempotency key retried; never a new submission key. |
 | Duplicate solution | One provider submission; later duplicates final with no credit. |
 
@@ -252,8 +324,9 @@ verdict is never overwritten.
 | --- | --- |
 | `jobs`, `shares`, `verdicts`, `task_artifacts` | Shared mining/GPP persistence owned by the mining slice. |
 | `provider_identity_leases` | Durable epoch-scoped identity leases. |
-| `provider_job_identities` | Durable `jobId -> provider identity` mapping and threshold. |
-| `provider_submissions` | Durable submission journal, idempotency key, solution hash, verdict and backoff state. |
+| `provider_job_identities` | Durable `jobId -> provider identity`, parent `(tick,index,shift,depth,ANN hash)`, and task shift limit. |
+| `provider_parent_states` | Observed parent state and this pool's issued-child count, for breadth throttling. |
+| `provider_submissions` | Durable submission journal, idempotency key, solution hash, verdict, onchain reconciliation state and backoff. |
 
 Artifacts are content-addressed and reverified on read. Provider tokens are not
 persisted by this module.
@@ -261,9 +334,11 @@ persisted by this module.
 ## 11. Tests
 
 `test/jobs` runs against a mock HTTP provider serving the recorded epoch-243
-fixtures and a local Postgres. Coverage includes job construction from fixtures,
-artifact hash/size verification, epoch/anchor staleness, identity leases and
-queueing, duplicate solutions, accepted/rejected/duplicate verdicts, 5xx
-backoff with restart idempotency, 409 staleness, above-threshold rejection, and
-pending-verdict lookup without resubmission. No test submits to the live
-provider.
+fixtures and a local Postgres. Coverage includes root and depth job
+construction, headroom preference, over-limit/full/wrong-ANN parents, stale
+anchor and wrong-tree rejection, artifact hash/size verification, epoch/anchor
+staleness, identity leases and queueing, duplicate solutions,
+accepted/rejected/duplicate verdicts, 5xx backoff with restart idempotency, 409
+staleness, frame-0 rejection, shifted acceptance above the error threshold,
+accepted-without-onchain hold, retraction before onchain, and the migration's
+schema contract. No test submits to the live provider.

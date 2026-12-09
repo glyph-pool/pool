@@ -11,6 +11,7 @@ export {
   type ProviderJobReader,
   ProviderJobSource,
   type ProviderJobSourceOptions,
+  type ProviderParentPolicy,
 } from "./provider-source.ts";
 export {
   createProviderRuntime,
@@ -21,9 +22,11 @@ export {
 export {
   type ProviderIdentityLeaseRow,
   type ProviderJobIdentityRow,
+  type ProviderParentStateRow,
   type ProviderSubmissionRow,
   providerIdentityLeases,
   providerJobIdentities,
+  providerParentStates,
   providerSubmissions,
 } from "./schema.ts";
 export {

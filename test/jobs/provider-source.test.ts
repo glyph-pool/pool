@@ -6,7 +6,11 @@ import {
   createProviderJobSource,
   type ProviderJobSourceOptions,
 } from "../../src/jobs/provider-source.ts";
-import { providerIdentityLeases, providerJobIdentities } from "../../src/jobs/schema.ts";
+import {
+  providerIdentityLeases,
+  providerJobIdentities,
+  providerParentStates,
+} from "../../src/jobs/schema.ts";
 import { verifyGlyphTaskArtifact } from "../../src/jobs/task-artifact.ts";
 import { taskArtifactStore } from "../../src/mining/artifacts.ts";
 import { bytesToHex, sha256Hex } from "../../src/mining/hash.ts";
@@ -16,9 +20,14 @@ import { miningStore } from "../../src/mining/store.ts";
 import { JobSourceUnavailableError } from "../../src/mining/types.ts";
 import { ANN_BYTES } from "../../src/protocol/constants.ts";
 import { jobPayloadSchema } from "../../src/protocol/messages.ts";
-import { type AntRootAnn, createProviderClient } from "../../src/provider/index.ts";
+import {
+  type AntRootAnn,
+  type AntTreeNode,
+  createProviderClient,
+} from "../../src/provider/index.ts";
 import { loadFixture, TOKEN } from "../provider/fixtures.ts";
 import {
+  addTreeParent,
   type FixtureProvider,
   setAnchor,
   setEpoch,
@@ -32,6 +41,18 @@ const artifactHashes = new Set<string>();
 
 async function cleanup(): Promise<void> {
   for (const userId of userIds.splice(0)) {
+    const leases = await db
+      .select({ identity: providerIdentityLeases.identity })
+      .from(providerIdentityLeases)
+      .where(eq(providerIdentityLeases.userId, userId));
+    if (leases.length > 0) {
+      await db.delete(providerParentStates).where(
+        inArray(
+          providerParentStates.identity,
+          leases.map((lease) => lease.identity),
+        ),
+      );
+    }
     await db.execute(
       sql`delete from shares where job_id in (select id from jobs where user_id = ${userId})`,
     );
@@ -119,6 +140,8 @@ describe("ProviderJobSource", () => {
     expect(job.parent.tick).toBe(0);
     expect(job.parent.index).toBe(4_294_967_295);
     expect(job.parent.score).toBe(4_294_967_295n);
+    expect(job.parent.shift).toBe(0);
+    expect(result.shiftLimit).toBe(6);
     expect(job.parent.ann.byteLength).toBe(ANN_BYTES);
     expect(Buffer.from(job.parent.ann).toString("hex")).toBe(instance.state.rootAnn.annHex);
 
@@ -174,6 +197,11 @@ describe("ProviderJobSource", () => {
     expect(stored?.epoch.phase).toBe("mining");
 
     expect(mapping[0]?.poolThreshold).toBe("4350");
+    expect(mapping[0]?.parentTick).toBe(0);
+    expect(mapping[0]?.parentIndex).toBe(4_294_967_295);
+    expect(mapping[0]?.parentShift).toBe(0);
+    expect(mapping[0]?.parentDepth).toBe(0);
+    expect(mapping[0]?.taskShiftLimit).toBe(6);
 
     const lease = await db
       .select()
@@ -287,6 +315,195 @@ describe("ProviderJobSource", () => {
     expect(result.job).toBeNull();
     expect(result.epoch?.epoch).toBe(243);
     expect(result.difficulty?.pool).toBe(4350n);
+  });
+
+  it("builds a depth job from the provider tree with that parent's ANN and shift", async () => {
+    clock = 8_000_000;
+    const instance = await provider();
+    const userId = newUser();
+    const ann = Uint8Array.from({ length: ANN_BYTES }, (_, index) => index & 0xff);
+    const node: AntTreeNode = {
+      selfTick: 93_225_900,
+      selfIndex: 2,
+      parentTick: 93_225_800,
+      parentIndex: 1,
+      score: 120,
+      shift: 5,
+      childCount: 0,
+      anchorTick: 93_225_890,
+      depth: 2,
+      nonce: "ab".repeat(32),
+    };
+    addTreeParent(instance, node, ann);
+
+    const result = await source(instance).snapshotFor({ userId, rigId: "rig-depth" });
+    expect(result.shiftLimit).toBe(6);
+    const job = result.job;
+    expect(job).not.toBeNull();
+    if (!job) return;
+    rememberJob(job);
+
+    expect(job.parent.tick).toBe(node.selfTick);
+    expect(job.parent.index).toBe(node.selfIndex);
+    expect(job.parent.score).toBe(120n);
+    expect(job.parent.shift).toBe(5);
+    expect(Buffer.from(job.parent.ann).equals(Buffer.from(ann))).toBe(true);
+    // The wire payload carries the parent shift.
+    expect(miningJobToPayload(job).parent.shift).toBe(5);
+
+    const mapping = await db
+      .select()
+      .from(providerJobIdentities)
+      .where(eq(providerJobIdentities.jobId, job.jobId));
+    expect(mapping[0]).toMatchObject({
+      parentTick: node.selfTick,
+      parentIndex: node.selfIndex,
+      parentShift: 5,
+      parentDepth: 2,
+      taskShiftLimit: 6,
+    });
+    expect(bytesToHex(mapping[0]?.parentAnnSha256 ?? new Uint8Array())).toBe(
+      sha256Hex(job.parent.ann),
+    );
+
+    const stored = await miningStore.getJob(userId, job.jobId);
+    expect(stored?.job.parent).toMatchObject({ tick: node.selfTick, shift: 5 });
+  });
+
+  it("prefers a parent with shift headroom over a capped higher-shift node", async () => {
+    clock = 8_100_000;
+    const instance = await provider();
+    const userId = newUser();
+    const ann = new Uint8Array(ANN_BYTES).fill(0x11);
+    const capped: AntTreeNode = {
+      selfTick: 93_225_910,
+      selfIndex: 1,
+      parentTick: 93_225_800,
+      parentIndex: 1,
+      score: 10,
+      shift: 6,
+      childCount: 0,
+      anchorTick: 93_225_900,
+      depth: 1,
+      nonce: "",
+    };
+    const headroom: AntTreeNode = {
+      selfTick: 93_225_911,
+      selfIndex: 2,
+      parentTick: 93_225_800,
+      parentIndex: 1,
+      score: 400,
+      shift: 5,
+      childCount: 0,
+      anchorTick: 93_225_900,
+      depth: 1,
+      nonce: "",
+    };
+    addTreeParent(instance, capped, ann);
+    addTreeParent(instance, headroom, ann);
+
+    const result = await source(instance).snapshotFor({ userId, rigId: "rig-headroom" });
+    expect(result.job?.parent).toMatchObject({
+      tick: headroom.selfTick,
+      index: headroom.selfIndex,
+      shift: 5,
+      score: 400n,
+    });
+    if (result.job) rememberJob(result.job);
+  });
+
+  it("skips over-limit, full, and unsafe parents instead of falling back to root", async () => {
+    clock = 8_200_000;
+    const instance = await provider();
+    const userId = newUser();
+    const ann = new Uint8Array(ANN_BYTES).fill(0x22);
+    addTreeParent(
+      instance,
+      {
+        selfTick: 93_225_910,
+        selfIndex: 1,
+        parentTick: 1,
+        parentIndex: 1,
+        score: 100,
+        shift: 7, // above the anchor shift limit (6)
+        childCount: 0,
+        anchorTick: 93_225_900,
+        depth: 1,
+        nonce: "",
+      },
+      ann,
+    );
+    let result = await source(instance).snapshotFor({ userId, rigId: "rig-unsafe" });
+    expect(result.job).toBeNull();
+
+    clock += 10;
+    instance.state.tree.nodes = [];
+    addTreeParent(
+      instance,
+      {
+        selfTick: 93_225_912,
+        selfIndex: 2,
+        parentTick: 1,
+        parentIndex: 1,
+        score: 100,
+        shift: 3,
+        childCount: 1, // at the pool breadth cap
+        anchorTick: 93_225_900,
+        depth: 1,
+        nonce: "",
+      },
+      ann,
+    );
+    result = await source(instance).snapshotFor({ userId, rigId: "rig-unsafe" });
+    expect(result.job).toBeNull();
+
+    // A malformed/mismatched parent ANN is not repaired and not replaced by
+    // the root: no job is issued.
+    clock += 10;
+    instance.state.tree.nodes = [];
+    const node: AntTreeNode = {
+      selfTick: 93_225_913,
+      selfIndex: 3,
+      parentTick: 1,
+      parentIndex: 1,
+      score: 100,
+      shift: 3,
+      childCount: 0,
+      anchorTick: 93_225_900,
+      depth: 1,
+      nonce: "",
+    };
+    addTreeParent(instance, node, ann);
+    const entry = instance.state.parentAnns[`${node.selfTick}:${node.selfIndex}`];
+    if (entry) entry.parentIndex = node.selfIndex + 99;
+    result = await source(instance, { staleGraceMs: 0 }).snapshotFor({
+      userId,
+      rigId: "rig-unsafe",
+    });
+    expect(result.job).toBeNull();
+  });
+
+  it("rejects a stale anchor and a tree for the wrong identity", async () => {
+    clock = 8_300_000;
+    const instance = await provider();
+    const userId = newUser();
+    instance.state.context.tick =
+      (instance.state.anchor.tick ?? 0) + instance.state.context.freshnessWindowTicks + 1;
+    const result = await source(instance, { staleGraceMs: 0 }).snapshotFor({
+      userId,
+      rigId: "rig-stale-anchor",
+    });
+    expect(result.job).toBeNull();
+
+    clock += 10;
+    instance.state.context.tick = (instance.state.anchor.tick ?? 0) + 1;
+    instance.state.treeIdentityOverride = "A".repeat(60);
+    await expect(
+      source(instance, { staleGraceMs: 0 }).snapshotFor({
+        userId,
+        rigId: "rig-wrong-tree",
+      }),
+    ).rejects.toBeInstanceOf(JobSourceUnavailableError);
   });
 
   it("fails closed when the scorer is not ready", async () => {
