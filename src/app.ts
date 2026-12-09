@@ -13,8 +13,10 @@ import { configurationStatus, env, isProduction } from "./config.ts";
 import { db } from "./db/client.ts";
 import { miners, session as sessionTable, user } from "./db/schema.ts";
 import { ledgerRoutes } from "./ledger/routes.ts";
+import { registerMiningRoutes } from "./mining/artifacts.ts";
 import { checkReadiness } from "./readiness.ts";
 import { rigRoutes } from "./rigs/routes.ts";
+import { getMiningRuntimeStatus, publicMiningStatus } from "./runtime/status.ts";
 
 const SERVICE_NAME = "glyph-pool";
 const SERVICE_VERSION = packageJson.version;
@@ -171,6 +173,7 @@ export function createApp(): Hono<AppEnv> {
         service: SERVICE_NAME,
         version: SERVICE_VERSION,
         environment: env.NODE_ENV,
+        mining: publicMiningStatus(),
       },
       200,
       { "Cache-Control": "no-store" },
@@ -200,6 +203,7 @@ export function createApp(): Hono<AppEnv> {
 
   app.route("/v1", rigRoutes);
   app.route("/v1", ledgerRoutes);
+  registerMiningRoutes(app);
 
   app.get("/v1/me", async (c) => {
     const session = await resolveSession(c);
@@ -300,6 +304,7 @@ export function createApp(): Hono<AppEnv> {
           version: SERVICE_VERSION,
           uptimeSeconds: Math.floor(process.uptime()),
           ...configurationStatus,
+          mining: getMiningRuntimeStatus(),
         },
         recentUsers,
       },

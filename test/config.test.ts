@@ -7,6 +7,7 @@ const PRODUCTION: NodeJS.ProcessEnv = {
   REDIS_URL: "redis://redis:6379/0",
   BETTER_AUTH_URL: "https://pool.glyphq.org",
   WEB_ORIGIN: "https://pool.glyphq.org",
+  PUBLIC_API_BASE_URL: "https://api.pool.glyphq.org",
   BETTER_AUTH_SECRET: "z".repeat(48),
   TURNSTILE_SECRET_KEY: "turnstile-secret-value",
   TURNSTILE_SITE_KEY: "turnstile-site-key-value",
@@ -42,6 +43,41 @@ describe("production environment validation", () => {
     expect(() => parseEnv({ ...PRODUCTION, METRICS_TOKEN: "<metrics-token>" })).toThrow(
       /METRICS_TOKEN/,
     );
+  });
+
+  it("requires a public HTTPS API origin for task artifacts", () => {
+    expect(() => parseEnv({ ...PRODUCTION, PUBLIC_API_BASE_URL: undefined })).toThrow(
+      /PUBLIC_API_BASE_URL/,
+    );
+    expect(() =>
+      parseEnv({ ...PRODUCTION, PUBLIC_API_BASE_URL: "http://api.pool.glyphq.org" }),
+    ).toThrow(/PUBLIC_API_BASE_URL must use https/);
+    expect(() =>
+      parseEnv({ ...PRODUCTION, PUBLIC_API_BASE_URL: "https://api.pool.glyphq.org/v1/tasks" }),
+    ).toThrow(/origin without a path/);
+  });
+
+  it("rejects a public API origin that points at the provider host", () => {
+    expect(() =>
+      parseEnv({
+        ...PRODUCTION,
+        PROVIDER_BASE_URL: "https://provider.example/v1",
+        PROVIDER_API_TOKEN: "provider-token-value",
+        PUBLIC_API_BASE_URL: "https://provider.example",
+      }),
+    ).toThrow(/must not point at the provider host/);
+  });
+
+  it("accepts an HTTP public API origin outside production", () => {
+    const env = parseEnv({
+      NODE_ENV: "development",
+      DATABASE_URL: "postgres://glyph:glyph@localhost:5432/glyph_pool",
+      BETTER_AUTH_URL: "http://localhost:4000",
+      WEB_ORIGIN: "http://localhost:3000",
+      BETTER_AUTH_SECRET: "local-development-secret-0123456789",
+      PUBLIC_API_BASE_URL: "http://localhost:4000/",
+    });
+    expect(env.PUBLIC_API_BASE_URL).toBe("http://localhost:4000");
   });
 
   it("requires shared Redis storage", () => {

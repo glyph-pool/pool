@@ -6,6 +6,7 @@ import { reconcileAdminUserIds } from "../src/auth/admin.ts";
 import { configurationStatus, env } from "../src/config.ts";
 import { closeDatabase, db } from "../src/db/client.ts";
 import { miners, session as sessionTable, user } from "../src/db/schema.ts";
+import { getMiningRuntimeStatus } from "../src/runtime/status.ts";
 
 const BASE_URL = "http://localhost:4000";
 const PASSWORD = "glyph-pool-test-password";
@@ -256,6 +257,7 @@ describe("admin overview", () => {
       version: packageJson.version,
       uptimeSeconds: expect.any(Number),
       ...configurationStatus,
+      mining: getMiningRuntimeStatus(),
     });
     for (const value of Object.values(configurationStatus)) {
       expect(typeof value).toBe("boolean");

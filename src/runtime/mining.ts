@@ -1,0 +1,282 @@
+import type { Env } from "../config.ts";
+import { env } from "../config.ts";
+import type { Db } from "../db/client.ts";
+import {
+  type AssignmentLeaseStore,
+  createProviderRuntime,
+  PostgresAssignmentLeaseStore,
+  type ProviderRuntime,
+} from "../jobs/index.ts";
+import {
+  createMiningGateway,
+  EmptyJobSource,
+  type MiningGateway,
+  type MiningStore,
+  miningStore,
+  PostgresTaskArtifactStore,
+  type TaskArtifactStore,
+  UnavailableShareScorer,
+} from "../mining/index.ts";
+import type { RigIdentity } from "../rigs/index.ts";
+import { createHttpShareScorer, ScorerHttpClient } from "../scoring/index.ts";
+import { updateMiningRuntimeStatus } from "./status.ts";
+
+function log(event: string, fields: Record<string, unknown>): void {
+  console.log(JSON.stringify({ level: "info", event, ...fields }));
+}
+
+function logError(event: string, fields: Record<string, unknown>): void {
+  console.error(JSON.stringify({ level: "error", event, ...fields }));
+}
+
+export interface MiningRuntimeConfig {
+  providerBaseUrl?: string;
+  providerApiToken?: string;
+  scorerUrl?: string;
+  publicApiBaseUrl?: string;
+  scorerTimeoutMs: number;
+  scorerReadyTimeoutMs: number;
+  scorerReadyCacheMs: number;
+  uncommittedTimeoutMs: number;
+  allowedOrigins: string[];
+}
+
+/** The enabled runtime needs all four values; anything missing degrades the gateway. */
+export function resolveMiningRuntimeConfig(source: Env): {
+  config: MiningRuntimeConfig;
+  missing: string[];
+} {
+  const missing: string[] = [];
+  if (!source.PROVIDER_BASE_URL || !source.PROVIDER_API_TOKEN) {
+    missing.push("provider_not_configured");
+  }
+  if (!source.SCORER_URL) {
+    missing.push("scorer_not_configured");
+  }
+  if (!source.PUBLIC_API_BASE_URL) {
+    missing.push("public_api_base_url_not_configured");
+  }
+
+  return {
+    config: {
+      ...(source.PROVIDER_BASE_URL ? { providerBaseUrl: source.PROVIDER_BASE_URL } : {}),
+      ...(source.PROVIDER_API_TOKEN ? { providerApiToken: source.PROVIDER_API_TOKEN } : {}),
+      ...(source.SCORER_URL ? { scorerUrl: source.SCORER_URL } : {}),
+      ...(source.PUBLIC_API_BASE_URL ? { publicApiBaseUrl: source.PUBLIC_API_BASE_URL } : {}),
+      scorerTimeoutMs: source.SCORER_TIMEOUT_MS,
+      scorerReadyTimeoutMs: source.SCORER_READY_TIMEOUT_MS,
+      scorerReadyCacheMs: source.SCORER_READY_CACHE_MS,
+      uncommittedTimeoutMs: source.MINING_UNCOMMITTED_TIMEOUT_MS,
+      allowedOrigins: [
+        ...new Set([new URL(source.WEB_ORIGIN).origin, new URL(source.BETTER_AUTH_URL).origin]),
+      ],
+    },
+    missing,
+  };
+}
+
+export interface CachedScorerReadinessOptions {
+  baseUrl: string;
+  timeoutMs: number;
+  cacheMs: number;
+  client?: Pick<ScorerHttpClient, "ready">;
+  clock?: () => number;
+  onObserved?: (ready: boolean) => void;
+}
+
+/**
+ * `/readyz` gate for the job source. A probe result is reused for `cacheMs` so
+ * one snapshot refresh does not probe once per rig, and every failure is a
+ * truthful `false` rather than an assumed score.
+ */
+export function createCachedScorerReadiness(
+  options: CachedScorerReadinessOptions,
+): () => Promise<boolean> {
+  const client =
+    options.client ??
+    new ScorerHttpClient({
+      baseUrl: options.baseUrl,
+      timeoutMs: options.timeoutMs,
+      maxAttempts: 1,
+    });
+  const now = options.clock ?? Date.now;
+  let observedAt = Number.NEGATIVE_INFINITY;
+  let observed: boolean | null = null;
+  let inflight: Promise<boolean> | null = null;
+
+  return async () => {
+    if (observed !== null && now() - observedAt < options.cacheMs) {
+      return observed;
+    }
+    if (inflight) return await inflight;
+
+    inflight = (async () => {
+      try {
+        const readiness = await client.ready();
+        return readiness.ready;
+      } catch {
+        return false;
+      } finally {
+        inflight = null;
+      }
+    })();
+    const ready = await inflight;
+    observed = ready;
+    observedAt = now();
+    options.onObserved?.(ready);
+    return ready;
+  };
+}
+
+export interface MiningRuntimeDependencies {
+  artifactStore?: TaskArtifactStore;
+  miningStore?: MiningStore;
+  leaseStore?: AssignmentLeaseStore;
+  database?: Db;
+  authenticate?: (token: string) => Promise<RigIdentity | null>;
+  clock?: () => number;
+  scorerClient?: Pick<ScorerHttpClient, "ready">;
+}
+
+export interface MiningRuntimeOptions {
+  env?: Env;
+  dependencies?: MiningRuntimeDependencies;
+}
+
+export interface MiningRuntime {
+  gateway: MiningGateway;
+  provider: ProviderRuntime | null;
+  scorerReady: () => Promise<boolean>;
+  start(): void;
+  stop(): void;
+}
+
+export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningRuntime {
+  const sourceEnv = options.env ?? env;
+  const dependencies = options.dependencies ?? {};
+  const { config, missing } = resolveMiningRuntimeConfig(sourceEnv);
+  const store = dependencies.miningStore ?? miningStore;
+  const artifactStore = dependencies.artifactStore ?? new PostgresTaskArtifactStore();
+  const clock = dependencies.clock ?? Date.now;
+  const enabled = missing.length === 0;
+
+  updateMiningRuntimeStatus({
+    mode: "degraded",
+    reasons: enabled ? ["runtime_not_started"] : missing,
+    provider: {
+      configured: Boolean(config.providerBaseUrl && config.providerApiToken),
+      running: false,
+    },
+    scorer: { configured: Boolean(config.scorerUrl), ready: null },
+    gateway: { mounted: true },
+  });
+
+  if (!enabled) {
+    log("mining_runtime_degraded", { reasons: missing });
+    const gateway = createMiningGateway({
+      jobSource: new EmptyJobSource(),
+      scorer: new UnavailableShareScorer(),
+      store,
+      allowedOrigins: config.allowedOrigins,
+      now: clock,
+      ...(dependencies.authenticate ? { authenticate: dependencies.authenticate } : {}),
+    });
+    return {
+      gateway,
+      provider: null,
+      scorerReady: async () => false,
+      start: () => {
+        log("mining_runtime_degraded", { reasons: missing, phase: "start_skipped" });
+      },
+      stop: () => {
+        gateway.closeAll();
+        updateMiningRuntimeStatus({
+          mode: "stopped",
+          reasons: [...missing, "runtime_stopped"],
+          provider: { running: false },
+        });
+      },
+    };
+  }
+
+  const providerBaseUrl = config.providerBaseUrl as string;
+  const providerApiToken = config.providerApiToken as string;
+  const scorerUrl = config.scorerUrl as string;
+  const publicApiBaseUrl = config.publicApiBaseUrl as string;
+  let stopped = false;
+
+  const scorerReady = createCachedScorerReadiness({
+    baseUrl: scorerUrl,
+    timeoutMs: config.scorerReadyTimeoutMs,
+    cacheMs: config.scorerReadyCacheMs,
+    clock,
+    ...(dependencies.scorerClient ? { client: dependencies.scorerClient } : {}),
+    onObserved: (ready) => {
+      if (stopped) return;
+      updateMiningRuntimeStatus({
+        mode: ready ? "active" : "degraded",
+        reasons: ready ? [] : ["scorer_not_ready"],
+        scorer: { ready },
+      });
+      if (!ready) {
+        log("mining_scorer_unavailable", { ready: false });
+      }
+    },
+  });
+
+  const provider = createProviderRuntime({
+    providerBaseUrl,
+    providerApiToken,
+    publicApiBaseUrl,
+    artifactStore,
+    miningStore: store,
+    leaseStore: dependencies.leaseStore ?? new PostgresAssignmentLeaseStore(dependencies.database),
+    ...(dependencies.database ? { database: dependencies.database } : {}),
+    clock,
+    scorerReady,
+    uncommittedTimeoutMs: config.uncommittedTimeoutMs,
+    onSubmissionError: ({ shareId, message }) => {
+      logError("provider_submission_failed", { shareId, message });
+    },
+  });
+
+  const gateway = createMiningGateway({
+    jobSource: provider.jobSource,
+    scorer: createHttpShareScorer({
+      baseUrl: scorerUrl,
+      artifacts: artifactStore,
+      timeoutMs: config.scorerTimeoutMs,
+    }),
+    store,
+    allowedOrigins: config.allowedOrigins,
+    now: clock,
+    ...(dependencies.authenticate ? { authenticate: dependencies.authenticate } : {}),
+  });
+
+  return {
+    gateway,
+    provider,
+    scorerReady,
+    start: () => {
+      stopped = false;
+      provider.start();
+      updateMiningRuntimeStatus({
+        mode: "active",
+        reasons: [],
+        provider: { configured: true, running: true },
+        scorer: { configured: true },
+      });
+      log("mining_runtime_active", { publicApiBaseUrl, providerBaseUrl });
+    },
+    stop: () => {
+      stopped = true;
+      provider.stop();
+      gateway.closeAll();
+      updateMiningRuntimeStatus({
+        mode: "stopped",
+        reasons: ["runtime_stopped"],
+        provider: { running: false },
+      });
+    },
+  };
+}

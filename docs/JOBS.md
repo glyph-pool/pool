@@ -41,6 +41,27 @@ Runtime API (`src/jobs/index.ts`):
   start only the submission loop. The caller owns configuration, shutdown and
   HTTP wiring.
 
+The Bun entrypoint (`src/server.ts` → `src/runtime`) is that caller. It:
+
+1. verifies Postgres and the committed migration journal before serving;
+2. builds `createProviderRuntime` with `PostgresTaskArtifactStore`, the
+   Postgres lease store, `miningStore`, the cached scorer `/readyz` gate, and
+   `MINING_UNCOMMITTED_TIMEOUT_MS`;
+3. builds `createMiningGateway` with the provider job source,
+   `createHttpShareScorer({ baseUrl: SCORER_URL, artifacts })`, rig-token auth,
+   and `WEB_ORIGIN`/`BETTER_AUTH_URL` as the only browser origins;
+4. mounts `registerMiningRoutes(app)` for `/v1/tasks/:sha256`, `/gpp/v1`, and
+   `/v1/ws`, then upgrades WebSocket requests in `Bun.serve.fetch` before Hono;
+5. stops the submission worker and closes GPP sessions on SIGTERM/SIGINT.
+
+Runtime activation requires `PROVIDER_BASE_URL`, `PROVIDER_API_TOKEN`,
+`SCORER_URL`, and `PUBLIC_API_BASE_URL`. If any is missing the HTTP API and GPP
+session surface remain up, no job is issued, and `/v1/public/status` reports
+`mining.mode: "degraded"` with the missing component states. Even when all four
+are set, job issuance still fails closed until the scorer's `GET /readyz`
+reports ready. `/v1/admin/overview` exposes the same state plus machine-readable
+reasons (never URLs or tokens).
+
 No node is contacted and no score or credit is invented locally.
 
 ## 2. Provider reads and validation

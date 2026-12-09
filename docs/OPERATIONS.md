@@ -31,22 +31,34 @@ Status: scaffold. Targets are defined here; implementation and infrastructure fo
 `src/config` validates the environment with Zod at boot and exits non-zero on any missing or
 malformed required value. Required in production:
 
-`DATABASE_URL`, `REDIS_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `WEB_ORIGIN`, and a coherent
-`TURNSTILE_SECRET_KEY`/`TURNSTILE_SITE_KEY` pair unless `TURNSTILE_OPT_OUT=true`. Empty values and
-shipped placeholders (`change-me*`, `replace-with*`, `<...>`) are rejected.
+`DATABASE_URL`, `REDIS_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `WEB_ORIGIN`,
+`PUBLIC_API_BASE_URL`, and a coherent `TURNSTILE_SECRET_KEY`/`TURNSTILE_SITE_KEY` pair unless
+`TURNSTILE_OPT_OUT=true`. Empty values and shipped placeholders (`change-me*`, `replace-with*`,
+`<...>`) are rejected.
+
+`PUBLIC_API_BASE_URL` is the public API origin (HTTPS in production, no path/query/fragment) used
+only to build immutable `GET /v1/tasks/:sha256` URLs. It must not be the provider host; compose maps
+it from `API_ORIGIN`.
 
 Optional with defaults: `PORT=4000`, `HOST=0.0.0.0`, `LOG_LEVEL=info`, `DATABASE_POOL_MAX=10`,
 `COOKIE_DOMAIN` (empty preferred), `ADMIN_USER_IDS`, `TRUSTED_PROXY_CIDRS`, provider timeouts/poll
-interval, Glyph URL, R2 buckets, OTel endpoint, payout signer URL/token.
+interval, `SCORER_TIMEOUT_MS=20000`, `SCORER_READY_TIMEOUT_MS=2000`, `SCORER_READY_CACHE_MS=5000`,
+`MINING_UNCOMMITTED_TIMEOUT_MS=3600000`, Glyph URL, R2 buckets, OTel endpoint, payout signer
+URL/token.
 
 Startup order:
 
 1. validate config and fail closed if Postgres is unreachable;
-2. reconcile configured admin user IDs;
-3. start the HTTP/WS server;
-4. `/readyz` verifies Postgres, the committed migration journal, and Redis when configured; fail
-   readiness on any mismatch;
-5. start background jobs, acquiring leader locks.
+2. fail closed unless the committed migration journal is fully applied;
+3. reconcile configured admin user IDs;
+4. build the mining runtime/gateway (`src/runtime`); without provider, scorer, and
+   `PUBLIC_API_BASE_URL` it stays explicitly degraded rather than fabricating jobs;
+5. start the HTTP/WS server; the same listener serves normal HTTP through Hono and upgrades
+   `/gpp/v1` / `/v1/ws`;
+6. `/readyz` verifies Postgres, the committed migration journal, and Redis when configured; fail
+   readiness on any mismatch. Provider/scorer degradation does not fail readiness;
+7. the submission worker runs until SIGTERM/SIGINT, which stops it, closes sessions, and closes
+   Postgres.
 
 The API must not run migrations automatically. A one-shot migration job runs before the rollout:
 
@@ -81,7 +93,9 @@ bun run db:migrate      # apply in a controlled environment
 - Compose/Kubernetes liveness uses `/healthz`; Docker and compose healthchecks use `/readyz`.
 - The process fails closed at startup if Postgres is unreachable.
 - During provider degradation the API stays ready: miners keep sessions, public pages serve cached
-  data, and new work is paused.
+  data, and new work is paused. `/v1/public/status` and `/v1/admin/overview` expose
+  `mining.mode` plus provider/scorer component states; the public projection omits reasons and
+  configured values.
 - If Postgres or Redis is down, readiness fails and the edge stops routing new traffic. Existing WS
   sessions are closed with `1013`/`4009` after a drain period.
 - A failed liveness check restarts the container; a failed readiness check does not.

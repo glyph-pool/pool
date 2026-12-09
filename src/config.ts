@@ -10,6 +10,34 @@ const optionalValue = z
 
 const optionalUrl = optionalValue.pipe(z.url().optional());
 
+/**
+ * Public API origin used in immutable task artifact URLs. It must be a bare
+ * origin: a path, query, fragment or embedded credentials would produce an
+ * artifact URL that does not resolve to `GET /v1/tasks/:sha256`.
+ */
+const publicApiOrigin = optionalValue.pipe(z.url().optional()).transform((value, ctx) => {
+  if (!value) return undefined;
+  const url = new URL(value);
+  if (
+    url.pathname !== "/" ||
+    url.search.length > 0 ||
+    url.hash.length > 0 ||
+    url.username.length > 0 ||
+    url.password.length > 0
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      message: "must be an origin without a path, query, fragment, or credentials",
+    });
+    return z.NEVER;
+  }
+  return url.origin;
+});
+
+const positiveInteger = (fallback: number) => z.coerce.number().int().positive().default(fallback);
+
+const nonNegativeInteger = (fallback: number) => z.coerce.number().int().min(0).default(fallback);
+
 const commaSeparated = z
   .string()
   .optional()
@@ -53,7 +81,14 @@ const envSchema = z.object({
   TRUSTED_PROXY_CIDRS: commaSeparated,
   PROVIDER_BASE_URL: optionalUrl,
   PROVIDER_API_TOKEN: optionalValue,
+  /** Public origin miners use to fetch `/v1/tasks/:sha256`; never the provider. */
+  PUBLIC_API_BASE_URL: publicApiOrigin,
   SCORER_URL: optionalUrl,
+  SCORER_TIMEOUT_MS: positiveInteger(20_000),
+  SCORER_READY_TIMEOUT_MS: positiveInteger(2_000),
+  SCORER_READY_CACHE_MS: nonNegativeInteger(5_000),
+  /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
+  MINING_UNCOMMITTED_TIMEOUT_MS: nonNegativeInteger(3_600_000),
   ADMIN_USER_IDS: adminUserIds,
 });
 
@@ -120,6 +155,22 @@ export function parseEnv(source: NodeJS.ProcessEnv): Env {
       problems.push(
         "BETTER_AUTH_URL must be the same origin as WEB_ORIGIN; browser auth goes through the web /api proxy",
       );
+    }
+
+    if (!env.PUBLIC_API_BASE_URL) {
+      problems.push(
+        "PUBLIC_API_BASE_URL is required in production for immutable task artifact URLs",
+      );
+    } else if (!env.PUBLIC_API_BASE_URL.startsWith("https://")) {
+      problems.push("PUBLIC_API_BASE_URL must use https in production");
+    }
+
+    if (
+      env.PUBLIC_API_BASE_URL &&
+      env.PROVIDER_BASE_URL &&
+      new URL(env.PUBLIC_API_BASE_URL).host === new URL(env.PROVIDER_BASE_URL).host
+    ) {
+      problems.push("PUBLIC_API_BASE_URL must not point at the provider host");
     }
 
     if (!env.REDIS_URL) {
