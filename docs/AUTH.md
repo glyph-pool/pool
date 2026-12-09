@@ -1,7 +1,12 @@
 # Authentication and sessions
 
-Status: scaffold. This is the intended better-auth 1.7.x configuration for `src/auth`; no auth code
-is checked in yet. Web uses cookie sessions, the TUI miner uses a bearer token.
+Status: implemented for the local auth slice. `src/auth/index.ts` configures better-auth 1.7.x;
+web uses cookie sessions, the TUI uses a bearer token. Redis secondary storage and rate limiting
+remain production work and are not wired into the local slice.
+
+Later sections describe the target security model as well as the current slice. Where a control is
+not implemented yet (Redis failover, `/v1/admin/*` guards, payout step-up, transaction rate limits),
+the text says so. Do not treat aspirational limits as live behavior.
 
 ## 1. Model
 
@@ -15,64 +20,50 @@ is checked in yet. Web uses cookie sessions, the TUI miner uses a bearer token.
 One account system: the same username and password work in the browser and the TUI. Signing in to
 either creates a normal better-auth session; the TUI simply receives the token instead of a cookie.
 
-## 2. better-auth configuration intent
+## 2. better-auth configuration
+
+`src/auth/index.ts` is the source of truth. The implemented contract:
 
 ```ts
-// src/auth/index.ts (shape only, not implemented)
 betterAuth({
   appName: "Glyph Pool",
   baseURL: env.BETTER_AUTH_URL,
   basePath: "/api/auth",
   secret: env.BETTER_AUTH_SECRET,
-  database: drizzleAdapter(db, { provider: "pg" }),
-  secondaryStorage: redisSecondaryStorage,
+  database: drizzleAdapter(db, { provider: "pg", schema }),
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 12,
     maxPasswordLength: 128,
+    autoSignIn: true,
   },
-  user: { modelName: "users" },
   session: {
-    modelName: "sessions",
     expiresIn: 60 * 60 * 24 * 7,
     updateAge: 60 * 60 * 24,
     cookieCache: { enabled: true, maxAge: 60 },
   },
   advanced: {
-    useSecureCookies: env.NODE_ENV === "production",
-    crossSubDomainCookies: {
-      enabled: Boolean(env.COOKIE_DOMAIN),
-      domain: env.COOKIE_DOMAIN,
-    },
-    defaultCookieAttributes: {
-      httpOnly: true,
-      sameSite: "lax",
-      secure: env.NODE_ENV === "production",
-      path: "/",
-    },
+    useSecureCookies: isProduction,
+    defaultCookieAttributes: { httpOnly: true, sameSite: "lax", secure: isProduction, path: "/" },
+    // only when COOKIE_DOMAIN is set:
+    crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN },
   },
-  trustedOrigins: [env.WEB_ORIGIN],
-  rateLimit: { enabled: true, storage: "secondary-storage", window: 60, max: 60 },
+  trustedOrigins: [env.WEB_ORIGIN, env.BETTER_AUTH_URL],
   plugins: [
-    username({
-      minUsernameLength: 3,
-      maxUsernameLength: 24,
-      immutableUsername: false,
-      usernameNormalization: (value) => value.toLowerCase(),
-    }),
+    username({ minUsernameLength: 3, maxUsernameLength: 24 }),
     bearer(),
     admin({ defaultRole: "user", adminRoles: ["admin"] }),
-    captcha({
-      provider: "cloudflare-turnstile",
-      secretKey: env.TURNSTILE_SECRET_KEY,
-      endpoints: ["/sign-up/email", "/sign-in/username"],
-    }),
+    // only when TURNSTILE_SECRET_KEY is set:
+    captcha({ provider: "cloudflare-turnstile", endpoints: ["/sign-up/email", "/sign-in/username"] }),
   ],
 });
 ```
 
-Exact constructor arguments live in the implementation; the properties above are the contract:
-username + password, bearer conversion, admin roles, Turnstile, Redis-backed sessions and limits.
+Model names are the better-auth defaults: `user`, `session`, `account`, `verification`. The
+Drizzle schema stores snake_case SQL columns while exposing the camelCase field names better-auth
+expects. Redis secondary storage and Redis-backed rate limits are not wired into this slice:
+sessions are read from Postgres, the 60-second cookie cache is enabled, and better-auth's in-memory
+rate limiter is used (disabled by default outside production).
 
 ## 3. Username policy
 
@@ -81,9 +72,10 @@ username + password, bearer conversion, admin roles, Turnstile, Redis-backed ses
 - 3–24 characters, `^[a-z0-9_]+$` after normalization. No dots, dashes, spaces, confusables or
   Unicode homoglyphs.
 - Reserved names are rejected: `admin`, `administrator`, `root`, `system`, `glyph`, `support`,
-  `pool`, `api`, `moderator`, plus names starting with `glyph_` or `_`.
-- Username changes are allowed at most once per 30 days and are audited. The old username is
-  reserved for 90 days to prevent impersonation.
+  `pool`, `api`, `moderator`, plus names starting with `glyph_`.
+- Username changes are allowed by better-auth, but the once-per-30-days cooldown, audit trail and
+  90-day old-name reservation are not implemented in this slice. Do not claim those guarantees
+  until `username_history` and the change guard exist.
 - Uniqueness is enforced by a database unique index on the normalized username, not by a pre-check
   race.
 
@@ -113,18 +105,24 @@ better-auth's credential flow expects an email, but the product is username-only
 
 1. Browser posts to `https://api.pool.glyphq.org/api/auth/sign-up/email` or
    `/api/auth/sign-in/username` with `credentials: "include"`.
-2. better-auth sets the session cookie. In production the cookie is `Secure`, `HttpOnly`,
-   `SameSite=Lax`, `Path=/`, `Domain=.pool.glyphq.org`, so both the web host and API host receive
-   it. In local development `COOKIE_DOMAIN` is empty and the cookie is host-only.
+2. better-auth sets the session cookie. Locally `NODE_ENV` is not `production`, `COOKIE_DOMAIN`
+   is empty and the cookie is host-only (`localhost`) with `Secure` off. This is intentional for
+   plain-HTTP local development across `localhost:3000` and `localhost:4000`; ports are not part of
+   cookie scope. In production `NODE_ENV=production` sets `Secure`, and `COOKIE_DOMAIN=.pool.glyphq.org`
+   shares the cookie between `pool.glyphq.org` and `api.pool.glyphq.org`. The domain is read from
+   configuration and is never hardcoded.
 3. Web SSR calls authenticated endpoints on the API host with the forwarded cookie. The API
    resolves the session and returns data; the cookie is never exposed to client JavaScript.
-4. Sign-out calls `/api/auth/sign-out`, deletes the Redis entry and expires the cookie.
-5. `trustedOrigins` is exactly the web origin plus local development. Origin checks are enforced on
-   state-changing requests; requests without a matching `Origin` are rejected for cookie auth.
+4. Sign-out calls `/api/auth/sign-out`, deletes the session row in Postgres, clears the cookie cache
+   cookie and expires the session cookie.
+5. `trustedOrigins` is `[WEB_ORIGIN, BETTER_AUTH_URL]`. Origin checks are enforced on state-changing
+   browser requests; non-browser clients authenticate with the bearer token. Set `WEB_ORIGIN` to the
+   deployed web origin, not a wildcard.
 
 Cookie lifetime: 7 days, refreshed at most once per day (`updateAge`). The cookie cache is short
-(60 s) and only avoids a Redis round trip; revocation still wins because the session row is deleted
-and the cache key is invalidated.
+(60 s) and avoids a database read for that window. Revocation is authoritative once the cache
+expires; a stolen cookie cache is therefore valid for at most 60 s. Do not claim immediate
+revocation while the cache is enabled.
 
 ## 6. TUI bearer flow
 
@@ -151,25 +149,28 @@ The token is equivalent to a password for the session lifetime. It is never logg
 error bodies, and never written to shell history by the TUI. `Bun.secrets` uses the OS keychain;
 plain-text fallback files are not acceptable.
 
-## 7. Sessions and Redis secondary storage
+## 7. Sessions and storage
 
-- Postgres remains the source of truth for sessions; Redis is a read-through cache and the shared
-  rate-limit/verification store.
-- Key prefix `ba:`. Session cache TTL is at most the remaining session lifetime. Deleting a session
-  deletes the cache key.
-- Redis outage: authentication fails closed with `503 auth_unavailable`; the pool does not fall back
-  to in-memory sessions in production. Existing WebSocket connections stay open until their next
+- In this slice Postgres is the only session store. Redis secondary storage and Redis-backed rate
+  limits are not wired; the 60-second cookie cache is active and better-auth's in-memory limiter is
+  used (it is disabled outside production by default).
+- Production target: Redis becomes a read-through cache and the shared rate-limit/verification
+  store, with key prefix `ba:` and a TTL bounded by the session lifetime. Deleting a session must
+  delete the cache key.
+- When Redis is added, an outage must fail authentication closed with `503 auth_unavailable`; do
+  not fall back to in-memory sessions. Existing WebSocket connections stay open until their next
   auth check, then close with a retryable error.
-- Session rotation on privilege change: promotion to admin, password change and ban all revoke all
+- Session rotation on privilege change: promotion to admin, password change and ban must revoke all
   sessions for the user except the current one where applicable.
-- Concurrent sessions are allowed, but the account page lists them with IP, user agent, creation and
-  last-use times; users can revoke any session. Admins can revoke all sessions for a user.
+- Concurrent sessions are allowed. Better-auth's core session list/revoke endpoints are mounted by
+  the auth handler; the pool does not add a session-management UI in this slice.
 
 ## 8. Roles and admin surface
 
 - Roles: `user` (default) and `admin`. No other role grants admin API access.
-- `admin()` provides role and ban fields plus `/api/auth/admin/*` endpoints. The pool additionally
-  guards `/v1/admin/*` with `requireAdmin` and records an audit event for every mutation.
+- `admin()` provides role and ban fields plus `/api/auth/admin/*` endpoints, which are mounted by the
+  auth handler. The pool-specific `/v1/admin/*` routes, `requireAdmin` guard and audit events are
+  not implemented in this slice.
 - Admin bootstrap is an out-of-band, audited database operation. The first registered user never
   becomes admin automatically.
 - Payout approval requires an admin session and a fresh step-up check (recent authentication,
@@ -182,9 +183,15 @@ plain-text fallback files are not acceptable.
 
 ## 9. Turnstile and rate limits
 
-Turnstile is server-verified with the secret key; the token is never trusted client-side. Expected
-action and allowed hostnames are pinned to the web origin. Verification failure is a hard failure
-except in explicit test environments with Turnstile test keys.
+Turnstile is server-verified with the secret key; the token is never trusted client-side. The
+`captcha()` plugin is installed only when `TURNSTILE_SECRET_KEY` is non-empty, and it protects
+`/sign-up/email` and `/sign-in/username` using the `x-captcha-response` header. Expected action and
+allowed hostnames are not pinned yet; do that when production Turnstile keys exist. Verification
+failure is a hard failure. Local development without the secret has no captcha.
+
+The limits above are target values. This slice does not emit `RateLimit-*` headers and does not
+configure the Redis-backed per-IP/user limits. Better-auth's built-in in-memory limiter applies in
+production unless `secondaryStorage` is added; local development is unlimited.
 
 | Surface | Limit |
 | --- | --- |

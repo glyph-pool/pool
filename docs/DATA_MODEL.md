@@ -1,8 +1,10 @@
 # Data model
 
-Status: scaffold. This is the target schema for `src/db`; no Drizzle schema or SQL migrations are
-checked in yet. `bun run db:generate` will emit reviewed SQL into `drizzle/`, and `bun run db:migrate`
-applies it as a separate deployment step.
+Status: target schema. The local auth slice checks in better-auth's tables (`user`, `session`,
+`account`, `verification`) and the minimal `miners` profile table. Every other section describes a
+later slice; the auth table names follow better-auth's singular defaults. `bun run db:generate`
+emits reviewed SQL into `drizzle/`, and `bun run db:migrate` applies it as a separate deployment
+step.
 
 ## 1. Conventions
 
@@ -22,18 +24,18 @@ applies it as a separate deployment step.
   CASCADE` on financial tables; FKs are `RESTRICT`.
 - Every table that external clients can query has an explicit index for its access path. Partial
   indexes are preferred for hot unresolved states.
-- No table stores plaintext tokens, provider secrets, password hashes outside `accounts`, or full
+- No table stores plaintext tokens, provider secrets, password hashes outside `account`, or full
   solutions. Solution bytes, when retained for disputes, live in R2 keyed by SHA-256.
 
 ## 2. Auth tables (better-auth)
 
-### `users`
+### `user`
 
 | Column | Type | Notes |
 | --- | --- | --- |
 | `id` | text PK | better-auth user ID |
-| `name` | text | Display name, defaults to username |
-| `email` | text not null | Synthetic `<username>@id.glyph-pool.invalid`, unique |
+| `name` | text not null | Display name, defaults to username |
+| `email` | text not null unique | Synthetic `<username>@id.glyph-pool.invalid` |
 | `email_verified` | boolean not null default false | Always false for synthetic addresses |
 | `image` | text null | Optional avatar key |
 | `username` | text not null unique | Normalized lower-case |
@@ -42,17 +44,17 @@ applies it as a separate deployment step.
 | `banned` | boolean not null default false | |
 | `ban_reason` | text null | |
 | `ban_expires` | timestamptz null | |
-| `username_changed_at` | timestamptz null | Enforces the 30-day change cooldown |
 | `created_at`, `updated_at` | timestamptz not null | |
 
-Indexes: unique `lower(username)` (stored normalized), unique `email`, index `role`.
+Indexes: unique `username` (stored normalized), unique `email`, index `role`. The 30-day username
+change cooldown column and `username_history` table are not implemented yet.
 
 ### `username_history`
 
 | Column | Type | Notes |
 | --- | --- | --- |
 | `id` | uuid PK | |
-| `user_id` | text not null FK → users | |
+| `user_id` | text not null FK → user | |
 | `username` | text not null | Previously used, normalized |
 | `changed_at` | timestamptz not null | |
 | `reusable_at` | timestamptz not null | `changed_at + 90 days` |
@@ -60,13 +62,13 @@ Indexes: unique `lower(username)` (stored normalized), unique `email`, index `ro
 Indexes: `(username, reusable_at)` for the signup reservation check; `(user_id, changed_at DESC)`.
 Rows are retained until `reusable_at`, then deleted by a cleanup job or ignored.
 
-### `sessions`
+### `session`
 
 | Column | Type | Notes |
 | --- | --- | --- |
 | `id` | text PK | |
 | `token` | text not null unique | Hashed or opaque per better-auth; never logged |
-| `user_id` | text not null FK → users | `ON DELETE CASCADE` is acceptable for auth rows |
+| `user_id` | text not null FK → user | `ON DELETE CASCADE` is acceptable for auth rows |
 | `expires_at` | timestamptz not null | |
 | `ip_address` | text null | Truncated/retained per policy |
 | `user_agent` | text null | |
@@ -75,14 +77,14 @@ Rows are retained until `reusable_at`, then deleted by a cleanup job or ignored.
 
 Indexes: `(user_id)`, `(expires_at)` for cleanup.
 
-### `accounts`
+### `account`
 
 | Column | Type | Notes |
 | --- | --- | --- |
 | `id` | text PK | |
 | `account_id` | text not null | Provider account identifier |
 | `provider_id` | text not null | `credential` for password auth |
-| `user_id` | text not null FK → users | |
+| `user_id` | text not null FK → user | |
 | `password` | text null | Password hash, only for `credential` |
 | `access_token`, `refresh_token`, `id_token` | text null | Unused for credentials; encrypted if ever used |
 | `access_token_expires_at`, `refresh_token_expires_at` | timestamptz null | |
@@ -91,7 +93,7 @@ Indexes: `(user_id)`, `(expires_at)` for cleanup.
 
 Constraints: unique `(provider_id, account_id)`; index `(user_id)`.
 
-### `verifications`
+### `verification`
 
 Standard better-auth verification storage: `id` text PK, `identifier`, `value`, `expires_at`,
 `created_at`, `updated_at`. Index `(identifier)`, `(expires_at)`. Values are short-lived and never
@@ -101,16 +103,18 @@ exposed. Used for one-time admin reset tokens and Turnstile-adjacent flows.
 
 ### `miners`
 
+The auth slice creates a minimal profile row per user. Provider identity, status and worker data
+are later-slice columns; do not assume they exist in the current migration.
+
 | Column | Type | Notes |
 | --- | --- | --- |
-| `id` | uuid PK | |
-| `user_id` | text not null FK → users | |
-| `label` | text not null | User-visible name |
-| `identity` | text null unique | Provider-assigned Qubic identity; null until claim confirmed |
-| `status` | text not null | `pending`, `active`, `paused`, `revoked` |
+| `id` | uuid PK | Application-generated UUIDv7 |
+| `user_id` | text not null FK → user | |
+| `display_name` | text not null | User-visible name |
 | `created_at`, `updated_at` | timestamptz not null | |
 
-Constraints: unique `(user_id, label)`; check `status` set. Index `(user_id, status)`.
+Index `(user_id)`. The later slice adds `label`, `identity` and `status` with a unique
+`(user_id, label)` constraint and a status check.
 
 ### `workers`
 
@@ -350,7 +354,7 @@ Constraints:
 | `ledger_txn_id` | uuid not null FK → ledger_transactions | Close transaction |
 | `signer_request_id` | text null unique | Idempotency at the signer |
 | `receipt_hash` | bytea null unique | Canonical signed receipt hash |
-| `approved_by` | text null FK → users | Admin user ID |
+| `approved_by` | text null FK → user | Admin user ID |
 | `approved_at`, `signed_at`, `broadcast_at`, `confirmed_at` | timestamptz null | |
 | `failure_code`, `failure_detail` | text null | Sanitized |
 | `created_at`, `updated_at` | timestamptz not null | |
@@ -458,4 +462,5 @@ contribution only; identity and payout destination are private.
   replica. A failed migration stops the rollout.
 - Destructive changes require a backup, an explicit review and a rollback plan; financial tables are
   never dropped in place.
-- There are no SQL migrations yet. The `drizzle/` directory is intentionally empty.
+- The auth slice's initial migration is `drizzle/0000_zippy_sasquatch.sql`; regenerate with
+  drizzle-kit, never edit an applied migration.

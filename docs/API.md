@@ -1,6 +1,8 @@
 # HTTP and WebSocket API
 
-Status: scaffold. This contract is what `src/api` will implement. No routes are live yet.
+Status: partially implemented. Live in the local auth slice: `GET /healthz`,
+`GET /v1/public/status`, `POST|GET /api/auth/*` and `GET /v1/me`. Everything else in this document
+describes later slices and is not routed yet.
 
 ## 1. Hosts and versions
 
@@ -141,11 +143,12 @@ better-auth's envelope; the pool does not wrap them.
 
 ## 7. Authenticated routes
 
-Cookie or bearer. Responses are `Cache-Control: no-store`.
+Cookie or bearer. Responses are `Cache-Control: no-store`. In this slice only `GET /v1/me` is
+implemented; the remaining rows describe later slices.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/v1/me` | Profile, role, linked miner count |
+| GET | `/v1/me` | Session user (`id`, `username`, display name, role, synthetic email) |
 | PATCH | `/v1/me` | Display name |
 | GET | `/v1/me/miners` | Miners with status and provider claim state |
 | POST | `/v1/me/miners` | Request a miner + provider identity claim |
@@ -213,9 +216,9 @@ Handshake and session rules:
 
 | Method | Path | Auth | Behaviour |
 | --- | --- | --- | --- |
-| GET | `/healthz` | none | Process liveness only; never checks dependencies |
-| GET | `/readyz` | none, internal network | 200 only if Postgres and Redis are reachable and migrations are current; provider/scorer degradation is reported but does not fail readiness |
-| GET | `/metrics` | `Authorization: Bearer $METRICS_TOKEN` | Prometheus text format; 404 without valid token |
+| GET | `/healthz` | none | Process liveness only; never checks dependencies. Implemented. |
+| GET | `/readyz` | none, internal network | 200 only if Postgres and Redis are reachable and migrations are current; provider/scorer degradation is reported but does not fail readiness. Not implemented. |
+| GET | `/metrics` | `Authorization: Bearer $METRICS_TOKEN` | Prometheus text format; 404 without valid token. Not implemented. |
 
 `/readyz` body:
 
