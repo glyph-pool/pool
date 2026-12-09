@@ -24,6 +24,7 @@
     "better-auth": "^1.7.30",
     "drizzle-orm": "^0.45.4",
     "hono": "^5.0.0",
+    "ioredis": "^6.1.1",
     "msgpackr": "^2.1.4",
     "openapi-fetch": "^0.17.0",
     "pino": "^10.4.0",

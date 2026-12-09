@@ -32,6 +32,8 @@ import {
   type ShareScoringInput,
 } from "./types.ts";
 
+const describeWithBun = typeof Bun === "undefined" ? describe.skip : describe;
+
 const DEFAULT_POOL_THRESHOLD = 4_350n;
 const DEFAULT_SCORE = 4_350n;
 const CLIENT_TIMEOUT_MS = 3_000;
@@ -282,7 +284,7 @@ afterAll(async () => {
   await closeDatabase();
 });
 
-describe("GPP/1 gateway authentication", () => {
+describeWithBun("GPP/1 gateway authentication", () => {
   it("rejects an unknown rig token before welcome", async () => {
     const harness = await startHarness({
       jobSource: makeJobSource(makeJob()),
@@ -363,7 +365,7 @@ describe("GPP/1 gateway authentication", () => {
   });
 });
 
-describe("GPP/1 gateway session", () => {
+describeWithBun("GPP/1 gateway session", () => {
   it("negotiates welcome and pushes epoch, job and difficulty", async () => {
     const identity = await createIdentity();
     const job = makeJob();
@@ -470,7 +472,7 @@ describe("GPP/1 gateway session", () => {
   });
 });
 
-describe("GPP/1 shares", () => {
+describeWithBun("GPP/1 shares", () => {
   async function readyWithJob(score = DEFAULT_SCORE, job = makeJob()) {
     const identity = await createIdentity();
     const scorer = new CountingScorer(score);
@@ -660,7 +662,7 @@ describe("GPP/1 shares", () => {
   });
 });
 
-describe("GPP/1 resume", () => {
+describeWithBun("GPP/1 resume", () => {
   it("resumes the session, replays verdicts and consumes the token", async () => {
     const identity = await createIdentity();
     const harness = await startHarness({

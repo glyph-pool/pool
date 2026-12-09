@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 const HEX = "0123456789abcdef";
 
 export function bytesToHex(bytes: Uint8Array): string {
@@ -21,9 +23,7 @@ export function hexToBytes(value: string): Uint8Array {
 }
 
 export function sha256(bytes: Uint8Array): Uint8Array {
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(bytes);
-  return new Uint8Array(hasher.digest());
+  return new Uint8Array(createHash("sha256").update(bytes).digest());
 }
 
 export function sha256Hex(bytes: Uint8Array): string {

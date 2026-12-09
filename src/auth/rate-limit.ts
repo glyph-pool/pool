@@ -1,4 +1,4 @@
-import { RedisClient } from "bun";
+import Redis from "ioredis";
 import { env } from "../config.ts";
 
 /**
@@ -56,29 +56,30 @@ export class RateLimitStorageUnavailable extends Error {
   }
 }
 
-let redisClient: RedisClient | null | undefined;
+let redisClient: Redis | null | undefined;
 let redisConnect: Promise<void> | undefined;
 
-function getRedisClient(): RedisClient | null {
+function getRedisClient(): Redis | null {
   if (!env.REDIS_URL) {
     return null;
   }
   if (redisClient === undefined) {
-    redisClient = new RedisClient(env.REDIS_URL, {
-      connectionTimeout: 2_000,
-      maxRetries: 2,
+    redisClient = new Redis(env.REDIS_URL, {
+      lazyConnect: true,
+      connectTimeout: 2_000,
+      maxRetriesPerRequest: 2,
       enableOfflineQueue: false,
     });
   }
   return redisClient;
 }
 
-async function getConnectedRedisClient(): Promise<RedisClient | null> {
+async function getConnectedRedisClient(): Promise<Redis | null> {
   const client = getRedisClient();
   if (!client) {
     return null;
   }
-  if (!client.connected) {
+  if (client.status === "wait" || client.status === "end") {
     redisConnect ??= client.connect().finally(() => {
       redisConnect = undefined;
     });
@@ -99,7 +100,7 @@ export async function consumeRateLimit(
     if (!client) {
       throw new RateLimitStorageUnavailable("REDIS_URL is not configured");
     }
-    reply = await client.send("EVAL", [CONSUME_SCRIPT, "1", `${KEY_PREFIX}${key}`, String(ttlMs)]);
+    reply = await client.eval(CONSUME_SCRIPT, 1, `${KEY_PREFIX}${key}`, String(ttlMs));
   } catch (error) {
     throw new RateLimitStorageUnavailable("Auth rate limit storage is unavailable", {
       cause: error,
@@ -165,7 +166,7 @@ export async function isRedisReachable(): Promise<boolean> {
     if (!client) {
       return true;
     }
-    await client.send("PING", []);
+    await client.ping();
     return true;
   } catch {
     return false;
