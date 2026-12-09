@@ -1,7 +1,8 @@
 # Pool architecture
 
-Status: scaffold. This document fixes boundaries and data flow; no runtime implementation is
-checked in yet. Module directories under `src/` carry `.gitkeep` placeholders.
+Status: auth, rigs and the GPP/1 gateway slice are implemented. This document fixes boundaries and
+data flow; provider job projection, the native scorer, ledger and payouts remain later slices.
+Module directories without runtime code still carry `.gitkeep` placeholders.
 
 ## 1. System context
 
@@ -11,7 +12,7 @@ checked in yet. Module directories under `src/` carry `.gitkeep` placeholders.
 | Pool API / WS | `pool` | Origin VPS Bun/Hono (current); Cloudflare Worker + DO target | Auth, GPP/1 gateway, share intake, ledger, payouts, admin |
 | Mining sessions | `pool` | Durable Object `MiningSession` (target) | One WebSocket session per miner, resume, credit, backpressure |
 | Provider feed | `pool` | Durable Object `ProviderFeed` (target) | One SSE/assignment feed per tenant, fan-out, resync |
-| Scorer | `scorer` | C++20 HTTP service on the origin VPS behind a private Tunnel | Stateless native scoring (bpp9000), library/CLI/HTTP/sidecar |
+| Scorer | `scorer` | C++20 shared library loaded with Bun `bun:ffi` | Stateless native scoring (bpp9000), in-process in the pool and in a miner worker; no sidecar |
 | Payout signer | `pool` (signer entrypoint) | Separate origin process with its own key | Consumes approved outbox intents, signs, broadcasts, reports results |
 | Database | external / `infra` | PostgreSQL 17 via Hyperdrive | Durable users, miners, epochs, shares, ledger, payouts |
 | Cache | Cloudflare DO storage / KV; Redis locally | — | Sessions, rate limits, SSE cursors, idempotency leases |
@@ -53,11 +54,12 @@ sequenceDiagram
     A->>R: cache lookup
     A->>P: query on miss
     A-->>W: JSON
-    B->>CF: https://api.pool.glyphq.org/api/auth/*
-    CF->>A: auth request
+    B->>CF: https://pool.glyphq.org/api/auth/*
+    CF->>W: same-origin Worker route
+    W->>A: /api/auth/* unchanged (proxy)
     A->>P: user + account
-    A->>R: session / rate limit
-    A-->>B: Set-Cookie Domain=.pool.glyphq.org
+    A->>R: rate limit
+    A-->>B: Set-Cookie (HttpOnly, host-only for the web origin)
 ```
 
 Middleware order in `src/api` (to be implemented):
@@ -65,8 +67,8 @@ Middleware order in `src/api` (to be implemented):
 1. Request ID (`crypto.randomUUID`) and structured pino logger.
 2. OpenTelemetry span, route template as span name.
 3. Security headers, CORS allowlist, body size limit.
-4. Redis-backed rate limit keyed by IP and, when present, user ID.
-5. Auth resolution: better-auth cookie session or bearer token.
+4. Redis-backed auth rate limit keyed by IP and, for sign-in, IP + username.
+5. Auth resolution: better-auth session cookie. GPP miners use opaque rig tokens, not this path.
 6. Zod request parsing at the boundary; handlers receive typed values.
 7. Response serialization; every error becomes RFC 9457 `application/problem+json`.
 
@@ -76,8 +78,10 @@ Public read endpoints are cacheable at the edge. Authenticated endpoints are `no
 ## 4. WebSocket and mining flow
 
 Miners connect to `wss://api.pool.glyphq.org/gpp/v1` with one MessagePack envelope per binary frame.
-The wire contract lives in the `protocol` repo (GPP/1); the pool implements the codec from the spec
-and conformance fixtures without importing a package. See [PROTOCOL.md](PROTOCOL.md).
+The wire contract lives in the `protocol` repo (GPP/1); `src/protocol` implements a strict profile
+walker plus canonical MessagePack codec, and its tests decode every published conformance fixture.
+`src/mining/gateway.ts` owns the session state machine and `src/mining/artifacts.ts` owns the task
+artifact endpoint and route registration. See [PROTOCOL.md](PROTOCOL.md).
 
 ```mermaid
 sequenceDiagram
@@ -87,44 +91,48 @@ sequenceDiagram
     participant P as Provider
     participant S as Scorer
     participant D as PostgreSQL
-    M->>A: WS upgrade + hello (bearer, version, caps)
-    A->>R: session lookup
-    A-->>M: welcome (versions, limits, resume token)
+    M->>A: WS upgrade + hello (rig token, version, caps)
+    A->>D: authenticateRigToken(token) -> rigId + userId
+    A-->>M: welcome (version, limits, rigId, userId, resume token)
+    A->>P: JobSource.snapshotFor({rigId, userId})
+    P-->>A: epoch phase, job, ANN, difficulty
+    A->>D: persist immutable job snapshot
     A-->>M: epoch + job + difficulty
-    A->>P: GET assignment (30 s poll / SSE expedite)
-    P-->>A: epoch phase, job, ANN bytes
-    A->>D: persist job snapshot
-    A-->>M: epoch + job
     M->>A: share.submit (client share id, nonce, solution)
-    A->>S: POST /score
-    alt scorer unavailable
-        A-->>M: retryable error (no row written)
-    else scorer rejects
-        A->>D: persist scorer_rejected
-        A-->>M: verdict.reject (local)
-    else scorer accepts
-        A->>D: insert share + score (idempotency, nonce)
-        A->>P: POST solution (dedup id)
-        P-->>A: accepted / pending / rejected
-        A->>D: verdict + final score credit
-        A-->>M: verdict + credit
+    A->>S: ShareScorer.scoreShare(job, nonce, solution)
+    alt scorer unavailable (default until FFI lands)
+        A-->>M: SCORER_UNAVAILABLE (no row written)
+    else error count above pool threshold
+        A->>D: share + final pool rejection
+        A-->>M: verdict (rejected, final, no credit)
+    else accepted
+        A->>D: share + provisional pool verdict
+        A-->>M: verdict (accepted, pool, final=false) when two-stage granted
+        Note over A,P: provider submission and provider-final verdict are injected later
     end
 ```
 
 Key properties:
 
-- **Session continuity.** The miner remains connected across jobs. Epoch and job pushes do not
-  require a new handshake. A reconnect uses the single-use resume token; the server replays
-  unacknowledged verdicts and the current `epoch`/`job`. If the token is invalid or expired, the
-  miner starts a fresh session and receives a full snapshot.
-- **Idempotency.** Every share carries a client-generated idempotency key. The database enforces
-  `(miner_id, client_share_id)` uniqueness; the provider dedup ID is also unique. Retries after a
-  timeout return the stored outcome instead of creating a second share.
-- **Backpressure.** The server advertises an outstanding-share credit window. Miners must stop
-  submitting when the window is exhausted; the server sends `credit` frames as verdicts settle.
+- **Session continuity.** The miner remains connected across job changes. A reconnect uses the
+  single-use resume token; the server replays recent Postgres verdicts and the current
+  `epoch`/`job`/`difficulty`. Invalid or expired tokens produce `RESUME_UNKNOWN` and a fresh hello.
+  Session and resume-token state is in-process for the current single-instance runtime; durable
+  job/share/verdict/artifact rows are in Postgres.
+- **Idempotency.** Every share carries a client-generated idempotency key. Postgres enforces
+  `(user_id, client_share_id)` uniqueness and `(job_id, solution_hash)` uniqueness. A
+  retransmission returns the stored verdict with `duplicate: true`; a different `shareId` for the
+  same full solution is a stale `SHARE_DUPLICATE` verdict, while the uint64 `share.nonce` is only a
+  search-index hint. The provider dedup id will reuse the same UUID when submission lands, and the
+  provider receives the full 32-byte solution as its nonce.
+- **Backpressure.** The server advertises `maxInflightShares` in `welcome`; the gateway rejects an
+  excess share with retryable `BACKPRESSURE` without closing the session. `credit` snapshots are
+  computed from stored verdicts; provisional pool acceptance is not published as
+  `pendingScore` because the score is an error count and provider credit is a separate mapping.
 - **Task artifacts.** ANN is transported as raw bytes in the job message. Larger task data is
-  content-addressed and fetched out of band from R2 over HTTPS with a SHA-256 check; it is never
-  inlined per job.
+  content-addressed and served out of band by `GET /v1/tasks/:sha256`; the endpoint verifies the
+  stored bytes against the address and length on every read and never serves a mismatched row.
+  R2/CDN delivery can replace the storage backend without changing the job descriptor.
 - **Hashrate reports** are telemetry for dashboards and rig alerts. They never affect credit.
 
 ## 5. Share and credit lifecycle
@@ -183,8 +191,7 @@ flowchart LR
     API --> PG
     API --> Redis[(Redis)]
     Worker --> Redis
-    API --> Scorer[scorer:4100]
-    Worker --> Scorer
+    Note over API,Worker: scorer is an in-process bun:ffi library
     API -->|HTTPS + SSE| Provider[(mining provider)]
     Worker -->|HTTPS + SSE| Provider
     API -->|read-only| Glyph[(Glyph API)]
@@ -193,8 +200,8 @@ flowchart LR
 ```
 
 - `api` and `worker` use the same image with different commands. Only `api` publishes 4000.
-- `scorer`, Postgres and Redis stay on the private Docker network; only Caddy is reachable from the
-  tunnel.
+- Postgres and Redis stay on the private Docker network; only Caddy is reachable from the tunnel.
+  The scorer is a shared library loaded by the API/worker process, not a network service.
 - The signer is not part of the pool image. It has its own network policy, KMS permissions and no
   database credentials.
 - Containers run as the non-root `bun` user, with health checks and read-only root filesystems where
@@ -207,7 +214,7 @@ flowchart LR
 | Provider 5xx / timeout | circuit breaker, error rate alert | Reads serve last known assignment with `provider_degraded`; submissions queue durably and retry; no credit without verdict |
 | Provider SSE disconnect | heartbeat timeout | Reconnect with `Last-Event-ID`; on 400/410 or cursor gap, full context resync |
 | Provider assignment stale | age > 2 poll intervals | Flag miners, stop issuing new jobs; do not invent work |
-| Scorer unavailable | readiness probe, request errors | No share row is written; the miner gets a retryable `SCORER_UNAVAILABLE`; intake backpressure; no unscored submission |
+| Scorer unavailable | readiness probe, injected scorer errors | No share row is written; the miner gets a retryable `SCORER_UNAVAILABLE`; no unscored submission, no credit |
 | Redis unavailable | readiness probe | Auth fails closed (503); public reads fall back to DB; WS resume disabled |
 | PostgreSQL unavailable | readiness probe, pool errors | API returns 503; WS stops accepting shares; never buffer credits in memory |
 | Duplicate share frame | unique constraint | Return stored verdict; no second provider submission |
@@ -226,7 +233,7 @@ flowchart LR
 | `src/db` | Drizzle client and schema definitions |
 | `src/glyph` | Read-only Glyph API client and cache |
 | `src/ledger` | Double-entry postings, balances, epoch ledger roots |
-| `src/mining` | Epoch/job state machine, share intake, assignment snapshots |
+| `src/mining` | GPP/1 session gateway, durable job/share/verdict store, task artifact endpoint |
 | `src/observability` | pino, OpenTelemetry, Prometheus metrics, health |
 | `src/payouts` | PPLNS calculation, payout batches, reconciliation, receipts |
 | `src/protocol` | GPP/1 envelope validation and MessagePack codecs |

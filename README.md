@@ -8,15 +8,15 @@ double-entry ledger, epoch settlement and payouts.
 - Data: PostgreSQL 17 (Drizzle), Redis 7
 - Protocol: GPP/1 over WSS, MessagePack, defined in the separate [`protocol`](https://github.com/glyph-pool/protocol) repo
 - Scoring: native C++ scorer service (`scorer`, port 4100), HTTP mode
-- Auth: better-auth 1.7.x, username + password, cookie for web, bearer for the TUI
+- Auth: better-auth 1.7.x, username + password, same-origin cookie for the browser; GPP miners use opaque rig tokens
 - Domain: `https://api.pool.glyphq.org`; web `https://pool.glyphq.org`
 
 ## Status: local auth slice
 
 The local vertical slice implements configuration validation, the Drizzle schema and migration,
-better-auth username/password sessions (cookie for web, bearer for the TUI), and the Hono app in
-`src/app.ts` with the Bun entry `src/server.ts`. Live routes are `/healthz`,
-`/v1/public/status`, `/api/auth/*` and `/v1/me`.
+better-auth username/password sessions (same-origin cookie for the browser), and the Hono app in
+`src/app.ts` with the Bun entry `src/server.ts`. Live routes are `/healthz`, `/readyz`,
+`/v1/public/status`, `/api/auth/*`, `/v1/me` and the rig routes.
 
 Not implemented yet: GPP/1 WebSocket, mining sessions, share intake, scoring, the ledger and
 payouts. Those module directories remain placeholders.
@@ -35,7 +35,7 @@ What is fixed by this repository:
 ```text
 pool/
 ├── src/
-│   ├── auth/           better-auth instance and session/bearer resolution
+│   ├── auth/           better-auth instance, admin bootstrap, Redis rate limits
 │   ├── db/             Drizzle client and schema
 │   ├── app.ts          Hono app, route groups, middleware
 │   ├── server.ts       Bun serve entrypoint
@@ -77,12 +77,13 @@ No npm, no Node. The lockfile is `bun.lock` and is committed.
 ## Configuration
 
 Copy `.env.example` to `.env` and fill only what is needed. The auth slice requires
-`DATABASE_URL`, `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL`. `PORT` defaults to `4000` and
-`WEB_ORIGIN` defaults to `http://localhost:3000`; `DATABASE_POOL_MAX` defaults to `10`.
-`COOKIE_DOMAIN` is optional: leave it empty for a local host-only cookie, or set
-`.pool.glyphq.org` in production so web and API share the session. `TURNSTILE_SECRET_KEY` is
-optional; captcha is enforced only when it is present. Provider, scorer and Redis variables are
-for later slices and are not read by the auth slice.
+`DATABASE_URL`, `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL`. `BETTER_AUTH_URL` and `WEB_ORIGIN`
+must be the same web origin in production because browser auth goes through the web `/api/*`
+proxy. `REDIS_URL` is required in production for shared rate limiting. `COOKIE_DOMAIN` is
+preferred empty (host-only); production accepts only `.pool.glyphq.org` when deliberately sharing
+with the API host. `ADMIN_USER_IDS` grants admin by immutable user ID; usernames never bootstrap
+admin. Turnstile requires both `TURNSTILE_SECRET_KEY` and `TURNSTILE_SITE_KEY` in production unless
+`TURNSTILE_OPT_OUT=true`. Provider, scorer and R2 variables remain for later slices.
 
 `PROVIDER_BASE_URL` is the only way to reach Qubic, and it is a placeholder
 (`https://provider.example`) in the example file. This repository contains no node URL, no node
@@ -95,7 +96,7 @@ submission.
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Request/WS flow, trust boundaries, ledger flow, Docker topology, failure modes |
 | [docs/PROVIDER.md](docs/PROVIDER.md) | Full provider capability matrix, auth, ETag, SSE, polling, idempotency, reconciliation |
-| [docs/AUTH.md](docs/AUTH.md) | better-auth config, username/synthetic email, bearer for TUI, cookies, Redis, Turnstile |
+| [docs/AUTH.md](docs/AUTH.md) | better-auth config, immutable usernames, synthetic email, cookies, Redis rate limits, Turnstile, admin IDs |
 | [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | Tables, keys, indexes and idempotency constraints |
 | [docs/API.md](docs/API.md) | Public, auth, me, admin, WS, health and error contracts |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | GPP/1 mapping to pool modules |

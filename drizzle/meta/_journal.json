@@ -8,6 +8,41 @@
       "when": 1796835897793,
       "tag": "0000_zippy_sasquatch",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796839431358,
+      "tag": "0001_rig_credentials",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796839457058,
+      "tag": "0002_mining_gateway",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796840933470,
+      "tag": "0003_share_solution_dedup",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796841160858,
+      "tag": "0004_provider_jobs",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796841288720,
+      "tag": "0005_parent_index_bigint",
+      "breakpoints": true
     }
   ]
 }

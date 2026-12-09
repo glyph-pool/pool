@@ -36,8 +36,18 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     env:
       DATABASE_URL: postgres://glyph:glyph@127.0.0.1:5432/glyph_pool
+      REDIS_URL: redis://127.0.0.1:6379/0
       BETTER_AUTH_URL: http://localhost:4000
       BETTER_AUTH_SECRET: ci-only-glyph-pool-secret-0123456789abcdef
       WEB_ORIGIN: http://localhost:3000
@@ -49,6 +59,13 @@ jobs:
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.x
+
+      - name: Check env example ships no placeholder secrets
+        run: |
+          if grep -Eq '^(BETTER_AUTH_SECRET|PROVIDER_API_TOKEN|TURNSTILE_SECRET_KEY|TURNSTILE_SITE_KEY|METRICS_TOKEN)=[^[:space:]]' .env.example; then
+            echo "required secret examples must be empty" >&2
+            exit 1
+          fi
 
       - name: Install dependencies
         run: bun install --frozen-lockfile

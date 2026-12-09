@@ -1,0 +1,1 @@
+ALTER TABLE "jobs" ALTER COLUMN "parent_index" SET DATA TYPE bigint;

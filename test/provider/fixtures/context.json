@@ -1,0 +1,43 @@
+{
+  "mode": "live",
+  "networkEpoch": 243,
+  "activatesAtEpoch": 228,
+  "epoch": 243,
+  "tick": 93225925,
+  "initialTick": 93210000,
+  "spectrumDigest": "cd106e5dbebb9b1097396cc8aa8c087b01b897b8d766356d2c5f4aa7e0ab2a97",
+  "topologyHash": "1dcc19941bb525e8a81fbdac612d3da92aba06e8753afb2974bcbea6a686d5da",
+  "dataHash": "38d8a7451776ab647e36d92e302f54a57b23ec615a53da5b851f7b3bd288ef86",
+  "threshold": 4350,
+  "freshnessWindowTicks": 15000,
+  "solutionCount": 300227,
+  "freeAnnSlots": 12282685,
+  "maxChildrenPerParent": 0,
+  "nonceRules": {
+    "modeMin": 2,
+    "modeMax": 2,
+    "lMask": 15,
+    "algoByte": 1,
+    "lMin": 1,
+    "lMax": 10,
+    "kMin": 0,
+    "kMax": 255
+  },
+  "advanceThreshold": 3504,
+  "populationThreshold": 1024,
+  "phase": {
+    "name": "mining",
+    "epoch": 243,
+    "initialTick": 93210000,
+    "missing": [],
+    "seedsDisagree": false,
+    "seedConfirmedAt": "2026-12-09T14:14:41.653524Z",
+    "taskAt": "2026-12-09T12:27:16.302865Z",
+    "haltedSince": "2026-12-09T12:00:12.509485Z",
+    "tickingSince": "2026-12-09T12:27:12.124034Z",
+    "firstAnchorTick": 93210003,
+    "firstAnchorAt": "2026-12-09T12:27:16.295722Z",
+    "latestAnchorTick": 93225924,
+    "prepare": "Mine: take the freshest anchor from the anchor events or GET /v1/ant/anchor."
+  }
+}

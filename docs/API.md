@@ -30,23 +30,22 @@ routed yet.
 
 ## 2. Authentication
 
-Two credentials resolve to the same session:
-
-| Credential | Used by | Header |
+| Credential | Used by | Transport |
 | --- | --- | --- |
-| Session cookie | Web | `Cookie` (HttpOnly, `Domain=.pool.glyphq.org`) |
-| Bearer session token | TUI / native miners | `Authorization: Bearer <token>` |
+| Session cookie | Browser | `Cookie` (HttpOnly, host-only for the web origin) |
+| Opaque rig token (`gpr_...`) | GPP miners | GPP handshake, issued and validated by the rig service |
 
 - Auth endpoints live under `/api/auth/*`. Session validation is `GET /api/auth/get-session`.
-- Sign-in for the TUI is `POST /api/auth/sign-in/username`; the token arrives in the `set-auth-token`
-  response header.
-- Sign-up is `POST /api/auth/sign-up/email` with `username` and password; the pool derives the
-  synthetic email. No mail is sent.
-- `/v1/me/*` accepts either credential. `/v1/admin/*` requires an admin session; payout approval
+  Browsers call this on the same origin; the web proxy forwards to the pool.
+- Sign-in is `POST /api/auth/sign-in/username`. Sign-up is `POST /api/auth/sign-up/email` with
+  `username` and password; the pool derives the synthetic email server-side. No mail is sent.
+- No bearer session token is issued. `set-auth-token` is not present, not exposed through CORS, and
+  stripped by the web proxy.
+- `/v1/me/*` requires the session cookie. `/v1/admin/*` requires an admin session; payout approval
   additionally requires a fresh step-up.
 - Missing or invalid credentials return `401` with code `auth_required`; insufficient role returns
   `403` with code `forbidden`.
-- See [AUTH.md](AUTH.md) for cookies, sessions, roles, Turnstile and bearer storage.
+- See [AUTH.md](AUTH.md) for cookies, sessions, roles, Redis rate limits, Turnstile and admin IDs.
 
 ## 3. Errors (RFC 9457)
 
@@ -74,6 +73,7 @@ Every error response uses `application/problem+json`:
 | `validation_failed` | 422 | Body/query validation |
 | `idempotency_conflict` | 409 | Same idempotency key, different request |
 | `rate_limited` | 429 | Limit exceeded; see `Retry-After` |
+| `auth_unavailable` | 503 | Rate-limit storage unavailable; auth fails closed |
 | `provider_degraded` | 503 | Provider unavailable; retry later |
 | `scorer_unavailable` | 503 | Scoring unavailable; shares held |
 | `epoch_closed` | 409 | Operation not valid for the epoch state |
@@ -144,7 +144,7 @@ better-auth's envelope; the pool does not wrap them.
 
 ## 7. Authenticated routes
 
-Cookie or bearer. Responses are `Cache-Control: no-store`. In this slice `GET /v1/me` and
+Session cookie. Responses are `Cache-Control: no-store`. In this slice `GET /v1/me` and
 `GET /v1/me/overview` are implemented; the remaining rows describe later slices.
 
 | Method | Path | Description |
@@ -263,23 +263,24 @@ Handshake and session rules:
 | Method | Path | Auth | Behaviour |
 | --- | --- | --- | --- |
 | GET | `/healthz` | none | Process liveness only; never checks dependencies. Implemented. |
-| GET | `/readyz` | none, internal network | 200 only if Postgres and Redis are reachable and migrations are current; provider/scorer degradation is reported but does not fail readiness. Not implemented. |
+| GET | `/readyz` | none, internal network | 200 only if Postgres is reachable, the committed Drizzle journal is applied exactly, and Redis (when configured) responds. Implemented. |
 | GET | `/metrics` | `Authorization: Bearer $METRICS_TOKEN` | Prometheus text format; 404 without valid token. Not implemented. |
 
 `/readyz` body:
 
 ```json
 {
-  "status": "ok",
+  "ready": true,
   "checks": {
     "database": "ok",
-    "redis": "ok",
     "migrations": "ok",
-    "scorer": "degraded",
-    "provider": "ok"
+    "redis": "ok"
   }
 }
 ```
+
+A 503 response uses the same shape with `ready: false`. Startup fails closed when Postgres is
+unreachable; deployment healthchecks probe `/readyz`, not `/healthz`.
 
 The web tier uses `/healthz` for its own liveness and `/v1/public/stats` for display; it never
 proxies `/metrics`.
@@ -288,15 +289,16 @@ proxies `/metrics`.
 
 | Group | Limit |
 | --- | --- |
-| Public reads | 300 per minute per IP |
-| Auth | See [AUTH.md](AUTH.md) |
+| Public reads | 300 per minute per IP (target) |
+| Auth | Redis-backed per-IP and per-IP+username rules; see [AUTH.md](AUTH.md) |
 | `/v1/me` reads | 120 per minute per user |
 | `/v1/me` writes | 30 per minute per user |
 | Admin | 120 per minute per admin |
 | WS handshakes | 10 per minute per IP; 30 per minute per user |
 
-Responses include `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`; 429 includes
-`Retry-After`. Rate limits use Redis and are enforced before handlers.
+Auth 429 responses include `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining` and
+`RateLimit-Reset`. Rate limits use Redis and are enforced before the auth handler; an unavailable
+Redis fails auth closed. Broader `/v1/*` per-user limits remain target work.
 
 CORS:
 

@@ -1,15 +1,16 @@
 # Provider integration
 
-Status: scaffold. This is the integration contract for `src/provider`; the client is not
-implemented yet. The provider is the pool's **only** path to Qubic. No node RPC, node socket, node
-credential or node URL may exist anywhere in this repository.
+Status: implemented in `src/provider` as an app-independent client. The composition root supplies
+its values; wiring lives outside this module. The provider is the pool's **only** path to Qubic. No node RPC, node socket, node credential or node URL may exist
+anywhere in this repository.
 
-> Resource paths and field names below are normalized descriptions of the provider's capabilities.
-> The provider's published API reference is authoritative for exact paths and payloads; the adapter
-> in `src/provider` maps them one-to-one and is the only place that knows them. Do not spread
-> provider DTOs into domain modules.
+> Resource paths and field names below are the provider's published contract. `src/provider` maps
+> them one-to-one; it is the only module that constructs provider URLs or reads provider DTOs. The
+> client is independent of `src/config`, the HTTP app and the job manager: callers inject its values.
 
 ## 1. Configuration
+
+The composition root supplies these values; `src/provider` never reads `process.env`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -20,197 +21,272 @@ credential or node URL may exist anywhere in this repository.
 | `PROVIDER_ASSIGNMENT_POLL_MS` | Assignment poll interval, default 30 000 ms |
 | `PROVIDER_SSE_RETRY_MS` | SSE reconnect base delay, default 2 000 ms |
 
+Client options are explicit and testable:
+
+```ts
+import { createProviderClient } from "./provider/index.ts";
+
+const provider = createProviderClient({
+  baseUrl: "https://provider.example",
+  token: tokenFromSecretStore,
+  fetch: globalThis.fetch, // injectable for tests and alternate runtimes
+  timeoutMs: 10_000,
+  maxAttempts: 6,
+  retryBaseDelayMs: 250,
+  retryMaxDelayMs: 30_000,
+  sseRetryMs: 2_000,
+  maxJsonBytes: 2 * 1024 * 1024,
+  // allowIdentityMutations defaults to false; claim/release are operator actions.
+});
+```
+
 Rules:
 
-- Requests carry `Authorization: Bearer <token>`. Tokens are redacted in logs, traces, error
-  bodies and audit metadata.
+- Every provider request carries `Authorization: Bearer <token>`. Tokens are never logged and are
+  redacted from error messages and typed problem details.
 - Tenant isolation is per credential. The pool never accepts a tenant identifier from a miner.
-- Rotate the token by writing the new value to the secret store and restarting the provider client.
-  If the provider supports overlap, both tokens are accepted during a bounded window.
+- Rotate the token by writing the new value to the secret store and restarting the client. The
+  client holds one token for its lifetime.
 - TLS verification is mandatory. Custom CAs are mounted, never disabled.
 
-## 2. Transport policy
+## 2. Module surface
+
+| File | Responsibility |
+| --- | --- |
+| `client.ts` | `ProviderClient` methods and `createProviderClient` |
+| `contracts.ts` | Zod response/input schemas and the domain types inferred from them |
+| `transport.ts` | URL construction, bearer auth, timeout, retries, conditional reads, body limits |
+| `sse.ts` | `text/event-stream` parser and reconnecting event loop |
+| `errors.ts` | Typed errors, RFC 9457 problem parsing, retry classification, redaction |
+| `idempotency.ts` | Canonical JSON and deterministic mutation keys |
+| `index.ts` | Public exports; nothing outside `src/provider` imports a private module |
+
+Domain types preserve the provider field names exactly (`annHex`, `annBytes`, `shouldMineFor`,
+`effectiveBcScore`, `verdictCode`, …). Normalization stops at parsing and validation; the adapter
+does not rename, re-case or reinterpret provider fields. Credit, payout and job decisions belong to
+the caller.
+
+## 3. Transport policy
 
 | Concern | Policy |
 | --- | --- |
-| Connect timeout | 3 s |
-| Request timeout | `PROVIDER_REQUEST_TIMEOUT_MS`, 10 s default; SSE exempt once streaming |
-| Retries in request path | At most 6 attempts, full-jitter exponential backoff 250 ms → 30 s |
-| Retries in background | Continue indefinitely with the same backoff and circuit breaker |
+| Connect/request timeout | `timeoutMs`, 10 s default, applied through the body read |
+| Retry attempts | 6 by default, configurable; the first attempt counts as attempt 1 |
+| Backoff | Full-jitter exponential, 250 ms → 30 s by default |
+| `Retry-After` | Always honoured for 429 and 503; supports delay-seconds and HTTP-date |
 | Retryable status | 408, 425, 429, 500, 502, 503, 504, network reset, TLS handshake failure |
 | Non-retryable status | Other 4xx; surface a typed error and audit the payload |
-| `Retry-After` | Always honoured for 429/503 |
-| Circuit breaker | Opens after 5 failures in 30 s; 30 s open; one half-open probe |
-| Bulkheads | Assignments 4 concurrent, submissions 16, SSE one connection per ant, metadata 8 |
+| Conditional reads | `If-None-Match`; 304 returns `{ notModified: true, etag, tick }` |
 | Request headers | `Accept`, `Authorization`, `Idempotency-Key` on mutating calls, `If-None-Match` where cached |
-| Correlation | `X-Request-Id` forwarded from the inbound share/API request when available |
-| Response size | JSON bodies capped at 2 MiB; ANN and task artifacts are raw bytes or signed URLs |
-| Clock | Use provider timestamps for epoch/phase decisions; local time only for metrics |
+| Correlation | `X-Request-Id` forwarded when supplied |
+| Response size | JSON bodies capped at `maxJsonBytes` (2 MiB default); error bodies capped at 64 KiB |
+| Redirects | Rejected (`redirect: "error"`); credentials never follow a redirect |
+| SSE timeout | The request timeout applies until response headers arrive; streaming is then exempt |
 
-Provider calls never happen inside a database transaction. A transaction closes before the network
-call; state transitions are written in short transactions around the result.
+The transport retries reads and mutating calls. A submission retry reuses the exact serialized body
+and the same `Idempotency-Key`, so the provider's own dedup layer sees one logical submission.
 
-## 3. Capability matrix
+Circuit breakers, bulkheads, leader election, persistence and cross-process deduplication are the
+caller's responsibility; they are not hidden inside the client.
 
-| Capability | Operation | Method and resource | Cadence / trigger | Cache & consistency | Failure handling |
-| --- | --- | --- | --- | --- | --- |
-| Service health | `status` | `GET /v1/status` | 30 s health loop | 15 s cache | Degraded flag only; never gates local liveness |
-| Tenant status | `tenant` | `GET /v1/tenant` | 30 s, and before epoch close | 15 s cache; ETag | Last known status with `provider_degraded`; no new assignments |
-| Identity claim | `computors.claim` | `POST /computors/claim` | Once per miner identity at onboarding or recovery | Idempotent by identity claim key | Retry same key; never claim two identities for one miner |
-| Identity stage | `computors.mine` | `GET /computors/mine` | 30 s, and after claim/release | Stage `issued` / `hosted` / `archived` and `live`; store before active | Retry; an `issued` id is not eligible to mine yet |
-| Identity release | `computors.release` | `POST /computors/release` | Miner revoke, drain, or failed claim cleanup | Idempotent by computor ID | Retry; release is safe to repeat |
-| ID batches | `ids.batches` | `GET /v1/ids/batches`, `GET /v1/ids/batches/{label}` | On miner onboarding and low-water mark | Cursor persisted in DB | Do not hand out unpersisted IDs; retry next poll |
-| Pool assignments | `assignments.list` | `GET /v1/pool/assignments` | 30 s leader poll + SSE expedite | ETag/304, snapshot in DB | Serve last snapshot with staleness flag; stop issuing jobs after 2 missed intervals |
-| Ant context | `ant.context` | `GET /v1/ant/context` | On new job, phase change, reconnect | ETag/304, 30 s TTL, DB snapshot | Reuse ETag cache; on desync full refetch |
-| Ant events | `ant.events` | `GET /v1/ant/events` (SSE) | Persistent stream | `Last-Event-ID` cursor | Reconnect with jitter; full resync on 400/410/gap |
-| Ant anchor | `ant.anchor` | `GET /v1/ant/anchor` | Each job and phase transition | 5 s TTL | Use job snapshot anchor; never fabricate |
-| Task data | `ant.task-data` | `GET /v1/ant/task-data` | On job build | Content-addressed, immutable | Fetch via signed URL; verify SHA-256 before use |
-| ANN roots | `ant.roots` | `GET /v1/ant/roots/{identity}/ann` | Each job build | Immutable per `(epoch, tick)` | Retry; no job without verified root |
-| ANN parents | `ant.parents` | `GET /v1/ant/parents/{tick}/{index}/ann` | Each job build | Immutable per key | Retry; reject mismatched depth/hash |
-| Tree state | `ant.tree` | `GET /v1/ant/tree/{identity}` | Phase change, hourly reconcile | ETag | Last known tree with staleness flag |
-| Tree prediction | `ant.prediction` | `GET /v1/ant/prediction`, `GET /v1/ant/prediction/identities[/{identity}]` | At epoch close, before settlement | Idempotency key per epoch | Retry same key; block payout on mismatch |
-| Solution submit | `ant.solutions.submit` | `POST /v1/ant/solutions` | Every locally accepted share | `Idempotency-Key` + dedup ID | Persist locally first; retry same dedup ID |
-| Solution lookup | `ant.solutions.lookup` | `POST /v1/ant/solutions/lookup` | Every ambiguous submit or timeout | Strong read after write | Resolve submitted vs not-submitted; never resubmit with a new ID |
-| Solution detail | `ant.solutions.get` | `GET /v1/ant/solutions/{dedupId}` | After submit, then 60 s sweep | Authoritative; no stale cache for credit | Pending verdict means hold credit; lookup keeps state |
-| Legacy solution | `solution.get` | `GET /solution/{dedupId}` | Compatibility/debug only | Authoritative | Do not use for new credit decisions |
-| Balance | `ant.balance` | `GET /v1/ant/balance/{identity}` | 60 s, and immediately before payout approval | 30 s cache; strong read at settlement | Mismatch blocks payout; alert |
-| Metrics definitions | `metrics.definitions` | `GET /v1/metrics/definitions`, `PUT /v1/metrics/definitions/{name}/{version}`, `POST /v1/metrics/definitions/{name}/{version}/lifecycle` | Definition registration and review | Immutable versions | Surface errors; never substitute a local definition |
-| Metrics runs | `metrics.runs` | `POST /v1/metrics/runs` | Per scoring/verification run | Append-only | Queue and retry; never drop silently |
-| Metrics observations | `metrics.observations` | `GET /v1/metrics/observations`, `POST /v1/metrics/observations` | 60 s read; write after run | 60 s cache | Display only; never credit |
-| Metrics artifacts | `metrics.artifacts` | `POST /v1/metrics/artifacts` | On artifact publication | Content-addressed | Retry; record hash |
-| Attestations | `metrics.attestations` | `POST /v1/metrics/attestations` | On verdict and audit sweep | Immutable | Store raw reference and hash; do not infer credit |
-| Rig identity | `rigs.whoami` | `GET /v1/rigs/whoami` | On miner/rig connection | 60 s cache | Show last known; never block mining |
-| Rig alerts | `rigs.alerts` | `POST /v1/rigs/alerts` | On threshold breach, deduped | `Idempotency-Key` per alert | Queue and retry; drop after 24 h with audit |
-| Rig errors | `rigs.errors` | `GET /v1/rigs/errors` | On dashboard load, 60 s | 60 s cache | Show last known; never block mining on telemetry |
+## 4. Capability matrix
 
-Every capability above is required. A provider capability that is temporarily unavailable degrades
-only the features that depend on it; it does not cause the pool to invent data.
+`Conditional` means the method returns a union with `notModified: true` when the caller's ETag still
+matches.
 
-## 4. Identity lifecycle
+| Capability | Client method | Method and resource | Cache / consistency | Failure handling |
+| --- | --- | --- | --- | --- |
+| Service health | `status` | `GET /v1/status` | 15 s caller cache | Degraded flag only; never gates local liveness |
+| Tenant status | `tenant` | `GET /v1/tenant` | 15 s caller cache | Last known status with `provider_degraded`; no new assignments |
+| Identity stage | `computorsMine` | `GET /computors/mine` | Store before active | Retry; an `issued` id is not eligible to mine yet |
+| Pool assignments | `assignments` (conditional) | `GET /v1/pool/assignments` | Caller stores ETag and snapshot | Serve last snapshot with a staleness flag |
+| Ant context | `context` (conditional) | `GET /v1/ant/context` | Caller stores ETag and snapshot | On desync, full refetch |
+| Ant events | `antEvents` | `GET /v1/ant/events` (SSE) | Caller persists `lastEventId` | Reconnect with jitter; clear cursor on 400/404/410 |
+| Ant anchor | `anchor` | `GET /v1/ant/anchor?tick=` | Job snapshot; caller TTL | Retry; never fabricate an anchor |
+| Task data | `taskData` | `GET /v1/ant/task-data?anchorTick=` | Content-addressed, immutable | Retry; validate `valid`, `shiftLimit` and targets length |
+| Root ANN | `rootAnn` | `GET /v1/ant/roots/{identity}/ann` | Immutable per `(epoch, tick)` | Retry; no job without a verified root |
+| Parent ANN | `parentAnn` | `GET /v1/ant/parents/{tick}/{index}/ann` | Immutable per key | Retry; reject mismatched depth/hash |
+| Tree state | `tree` (conditional) | `GET /v1/ant/tree/{identity}?cursor=` | Caller ETag + cursor | Last known tree with staleness flag |
+| Tree prediction | `prediction` | `GET /v1/ant/prediction` | Hourly reconcile | Surface errors; never substitute a local rule |
+| Prediction identities | `predictionIdentities`, `predictionIdentity` | `GET /v1/ant/prediction/identities[/{identity}]` | Hourly reconcile | Surface errors; never infer credit |
+| ID batches | `idBatches`, `idBatch` | `GET /v1/ids/batches[/{label}]` | Cursor persisted by caller | Do not hand out unpersisted IDs |
+| Balance | `balance` | `GET /v1/ant/balance/{identity}` | Strong read at settlement | Mismatch blocks payout; alert |
+| Solution submit | `submitSolution` | `POST /v1/ant/solutions` | `Idempotency-Key` + dedup ID | Persist locally first; retry the same key/body |
+| Solution lookup | `lookupSolutions` | `POST /v1/ant/solutions/lookup` | Strong read after write | Resolve submitted vs not-submitted; never resubmit with a new ID |
+| Solution detail | `getSolution` | `GET /v1/ant/solutions/{dedupId}` | Authoritative; no stale cache for credit | Pending verdict means hold credit |
+| Metrics attestations | `postAttestation` | `POST /v1/metrics/attestations` | Immutable | Store reference and hash; retry with the same key |
+| Rig identity | `rigWhoami` | `GET /v1/rigs/whoami` | 60 s caller cache | Show last known; never block mining |
+| Rig alerts | `rigAlert` | `POST /v1/rigs/alerts` | `Idempotency-Key` per alert | Queue and retry; drop after 24 h with audit |
+| Rig errors | `rigErrors` | `GET /v1/rigs/errors?kind=` | 60 s caller cache | Show last known; never block mining on telemetry |
+| Identity claim | `claimComputors` | `POST /computors/claim` | Explicit operator action | Requires `allowIdentityMutations: true` |
+| Identity release | `releaseComputors` | `POST /computors/release` | Explicit operator action | Requires `allowIdentityMutations: true` |
 
-Claim, mine and release are separate state transitions and are recorded in
-`provider_identity_claims` with the provider's claim identifier, the miner identity and timestamps.
+Every response is validated against a Zod schema. Unknown response fields are ignored so provider
+additions do not break the client. Critical invariants are enforced:
 
-1. **Claim** — one identity per miner at onboarding. The request is idempotent by miner ID; a repeat
-   returns the existing claim.
-2. **Mine** — called when the assignment for that identity becomes active. The pool stores the
-   provider computor ID before transitioning the miner to `active`.
-3. **Release** — on revoke, drain or failed onboarding. Release is retried until the provider
-   confirms; local state becomes `released` only then.
-4. **Recovery** — on startup the worker lists provider claims and reconciles local rows. Provider
-   state wins; mismatches raise an audit event and an alert.
+- `taskData.valid` requires `targets`, `shiftLimit` and `baseHour`; `targets.length` must equal
+  `8760 + shiftLimit` and contain only `0`/`1`.
+- `rootAnn.annHex.length` must equal `annBytes * 2`; the same check applies to parent ANNs.
+- Anchor responses with `status: "ok"` require `tick` and a 64-hex `digest`.
+- Solution receipts and verdicts validate the provider's status/verdict enums and numeric codes as
+  opaque provider values; no local enum is invented.
+- Assigned identities are 60-character provider identities. Provider nonces are 32 bytes
+  (64 hexadecimal characters) and are carried as `share.solution`; `share.nonce` is only the
+  GPP/1 uint64 search-index hint and is never submitted as the provider nonce.
 
-No local miner may submit shares for an identity that is not in `mining` state with a confirmed
-claim.
+## 5. Verified live state
 
-## 5. Assignments and jobs
+Read-only probe on 2026-12-09, epoch 243. These are observations, not constants; every job takes the
+values from the current response.
 
-- The assignment poller is leader-elected with a Redis lock (`SET NX PX`), so exactly one replica
-  polls per interval. The lock TTL is shorter than the poll interval and is renewed.
-- Requests send `If-None-Match` with the stored ETag. A 304 reuses the cached snapshot and refreshes
-  its age; it does not create a new job.
-- Assignments are deduplicated by provider assignment ID. An assignment already materialized into a
-  job is not reissued.
-- SSE phase events may expedite a poll, but the poll remains the fallback and the source of record.
-- If the newest assignment is older than two poll intervals, the pool marks the provider degraded,
-  stops issuing new jobs and leaves existing jobs to expire naturally. It never synthesizes a job.
-- Jobs are persisted with the epoch, ant ID, task ID, parent identity (tick/index/score), ANN length, artifact URL, difficulty, issue and
-  expiry timestamps, and the provider assignment ID. The exact job snapshot is retained for audit.
+- Tenant `glyphpool`, float 3,000,000.
+- 180 assigned identities, all `live` and `shouldMineFor`; 1 qualified. 180 computors reported
+  `hosted`.
+- Context: mode `live`, phase `mining`, epoch 243, initial tick 93,210,000, context tick 93,225,925.
+- Threshold 4,350; advance threshold 3,504; freshness window 15,000 ticks; max children 0
+  (unbounded).
+- Latest anchor tick 93,225,924, digest present.
+- Task data at that anchor: `valid`, `baseHour` 40,823, `shiftLimit` 6, targets length 8,766
+  (8,760 first-frame hours + 6 shift hours), `dataHash` `38d8…ef86`.
+- Root ANN: 34,816 bytes, `annHex` 69,632 characters, root record score 4,294,967,295, root record
+  shift 0.
+- Nonce rules: `algoByte` 1, mode 2..2, L 1..10, K 0..255. The provider's K bound is authoritative;
+  the old 1,000/8,928 assumptions must not leak into live jobs.
+
+No solution was submitted and no identity was claimed during the probe. Tests use sanitized
+fixtures of these bodies and a local mock server; they never write to the provider.
 
 ## 6. SSE contract
 
-- One stream per active ant. Request `Accept: text/event-stream`; connect with the stored cursor as
-  `Last-Event-ID`.
-- Parse `id`, `event`, `data` and `retry` fields. Persist the cursor only after the event has been
-  applied transactionally.
-- Event types are mapped to domain events: phase change, assignment change, anchor update, verdict
-  update, rig alert. Unknown event types are logged and skipped, never applied.
-- Reconnect uses full-jitter exponential delay starting at `PROVIDER_SSE_RETRY_MS`, capped at 30 s.
-  A successful event resets the delay.
-- Force a full context refetch when:
-  - the server returns 400, 404 or 410 for the cursor;
-  - event IDs move backwards or skip beyond the provider's replay window;
-  - the connection has been idle longer than twice the provider heartbeat interval.
-- Missed events never stall epoch close: the closer performs a final context and tree read before
-  freezing.
+`antEvents({ signal, lastEventId, retryMs, onPhase, onAnchor, onUnknownEvent, onError, onResync })`:
 
-## 7. ETag and conditional requests
+- Sends `Accept: text/event-stream` and the stored cursor as `Last-Event-ID`.
+- Parses `id`, `event`, `data` and `retry` fields, including multi-line data and comment heartbeats.
+- On connect the provider emits one `phase` event and the newest `anchor` event, then pushes changes.
+- `phase` data is validated as the context phase object; `anchor` data is `{epoch, tick, digest}`.
+- Handlers are awaited. `lastEventId` advances only after the handler returns, so the caller can
+  persist the cursor after applying the event.
+- Unknown event names are skipped and passed to `onUnknownEvent`; they are never applied as known
+  state.
+- Reconnect uses full-jitter exponential delay from `retryMs`, capped at 30 s. A successful event
+  resets the delay. The `retry:` field updates the base delay.
+- A 400, 404 or 410 for the cursor clears the cursor and invokes `onResync(reason)` before
+  reconnecting; the next connection has no `Last-Event-ID`. Authentication failures stop the loop
+  with `ProviderAuthError`.
+- Aborting the signal ends `antEvents` without throwing; an in-flight stream and its reader are
+  cancelled.
 
-- Store `etag` with the cached resource body in Redis, keyed by tenant and resource URL, plus a
-  database snapshot for resources that must survive Redis loss.
-- Send `If-None-Match`; on 304 reuse the body and extend the TTL.
-- On 200, replace both the body and the ETag atomically.
-- ETags are opaque; never parse them or derive ordering from them.
+Missed events never stall epoch close: the closer performs a final context and tree read before
+freezing.
+
+## 7. ETag and 304
+
+- The client does not hide a cache. Callers pass the stored ETag and persist the returned one, keyed
+  by tenant and resource URL.
+- Conditional results are discriminated unions:
+
+```ts
+const result = await provider.context({ etag: storedEtag });
+if (result.notModified) {
+  // result.etag, result.tick; reuse the cached body
+} else {
+  // result.data, result.etag, result.tick
+}
+```
+
+- On 200, replace both the body and the ETag atomically. ETags are opaque; never parse them or
+  derive ordering from them.
+- `X-Ant-Tick` is parsed on both 200 and 304. It is the provider tick, not a local clock.
 - Never serve a conditional cache for solutions, verdicts or balances when the value drives credit
-  or payout; those reads are always strong.
+  or payout; those methods do not send `If-None-Match`.
 
 ## 8. Idempotency and deduplication
 
-- Each share gets a UUIDv7 `client_share_id` at intake. The same value is used as the provider
-  dedup ID and `Idempotency-Key` for every attempt.
-- Database uniqueness: `(miner_id, client_share_id)` on shares, and
-  `provider_dedup_id` unique across shares.
-- Before retrying an ambiguous submission (timeout, reset, 502), call the canonical
-  `solution/{dedupId}` resource (normalized as `solutions.lookup` in the matrix). If the provider
-  has the solution, adopt its state; do not resubmit.
-- A retry always reuses the original payload hash. A changed payload with the same key is a bug and
-  is rejected locally.
-- Alerts and admin mutations also carry idempotency keys; see [API.md](API.md).
+- Each share gets a durable client share/dedup ID at intake. Pass it to the client:
+
+```ts
+await provider.submitSolution(solution, { dedupId: share.dedupId });
+```
+
+- The same value becomes the `Idempotency-Key` on every attempt, and the serialized body is identical
+  across retries. Without an explicit ID the client derives a deterministic key from canonical JSON.
+- A changed payload with the same key is a caller bug and must be rejected locally by database
+  uniqueness: `(miner_id, client_share_id)` on shares, and `provider_dedup_id` unique across shares.
+- Before retrying an ambiguous submission (timeout, reset, 502), call `lookupSolutions` (or
+  `getSolution`) for the same dedup ID. If the provider has the solution, adopt its state; do not
+  resubmit with a new ID.
+- Alerts, claims, releases and attestations also carry deterministic idempotency keys. Lookups are
+  safe to repeat.
 
 ## 9. Verdicts and reconciliation
 
-Provider verdict is authoritative for credit:
+The provider verdict is authoritative for credit:
 
-| Provider verdict | Local effect |
+| Provider verdict/status | Local effect |
 | --- | --- |
-| `accepted` | `share.accepted`; one final score credit (PPLNS weight); WS verdict to miner; no currency until epoch close |
-| `rejected` | `share.rejected`; no credit; reason code stored; WS verdict |
-| `orphaned` / `stale` | no credit; audit; counted in epoch statistics |
-| pending / unknown | share stays `submitted`; credit held; lookup sweep continues |
+| `accepted` / `scored` | `share.accepted`; one final score credit (PPLNS weight); no currency until epoch close |
+| `rejected` | `share.rejected`; no credit; reason code stored |
+| `expired` / retracted (`publish_failed`, `parent_gone`, `publish_rejected`) | No credit; audit; re-mine only under the provider's retry rules |
+| `pending` / `queued` | Share stays `submitted`; credit held; lookup sweep continues |
 
-Reconciliation loop:
-
-1. Every 60 s, list shares in `submitted` older than the submit timeout.
-2. Look each up by dedup ID; adopt the returned verdict.
-3. At epoch close, unresolved shares are excluded from the payout window and carried into the next
-   epoch's reconciliation queue.
-4. Compare provider balance movement, verdict totals and ledger movement. Any non-zero variance
-   blocks payout approval and raises a critical alert.
-
-Local scorer disagreement is recorded (`scorer_rejected` vs provider `accepted`, or vice versa) as an
-audit event and a metric. It never overrides the provider.
+Recovery uses the returned `dedupId` and `onchain` block. A pending verdict means hold credit; a
+lookup keeps state. Local scorer disagreement is an audit event and metric, never an override.
 
 ## 10. Error taxonomy
 
-The adapter maps provider responses to typed errors in `src/provider`:
-
 | Type | Trigger | Caller behaviour |
 | --- | --- | --- |
-| `ProviderUnavailable` | network, 5xx, circuit open | Backoff, queue, degrade |
+| `ProviderUnavailable` | network, timeout, 408/425/5xx, retry exhausted | Backoff, queue, degrade |
 | `ProviderRateLimited` | 429 | Honour `Retry-After`, reduce concurrency |
 | `ProviderAuthError` | 401/403 | Stop calls, alert, rotate credential |
-| `ProviderNotFound` | 404 on a resource | Resolve via lookup; audit if unexpected |
-| `ProviderConflict` | 409 | Reconcile with lookup before any retry |
-| `ProviderValidation` | 422 | Do not retry; audit payload shape |
-| `ProviderProtocol` | malformed body, hash mismatch | Fail closed; alert |
+| `ProviderNotFound` | 404 | Resolve via lookup; audit if unexpected |
+| `ProviderConflict` | 409 (for example a stale epoch) | Re-read context; reconcile with lookup before any retry |
+| `ProviderValidation` | 400/422 and other non-retryable 4xx | Do not retry; audit payload shape |
+| `ProviderProtocol` | malformed JSON, schema failure, size limit | Fail closed; alert |
+| `ProviderOperationNotAllowed` | claim/release without the operator flag | Reject locally; no network call |
+| `ProviderConfigurationError` | empty token, invalid origin, invalid limits | Fail startup |
 
-API responses never expose provider error bodies or URLs. Miners receive a stable pool error code
-(`provider_degraded`, `share_pending`, `internal`) with a retry hint.
+Errors expose `code`, `status`, `problem`, `retryAfterMs` and `requestId`. The RFC 9457 problem body
+is parsed only after schema validation; the credential is redacted from every string before it is
+attached. API responses never expose provider error bodies or URLs. Miners receive a stable pool
+error code (`provider_degraded`, `share_pending`, `internal`) with a retry hint.
 
 ## 11. Observability
 
-- Spans: `provider.request` with operation name, status and retry count; never the token or full
-  URL query.
+- Spans: `provider.request` with operation name, status and retry count; never the token or a full
+  query string.
 - Metrics: request latency by operation, error class, retry count, circuit state, SSE reconnects,
   assignment age, unresolved share count, verdict lag.
 - Audit: identity claims/releases, submissions with dedup IDs, verdict adoption, balance mismatches.
-- Logs include provider request ID when returned; they never include ANN bodies, solutions or tokens.
+- Logs include the provider request ID when returned; they never include ANN bodies, solutions or
+  tokens. The client itself does not log request headers or bodies.
 
 ## 12. Security boundaries
 
 - Provider credentials live only in the API/worker environment, never in the web tier or miner.
 - `src/provider` is the only module allowed to construct provider URLs or read provider DTOs.
 - Provider data is untrusted input: validate sizes, hashes and identifiers before persistence.
-- Task artifacts are fetched by URL from R2 or a provider-signed URL, with a host allowlist and a
-  SHA-256 check. Redirects are not followed to arbitrary hosts.
+- Responses are capped at 2 MiB; redirects are rejected; the bearer token never crosses origins.
+- Task artifacts, if referenced by the provider, are fetched by the caller from an allowlisted host
+  with a SHA-256 check. The client does not follow arbitrary artifact URLs.
 - The pool does not store provider private keys and does not submit mining transactions directly.
+
+## 13. Tests
+
+Provider tests are self-contained and write only to a local mock HTTP server:
+
+- Bearer header and query construction.
+- Zod validation of the live context, assignments, computor, anchor, task-data and root ANN
+  fixtures.
+- 304 + ETag round trip and `X-Ant-Tick`.
+- Retry with `Retry-After`, full-jitter backoff, attempt exhaustion, no retry on auth/malformed
+  bodies, request timeout.
+- Typed error mapping, RFC 9457 parsing and token redaction.
+- Task-data `anchorTick` query and the 8,766-character target frame.
+- Root ANN length check (34,816 bytes / 69,632 hex characters).
+- Submission payload equality and dedup-id idempotency across retries; lookup/get receipts.
+- SSE parser across chunk boundaries, event IDs, `Last-Event-ID` reconnect, 410 cursor reset,
+  unknown events and abort.
+- Claim/release disabled by default and enabled only by the operator flag.
+
+Run `bun run typecheck`, `bun run check` and `bun run test` from the repository root.

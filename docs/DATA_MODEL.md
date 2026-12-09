@@ -40,16 +40,18 @@ step.
 | `image` | text null | Optional avatar key |
 | `username` | text not null unique | Normalized lower-case |
 | `display_username` | text null | Original casing |
-| `role` | text not null default `user` | `user` or `admin`; admin granted by `ADMIN_USERNAMES` on create and at startup reconciliation |
+| `role` | text not null default `user` | `user` or `admin`; bootstrap admin granted only by immutable user ID in `ADMIN_USER_IDS` |
 | `banned` | boolean not null default false | |
 | `ban_reason` | text null | |
 | `ban_expires` | timestamptz null | |
 | `created_at`, `updated_at` | timestamptz not null | |
 
-Indexes: unique `username` (stored normalized), unique `email`, index `role`. The 30-day username
-change cooldown column and `username_history` table are not implemented yet. Admin bootstrap is
-configuration-only: `ADMIN_USERNAMES` is normalized at parse time and promotion is an idempotent
-`role = 'admin'` update, so there is no bootstrap account or seed row.
+Indexes: unique `username` (stored normalized), unique `email`, index `role`. Usernames are
+immutable, so no rename cooldown or history table is required in this slice. The synthetic email is
+derived from the normalized username at creation and never from client input. Admin bootstrap is
+configuration-only: `ADMIN_USER_IDS` lists immutable better-auth IDs and startup promotion is an
+idempotent `role = 'admin'` update, so there is no bootstrap account or seed row. A username can
+never claim the role.
 
 ### `username_history`
 
@@ -180,7 +182,7 @@ Indexes: `(status, opened_at)`; unique `epoch_index` supports lookup and close l
 | `phase` | text not null | Normalized provider phase |
 | `anchor_tick` | bigint not null | Provider anchor tick |
 | `anchor_digest` | bytea not null | 32 bytes |
-| `seed` | bytea not null | 32-byte mining seed |
+| `seed` | bytea not null | 32-byte computor identity public key (bpp9000 ant); not a random seed |
 | `parent_tick` | bigint not null | |
 | `parent_index` | integer not null | |
 | `parent_score` | numeric(78,0) not null | |
@@ -195,8 +197,8 @@ Indexes: `(status, opened_at)`; unique `epoch_index` supports lookup and close l
 | `artifact_size` | bigint not null | Bytes |
 | `threshold_pool` | numeric(78,0) not null | GPP/1 pool threshold |
 | `threshold_network` | numeric(78,0) not null | GPP/1 network threshold |
-| `nonce_min` | numeric(20,0) not null | Inclusive uint64 bound |
-| `nonce_max` | numeric(20,0) not null | Inclusive uint64 bound |
+| `nonce_min` | numeric(20,0) not null | Inclusive uint64 search-index hint bound |
+| `nonce_max` | numeric(20,0) not null | Inclusive uint64 search-index hint bound |
 | `issued_at`, `deadline_at` | timestamptz not null | Pool clock |
 | `payload_hash` | bytea not null | Hash of the canonical job message |
 | `snapshot` | jsonb not null | Sanitized audit copy; **no ANN or artifact bytes** |
@@ -217,8 +219,8 @@ Constraints: unique `(epoch_id, job_seq)`; unique GPP/1 `id`; check `deadline_at
 | `worker_id` | uuid null FK → workers | |
 | `client_share_id` | uuid not null | Client-generated UUIDv7 idempotency key |
 | `provider_dedup_id` | uuid not null unique | Derived from `shareId` and sent to the provider |
-| `nonce` | numeric(20,0) not null | GPP/1 uint64 nonce |
-| `solution` | bytea null | ≤ 65 536 bytes; required while unresolved |
+| `nonce` | numeric(20,0) not null | GPP/1 uint64 search-index/dedup hint; never the Qubic nonce |
+| `solution` | bytea null | Full 32-byte Qubic nonce for bpp9000; required while unresolved |
 | `solution_ref` | text null | R2 object key after archival |
 | `solution_hash` | bytea not null | SHA-256 of the exact solution bytes |
 | `score` | numeric(78,0) null | Scorer result; null only when the scorer returned no score |
@@ -231,8 +233,8 @@ Constraints: unique `(epoch_id, job_seq)`; unique GPP/1 `id`; check `deadline_at
 Constraints:
 
 - unique `(miner_id, client_share_id)` — same share resent is a replay;
-- unique `(job_id, nonce)` — the same work cannot be claimed under a second `shareId`;
-- check `octet_length(solution) BETWEEN 1 AND 65536` when `solution` is present;
+- unique `(job_id, solution_hash)` — the same work cannot be claimed under a second `shareId`; index `(job_id, nonce)` for hint lookup;
+- check `octet_length(solution) = 32` when `solution` is present (bpp9000 full nonce);
 - check exactly one of `solution`, `solution_ref` is present until archival; `solution_hash` is
   always present;
 - unique `provider_dedup_id`; check it equals `client_share_id` in the initial implementation (kept

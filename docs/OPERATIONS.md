@@ -31,18 +31,21 @@ Status: scaffold. Targets are defined here; implementation and infrastructure fo
 `src/config` validates the environment with Zod at boot and exits non-zero on any missing or
 malformed required value. Required in production:
 
-`DATABASE_URL`, `REDIS_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `WEB_ORIGIN`,
-`PROVIDER_BASE_URL`, `PROVIDER_API_TOKEN`, `SCORER_URL`, `METRICS_TOKEN`.
+`DATABASE_URL`, `REDIS_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `WEB_ORIGIN`, and a coherent
+`TURNSTILE_SECRET_KEY`/`TURNSTILE_SITE_KEY` pair unless `TURNSTILE_OPT_OUT=true`. Empty values and
+shipped placeholders (`change-me*`, `replace-with*`, `<...>`) are rejected.
 
-Optional with defaults: `PORT=4000`, `HOST=0.0.0.0`, `LOG_LEVEL=info`, provider timeouts/poll
+Optional with defaults: `PORT=4000`, `HOST=0.0.0.0`, `LOG_LEVEL=info`, `DATABASE_POOL_MAX=10`,
+`COOKIE_DOMAIN` (empty preferred), `ADMIN_USER_IDS`, `TRUSTED_PROXY_CIDRS`, provider timeouts/poll
 interval, Glyph URL, R2 buckets, OTel endpoint, payout signer URL/token.
 
 Startup order:
 
-1. validate config;
-2. connect Postgres and Redis with bounded retries;
-3. verify migration version matches the expected schema; fail readiness (not liveness) on mismatch;
-4. start HTTP/WS server;
+1. validate config and fail closed if Postgres is unreachable;
+2. reconcile configured admin user IDs;
+3. start the HTTP/WS server;
+4. `/readyz` verifies Postgres, the committed migration journal, and Redis when configured; fail
+   readiness on any mismatch;
 5. start background jobs, acquiring leader locks.
 
 The API must not run migrations automatically. A one-shot migration job runs before the rollout:
@@ -73,9 +76,10 @@ bun run db:migrate      # apply in a controlled environment
 | Endpoint | Purpose | Dependencies |
 | --- | --- | --- |
 | `GET /healthz` | Liveness | None; must always return 200 while the process runs |
-| `GET /readyz` | Readiness | Postgres, Redis, migration version; reports scorer/provider/Glyph as informational |
+| `GET /readyz` | Readiness | Postgres, committed migration journal, and Redis when configured |
 
-- Compose/Kubernetes liveness uses `/healthz`; readiness uses `/readyz`.
+- Compose/Kubernetes liveness uses `/healthz`; Docker and compose healthchecks use `/readyz`.
+- The process fails closed at startup if Postgres is unreachable.
 - During provider degradation the API stays ready: miners keep sessions, public pages serve cached
   data, and new work is paused.
 - If Postgres or Redis is down, readiness fails and the edge stops routing new traffic. Existing WS

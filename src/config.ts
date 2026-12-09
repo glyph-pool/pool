@@ -10,7 +10,7 @@ const optionalValue = z
 
 const optionalUrl = optionalValue.pipe(z.url().optional());
 
-const adminUsernames = z
+const commaSeparated = z
   .string()
   .optional()
   .transform((value) => {
@@ -21,31 +21,71 @@ const adminUsernames = z
       ...new Set(
         value
           .split(",")
-          .map((username) => username.trim().toLowerCase())
-          .filter((username) => username.length > 0),
+          .map((entry) => entry.trim())
+          .filter(Boolean),
       ),
     ];
   });
+
+const booleanFlag = z
+  .string()
+  .optional()
+  .transform((value) => {
+    const normalized = value?.trim().toLowerCase();
+    return normalized === "1" || normalized === "true" || normalized === "yes";
+  });
+
+const adminUserIds = commaSeparated;
 
 const envSchema = z.object({
   NODE_ENV: environmentSchema.default("development"),
   PORT: z.coerce.number().int().min(1).max(65_535).default(4000),
   DATABASE_URL: z.url(),
   DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
+  REDIS_URL: optionalUrl,
   BETTER_AUTH_URL: z.url(),
   BETTER_AUTH_SECRET: z.string().min(32, "Must be at least 32 characters"),
   WEB_ORIGIN: z.url().default("http://localhost:3000"),
   COOKIE_DOMAIN: optionalValue,
   TURNSTILE_SECRET_KEY: optionalValue,
+  TURNSTILE_SITE_KEY: optionalValue,
+  TURNSTILE_OPT_OUT: booleanFlag,
+  TRUSTED_PROXY_CIDRS: commaSeparated,
   PROVIDER_BASE_URL: optionalUrl,
   PROVIDER_API_TOKEN: optionalValue,
   SCORER_URL: optionalUrl,
-  ADMIN_USERNAMES: adminUsernames,
+  ADMIN_USER_IDS: adminUserIds,
 });
 
 export type Environment = z.infer<typeof environmentSchema>;
 
 export type Env = z.infer<typeof envSchema>;
+
+/**
+ * Secret-bearing variables validated for shipped placeholder values. Anything
+ * left empty is treated as "feature not configured" and is only rejected when
+ * the feature is required.
+ */
+const SECRET_ENV_KEYS = [
+  "BETTER_AUTH_SECRET",
+  "PROVIDER_API_TOKEN",
+  "TURNSTILE_SECRET_KEY",
+  "METRICS_TOKEN",
+  "PAYOUT_SIGNER_TOKEN",
+  "R2_ACCESS_KEY_ID",
+  "R2_SECRET_ACCESS_KEY",
+] as const;
+
+const PLACEHOLDER_PATTERNS = [/^change-me/i, /^replace-with/i, /^<[^>]*>$/, /^changeme$/i];
+
+const PRODUCTION_COOKIE_DOMAIN = ".pool.glyphq.org";
+
+function isPlaceholder(value: string): boolean {
+  const normalized = value.trim();
+  return (
+    normalized.length === 0 || PLACEHOLDER_PATTERNS.some((pattern) => pattern.test(normalized))
+  );
+}
 
 function formatIssues(error: z.ZodError): string {
   return error.issues
@@ -56,7 +96,11 @@ function formatIssues(error: z.ZodError): string {
     .join("\n");
 }
 
-function parseEnv(source: NodeJS.ProcessEnv): Env {
+/**
+ * Parse and validate an environment source. Exported so production policy can
+ * be exercised without mutating the process environment.
+ */
+export function parseEnv(source: NodeJS.ProcessEnv): Env {
   const parsed = envSchema.safeParse(source);
   if (!parsed.success) {
     throw new Error(`Invalid environment configuration:\n${formatIssues(parsed.error)}`);
@@ -65,15 +109,57 @@ function parseEnv(source: NodeJS.ProcessEnv): Env {
   const env = parsed.data;
   if (env.NODE_ENV === "production") {
     const problems: string[] = [];
+
     if (!env.BETTER_AUTH_URL.startsWith("https://")) {
       problems.push("BETTER_AUTH_URL must use https in production");
     }
     if (!env.WEB_ORIGIN.startsWith("https://")) {
       problems.push("WEB_ORIGIN must use https in production");
     }
-    if (env.BETTER_AUTH_SECRET.startsWith("replace-with")) {
-      problems.push("BETTER_AUTH_SECRET is still a placeholder");
+    if (new URL(env.BETTER_AUTH_URL).origin !== new URL(env.WEB_ORIGIN).origin) {
+      problems.push(
+        "BETTER_AUTH_URL must be the same origin as WEB_ORIGIN; browser auth goes through the web /api proxy",
+      );
     }
+
+    if (!env.REDIS_URL) {
+      problems.push("REDIS_URL is required in production for shared auth rate limiting");
+    }
+
+    if (env.COOKIE_DOMAIN && env.COOKIE_DOMAIN !== PRODUCTION_COOKIE_DOMAIN) {
+      problems.push(`COOKIE_DOMAIN must be empty or exactly ${PRODUCTION_COOKIE_DOMAIN}`);
+    }
+
+    for (const key of SECRET_ENV_KEYS) {
+      const raw = source[key];
+      if (raw === undefined) {
+        continue;
+      }
+      const value = raw.trim();
+      if (key === "BETTER_AUTH_SECRET") {
+        if (isPlaceholder(value)) {
+          problems.push("BETTER_AUTH_SECRET must not be empty or a placeholder");
+        }
+        continue;
+      }
+      if (value.length > 0 && isPlaceholder(value)) {
+        problems.push(`${key} is still a placeholder`);
+      }
+    }
+
+    if (!env.TURNSTILE_OPT_OUT) {
+      if (!env.TURNSTILE_SECRET_KEY) {
+        problems.push(
+          "TURNSTILE_SECRET_KEY is required in production unless TURNSTILE_OPT_OUT=true",
+        );
+      }
+      if (!env.TURNSTILE_SITE_KEY) {
+        problems.push("TURNSTILE_SITE_KEY is required in production unless TURNSTILE_OPT_OUT=true");
+      } else if (isPlaceholder(env.TURNSTILE_SITE_KEY)) {
+        problems.push("TURNSTILE_SITE_KEY is still a placeholder");
+      }
+    }
+
     if (problems.length > 0) {
       throw new Error(
         `Invalid environment configuration:\n${problems.map((problem) => `  - ${problem}`).join("\n")}`,
@@ -92,5 +178,5 @@ export const isProduction = env.NODE_ENV === "production";
 export const configurationStatus = {
   providerConfigured: Boolean(env.PROVIDER_BASE_URL && env.PROVIDER_API_TOKEN),
   scorerConfigured: Boolean(env.SCORER_URL),
-  turnstileConfigured: Boolean(env.TURNSTILE_SECRET_KEY),
+  turnstileConfigured: Boolean(env.TURNSTILE_SECRET_KEY) && !env.TURNSTILE_OPT_OUT,
 } as const;

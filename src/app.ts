@@ -4,9 +4,16 @@ import { cors } from "hono/cors";
 import { uuidv7 } from "uuidv7";
 import packageJson from "../package.json" with { type: "json" };
 import { auth } from "./auth/index.ts";
-import { configurationStatus, env } from "./config.ts";
+import {
+  authRateLimitChecks,
+  consumeRateLimit,
+  RateLimitStorageUnavailable,
+} from "./auth/rate-limit.ts";
+import { configurationStatus, env, isProduction } from "./config.ts";
 import { db } from "./db/client.ts";
 import { miners, session as sessionTable, user } from "./db/schema.ts";
+import { checkReadiness } from "./readiness.ts";
+import { rigRoutes } from "./rigs/routes.ts";
 
 const SERVICE_NAME = "glyph-pool";
 const SERVICE_VERSION = packageJson.version;
@@ -61,12 +68,70 @@ function authRequired(c: Context<AppEnv>): Response {
     401,
     "auth_required",
     "Authentication required",
-    "A valid session cookie or bearer token is required.",
+    "A valid session cookie is required.",
   );
 }
 
 async function resolveSession(c: Context<AppEnv>) {
   return await auth.api.getSession({ headers: c.req.raw.headers });
+}
+
+function clientIp(c: Context<AppEnv>): string {
+  const cloudflare = c.req.header("cf-connecting-ip")?.trim();
+  if (cloudflare) {
+    return cloudflare;
+  }
+  // Local development has no proxy. Production without a trusted client IP
+  // shares one fail-closed bucket instead of trusting a spoofable header.
+  return isProduction ? "unknown" : "local";
+}
+
+async function requestedUsername(request: Request): Promise<string | null> {
+  try {
+    const body = (await request.clone().json()) as { username?: unknown };
+    return typeof body.username === "string" ? body.username.trim().toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function rateLimited(c: Context<AppEnv>, retryAfterSeconds: number, limit: number): Response {
+  const response = problem(
+    c,
+    429,
+    "rate_limited",
+    "Too many requests",
+    "Too many authentication attempts. Try again later.",
+  );
+  response.headers.set("Retry-After", String(retryAfterSeconds));
+  response.headers.set("RateLimit-Limit", String(limit));
+  response.headers.set("RateLimit-Remaining", "0");
+  response.headers.set("RateLimit-Reset", String(retryAfterSeconds));
+  return response;
+}
+
+/**
+ * Enforces the per-IP and per-IP+username auth budget on top of Better Auth's
+ * path-level limiter. Disabled outside production (local development and the
+ * test suite) but mandatory in production via config validation.
+ */
+async function enforceAuthRateLimit(c: Context<AppEnv>): Promise<Response | null> {
+  if (!isProduction) {
+    return null;
+  }
+
+  const path = c.req.path;
+  const checks = authRateLimitChecks(path, clientIp(c), await requestedUsername(c.req.raw));
+  for (const check of checks) {
+    const decision = await consumeRateLimit(check.key, {
+      window: check.window,
+      max: check.max,
+    });
+    if (!decision.allowed) {
+      return rateLimited(c, decision.retryAfterSeconds ?? check.window, decision.limit);
+    }
+  }
+  return null;
 }
 
 export function createApp(): Hono<AppEnv> {
@@ -85,13 +150,18 @@ export function createApp(): Hono<AppEnv> {
       origin: (origin) => (origin === env.WEB_ORIGIN ? origin : undefined),
       credentials: true,
       allowHeaders: ["Content-Type", "Authorization", "X-Request-Id", "x-captcha-response"],
-      exposeHeaders: ["set-auth-token", "X-Request-Id"],
+      exposeHeaders: ["X-Request-Id"],
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
       maxAge: 600,
     }),
   );
 
   app.get("/healthz", (c) => c.json({ status: "ok" }));
+
+  app.get("/readyz", async (c) => {
+    const report = await checkReadiness();
+    return c.json(report, report.ready ? 200 : 503, { "Cache-Control": "no-store" });
+  });
 
   app.get("/v1/public/status", (c) =>
     c.json(
@@ -106,7 +176,28 @@ export function createApp(): Hono<AppEnv> {
     ),
   );
 
-  app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
+  app.on(["GET", "POST"], "/api/auth/*", async (c) => {
+    try {
+      const limited = await enforceAuthRateLimit(c);
+      if (limited) {
+        return limited;
+      }
+      return await auth.handler(c.req.raw);
+    } catch (error) {
+      if (error instanceof RateLimitStorageUnavailable) {
+        return problem(
+          c,
+          503,
+          "auth_unavailable",
+          "Authentication temporarily unavailable",
+          "Auth rate limiting storage is unavailable.",
+        );
+      }
+      throw error;
+    }
+  });
+
+  app.route("/v1", rigRoutes);
 
   app.get("/v1/me", async (c) => {
     const session = await resolveSession(c);

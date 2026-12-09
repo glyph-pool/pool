@@ -1,0 +1,1810 @@
+{
+  "partner": "glyphpool",
+  "pools": ["glyphpool"],
+  "epoch": 243,
+  "qualifiedIndexed": true,
+  "count": 180,
+  "identities": [
+    {
+      "identity": "AAODTQLNBNNVBHNMKJHSFQKYMNIDSITUXJKZBDEBMDTSVYAPPNAUVRKFTOMO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 13,
+      "issuedAt": null
+    },
+    {
+      "identity": "ADSADRRPZPLWDFKCFRVPUHPZCTNARPFFBJOKQNADOCUPRZPUFNIBQBDGCUDL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "AMKVNPWCEHQTCCMIVGCXKKJXNDGBMACLKCKAZVZTEGQSIIDLPTNARUCDDVCL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "AULMJQSEVMKWGHKXLGRCTUJZVBRDUTNEFILMMXMNTDBIFXPRTEFRSRJGBTLI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "h3a",
+      "live": true,
+      "qualified": true,
+      "inscribedThisEpoch": 1,
+      "issuedAt": null
+    },
+    {
+      "identity": "AZILAKXSDJCRUEVRFKURRBVNIYEAXEGDMPLNAZJBHDXJLHAVADMORVTFIFBK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "BBMETPVQRFVVFDSGCPCSSJNOGZBCHCLOWYSUYIHTEFVHCDTPDKNHGSGBTILC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "BFLKQSUCHLUDRFFJYOSRTTSXHLGCMOBVGVGXQXVGSCQMFDNYTIKHRRLGTJXB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "BHDETAMEFGXABFRUGZPGCBWLXFRCHYAOETIWQWILWAPDNZQDSNHSAGJAHGXJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "BMXKLRVMIAHXWCVRLLXNVGODCSMCUXIKZQQDSHHXQCLHADIVYGYMLOYEUVGN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "BNFMWVVPCEFJTEZUGHFYLWXXGJGANFMMZKFZZQXMKEQIOMDYBFBWEFWGTLUE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "BNNXQWVADFEGUCCIZNAZGXPFOYJDRTRAJLXWZXEAKEIHAKDMDUVCRQSDJDDG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 9,
+      "issuedAt": null
+    },
+    {
+      "identity": "BSORHPQBPZTHIFLCINMMPFKUTIDCWYFFOFFRKCHNSAONOCZJMGIJMNSCTLBB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "BZEHRSHAONRLTFNUUKQYQSXWCETBNHHZNZIOUYDISFDRCNTWDSHHBOMDRQZH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 23,
+      "issuedAt": null
+    },
+    {
+      "identity": "CHBOMQZCMZVLUGTZXSRGMYYREAKBNLKLENLRVIAGZGKFMAQMIXIYLTKFMVGH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "CHINXDJVODWHSBGASEHNBBJXSTKBHAOJJABTFQMWHHYRTDPSFSAVSZSDOPSH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "CHUJMSCNFXHSRBDVFJMMNBWAPHNBSJCGPGHBHWGJAHQYURIGIARPKREDJNFC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "CSLFLNKALVPQKFPFCCMRWGSPRSVBUTMNPGIQLTZLBCMMVPWWVJKXXYZGNLTK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "CULUGQVHFWTUGEIHUREMMCYLJJSAHPRLETMNQBDAOEZLVQAODNRMUQGDTVNB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "CVBTPCYVJTONMEUEPAOAQZRPGKYCKVCGUAUIXBJTEFDDPGGQRPUQMWYAFPDH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 4,
+      "issuedAt": null
+    },
+    {
+      "identity": "CVSWRRXBYCECBCZWWGQLJNMKHHLDAAIPYRQVZZFLVERGUCWNCVPNRJWDPTJM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "h3a",
+      "live": true,
+      "qualified": true,
+      "inscribedThisEpoch": 15,
+      "issuedAt": null
+    },
+    {
+      "identity": "CXCWKHAITCVJADBTBSARUNYPIVDDFBIJYMQUGJFQBBXBVEUWYXXWKKTEBFEH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "DGKHSMXLNEJMRADZUGCWJFECFYWBGBZXSBSEGHBOZAERMWULDQFLDUVCVNEM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 21,
+      "issuedAt": null
+    },
+    {
+      "identity": "DGNODTQSTAQOHEXUYLUCNNWOZBGDHGXHJLTXIVJLABOBUCGFHHYWSXKBPTNI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "DIDXVAWDWLKZIAXYOFCKVVIYBEDDETMCIJEWRNYETEXDSCRNJXTHEYZGTWZB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 9,
+      "issuedAt": null
+    },
+    {
+      "identity": "DVUIVQTXYJKNWBFXTISDCHZLPPEDJLAFXQUSRXLWQDCEEEFASNAEXWPEZPAD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 17,
+      "issuedAt": null
+    },
+    {
+      "identity": "EGYCZKHPOOFTQEBELPHYAUSQTOTAHVPSMIAJBJIQOCWFPYQMZSENPRXDBIWA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 23,
+      "issuedAt": null
+    },
+    {
+      "identity": "EIDWSOLDPADDADZYJTMYUUMNIPHBBFORHSUEPVJGHGJMHFIKSVUEJTIGQCAB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 17,
+      "issuedAt": null
+    },
+    {
+      "identity": "EKVOKYKNXVKMYFZIQKXROQVNKMSCSFCETZAPCGZSEDEFVIFPPGAZPSPFDCNJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ELSKWEBVLJOCJBSELHVYIWKSFJOBBEPZXHECUEXSADZHMXSQKWYUDMGGTGZK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ENQPFLOXNPLDIAFVWYTQTWIFQAXAMICPJWDIVVEAPAMZVKIJIATBBBAHMGEG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "EPTKHRDUXSWQSAFWULNXITHLQPXAQBJHFGEBLYRGVGXIIOUFUKDAAFZCDXOG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "EQSOMERZBBVLSBSKBQNEBQXIEWWBQRMZTPAVXGTFHBSILZOPHPSYMHRCUPGD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ERWUMBUTAQOYCFKDQYVODNQOVLPACJHFOCYPTYFOIHEQZMBHBFQXIOCASKHG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "EVJXIAOLMPYLNDRWQQTIOZGLHCSDNNZAMHBCKRFTAAITKIKMGVYNYMXARTOH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "EZSIFYUESDOZBBSIRNWXWHGGTNMDCQDSXDCPUEGYJEBHSEGCQICXAVOFOZIO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "FBUMYNYRAQMNGHCCVHOADTTNWZWBDYUBQCBZJCKHPFTCZKUVLEYXBXEDPDCA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "FJYAAGIJDDWTKHUFYWOXTNVHOIYAWSUVUYWWRAZFNFHUFGFGKLNYQKDFNHJD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "FKRBIQTFZORDYAWQNYYWEOHMGYJBJRGQRIMVNZQMZCCCDQTHEDABMZADYUKF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 19,
+      "issuedAt": null
+    },
+    {
+      "identity": "FVYIATNHKSOUBGSDUUMFOYYAXBFBMVNGBNDBDRGJMGUDUTJIOIALPQNFKLSC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "FWRIZPAXKRICGAESPBNQJOTGRCMBZPUEFEXWNSYTCAEIIQFXDIKXEWYGDJMN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "h3a",
+      "live": true,
+      "qualified": true,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "FYCYNTJQTPLEBFWCVZCSFEYOXVKDWMFHPUAQIJSUBEHIANYQZWVAEDXEXYLA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 25,
+      "issuedAt": null
+    },
+    {
+      "identity": "GDXJSZLSHFPFKEASTZUFTNMIYXMBZMDQKVTQLYAOGBULTEMCGCDDVEGGSZIC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "GHUNIIPCUPBCHCBZEUXDMTFCZTMAMGXNVXXJKSVJVDBRDAPLIZKMFXGEYDTA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 20,
+      "issuedAt": null
+    },
+    {
+      "identity": "GIMHHTTTMMHJJGOKRZBAAPJJVDMCNGOMTVFUJXTAZBOZFRBEMAGZXFVGRFHJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "GJHGJARCYYLLSDSGFTSDCXYDVXICKYWNUCBUDKVAAAOAMKLHGLICYJGEGXZI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "GOAGGMCLNEZBIEZAIYMBJCOZWZLBFCGSGLNIAWJILAGXOPFJVKSVQOUDWIAD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "GVYXCPMVBWAWFHTGQMHERULISYQAPKRVURUNIZXDEHLGYDXAXUPMZNSFSVIO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "HNXJNSYOFOWPLAWXWBDSHHKUOXLCMOFQZNPMODPKQGRPQRXVBUSUNWXAHKPF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "HQHXEWVXYUYFEHVQJKZVAYOOMNJADYGBHNYIMJZAQCRHCCXHQHCEVYLEITHO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "HZCBFUIFLVALGHNZGPBOBXSAXCFAZFPPLZAPJYDGAARXWJBUAHQIXKNFBFJL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 11,
+      "issuedAt": null
+    },
+    {
+      "identity": "IABSLOPRQEIBGFTIVTZPOTAFUZFCVFYEBLOXASKZLFTDCKJGSFOUOLEAFKWI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 17,
+      "issuedAt": null
+    },
+    {
+      "identity": "IBWGLHRWEGVKMFDVMZUSSXFRACVAEPHYDTBLJLTDBHQWTSBBMULQCZNFAJVG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "IGYSQSJCARZOACWVXEKYKGRRQMFACWRVBYXONMEWTCRHFLJESWSKLRMFRMSF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "IHESLMAHTXXTJCFJEXFXSJZJENPDUCKIJNHQSNFDKDMAZPCUNKWQLEAHYRSD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 21,
+      "issuedAt": null
+    },
+    {
+      "identity": "IIUBEURBFHZIPELZBEKUMODAVLUCRMUJWYSBFDAUYEEAGSVQYFSMYAGCAPYI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "IKWCYNDVVGRPPCRFXGIKNQIXZZVANBFBRIZQHPQLTEROFSHWXITOCLGAGQDI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 20,
+      "issuedAt": null
+    },
+    {
+      "identity": "ITKCZTSOGIOSJEKKKVKEVFZQGBGCAXYSVHFGGGBTGGZJAHPNOCTLORIAHTUH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 22,
+      "issuedAt": null
+    },
+    {
+      "identity": "IYMEQHRVIRRCVAZPXLTLQZEOMPRDKEOIBJDOFIKDTFSTOFJDXBYKMCXAZRWL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "IYZICBGOVIPVJFCNQPFLXYXPQBNCOGGBSKDKNXQOJDFVOEGXEYMLXUZDKRYB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "JIKURJFRIGJROAWRWGAJZHTDKDEBBVAKFDEWMHJCCCRCBBCUEPPLLAAHSOLC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "JRDSVLEQTMZZRBQIKUOASPEUPTBDURCVVPACXEGCMFTZTZMFGRLJPQECJKRL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "KFHHEDAOCHHPIBLZKMETOKIIIHUATCNBGNZEPPSFTESGCFTUDKAXZKPAKJKG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 17,
+      "issuedAt": null
+    },
+    {
+      "identity": "KJIWXCJTXHYYEDILJIPGGFSUWAPBFKGRMJEFJZDRCFVNGPYHVHPZJMADPRIA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 17,
+      "issuedAt": null
+    },
+    {
+      "identity": "KKBEXWLKBNJBDACESIDUWHFVFWZCAZIVEZGNFTHBLGFAIJZOGCNSIYWESHYH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "KLDNGOZLPLKNBDFLVXPWLUTXLENCLRDSBAGTYXBVHGRZEOEOHRZWXCHANKBN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 19,
+      "issuedAt": null
+    },
+    {
+      "identity": "KOHUXGFJWZTYCAKROOHTUIHRWLPCHUNWTKYLDCWEMFBNWJFQZFQFQBRDGZEE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 24,
+      "issuedAt": null
+    },
+    {
+      "identity": "KUOVLCIHGFSJJBODEFVROOOHNTFDARDLYUAEUMSBLEOWLNGPHJMGEFEGNZSL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "KYEZLHBHPICOQEIRETFJBUWZDOLCDPQPFQIMKAICOGEYIVWFUSCYLLBBODJI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "LEQHDMAZZPGYDFIKOPKXIXBTWRVAGKPCCUDLJJEKOGZIABXWDCKWYPCFRFGC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "LGHNVOMXSUKBPABBEQIWEJTAQRPCZEORKFLCOOTBCHEULKXZTSZNXLSDCXPE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "LHDKZRHFEIGAWGFXQLPSPKHYZZNDWTRTPDRPCSLHDGXOPFXIMSSCNQFGDPGI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "LISCXIBPRPACACBHDOCYUOWMVFQCRNDHLUPFCQEWUDGJPZJKTNEFKQXBOEBB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "LJXBRZDWHNEZXFKVFYHYJHCOEPIBNGMVCLYXELHUYGCYDFZIDYVVFPGCYJKD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "LVZOLPXFBBHQABMCXIUBFJNOXGUCRTUWGPTVMUYRKHTWCQPSHZDOGVWDQUEF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "LZRFWBLUNOYRCBYRFHEKGJNCSVTCAAPORWVCNAKZGGMDJOXGHDPPYIPGQWBJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "MBMGWUXWCLGGKESVKZDJTDKDSASDLTHJPOZYUESMXFQWDVOZTZJDGESGXZWK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "MIHLTSSZXSKUHAQLMAVWFDJJMXTANRHWICSYWEXWYEDVEDWMWKYSRWCFVMRN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "MNTYCQKIOPACEESKTEEKAPDTXOLCBVUYZWVAOELAZCLNRLPLUNLUTDFHMSOC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "MPBMHIHZCJSJDCUXDAKBYNZQUOECZWNHSZNJPBWMQEFWKTVVNXLXQHJGFPAM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "MRFTEUEIYECLFAUJYYBXGMAEVEADIGGHNJFWLNUQPCPSTJDZJYVCXZWEPRQI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "MYPJRKBUTLZHSDUVABQETSLPLRPADBAUNOCWCOVXKDKMQPKHKTCQVICCJDEB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "NDUGEIVFHNGSZCDRHWMGHAIKBQACDQNJLMDHWBTDXFGHTPINPBDAPYLBAGJN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "NGKNGEZRMKMTCDEGGGDEYIHBFCOAPUOSEZYFJMSYCFTFLLFZFMQVMKQFFCNF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "NNYBSRMVEQXOYCYTBJUPRWZRJDJCYEOWPOMJFWTXHDVDFDAFWOZWIAADKUSC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "NQECLQQCVTAVAGFKRAQLBYUIGYGCBZISZKPYENNAMDHTRDYLEOJKCASCSMRL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "NTSYNHQFSDKHOFMEODIOJDIJRGADSBGWTDXAPQNUHCMUVZIRQQMRDVMAXUWG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "NXQWPVMLZQVQKBSFQEPCHWUPDJHCONSDBQKOLIRLCABANLOHQQTSYLHGCBFC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OAAIRXDEJZICYBLRBLNKHIMMXEVBAOQVSRKBRAYBYGDTUMXKWTIBIQECSFFB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OBHOLLKWSUAKTAAQBRQNFIDCEGCATAAUOCKKWIOKKEUWRKZOXUOQQXFCRDOO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OCFACORCJLPBUBGMQVLCYEZWSZCAMCSWNPVDLJSJBBEIZYTHBNQHXSGBESQG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ODNDVHTXDGEKKFIWGNAFUNGOHZFDNLBONCFHWCFEKEGJZONBDRJPPSTCVJQH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OHMVNHXXSMYUQAELDIQXTVBQFXNDDOUFDRRTLKECFAVPGHRLJMJWRWJBUJSI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OHOGJUJNKOGQUGWBEVXMIBBGYASAPGZTTDOQINQAMEPLNQALHNSJLEGEORRG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OKQYJFTESRQJFDVIHVHRBSKNMBADPERJZPQUGAWPZEDTYNFVHJZDAXHFRJGJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OLQBLITULRVSLGUOAPHDSIJPXBHDSDHFLNBPMVQCJHSGKNJARHIDHWZFELZA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OPLTTZHLXPNDIHPUFOYZENGLCZOCRCEXYFQKALFADABSREEIJNXYZBRAJBAA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "OYCJCEHONCTYVEYHDWIQZOODHHCARGRLUYTDNAETVAGSSCVAXUVKJOUCPGSH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PEHAKWPZWWPIEBJKIHOMYOLRJYSACXNSLPJFGSPQGGIVYMVMLTPUFQBFCVGM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PFZZXFCZZCTZYGZAETHXVLBAODBAUONEBUCFYFHXKARVNYDFCAXMQTOBADSE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PJGOUXVHFQYOICKOTVVRIPBLXQZAUZXTTSJLYZDCQEYSJMJMDNQHZQLCKOLA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PKQJAFLZJYPLVGMALSNCJTGITGRCGDYPYMUAFWXBRAVRMKESCBJDRDUCFCJD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PNFUYMFIDAFSKGAJEJAHDPMMQKUCMPOLZIMJUZYACEKSBRKLHURZJYPAHHEL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PPDORENXCHSDMDVBZPMGPSQLOEMAARMWWOSKOZRUKDUWRDYYTWABTZKDMTKN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PPLORAHISPMWYDXSBGSFYXBSCVJCULSLSKPFQACNCFTNDRRQPIXYTPJGWPNH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PVVZFBNUTGBMLBUEIXOELPOUYMNDBGZJNPILUQNLVGUZZSROWJNYQFXEZBVJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "PWKXRZLYTGDFGETOPKQPRWEPNDRAAXYRHLSUROWCEEHPIKKZRGBJZNGFETOL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "QDZWELCEDWEYUEERQGVJZATMGQVCJSQWPGAYYISCTFRWUXQVBYAMVLOCZMHK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "QEHNAKOXCIGBXBHEPXFFRHFOKHLCUBCNEJJNHYFIPAPSVACYGOQYPQFFOVDA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "QHKBNKZSHGUCMGVIBUHNOOPFINHBJPHVDJZMPMWBGEMLPKPKMNGCBZVGWQII",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "QLUVUIEYIUBZXEFYGRODYYHMOBDBWFEJMPQIUQEPBBMCGBJZFOJKYWSCMVHD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "QMGTFLIFOKJHLETRGXPVUBHACVQCRSXHSUHIOBYMVFVPLAVKMVQMQTYCFKYH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "QPDQUYELVBKOVFIRCEGQZDRRRPSCRHBGTOQCQMOUCEDPQZTXHFAGMJFHLLBJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "RCXFDDYXVAKZICBEMCDLZMKWMZMCGYZWUABKLPQICEMNJWAHFNQEVPBCWVQK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "RFUYDBIIMCLSFEPCHONELLMMCFSCEEGGVDIBVHRAZCTYRHXEQUUKNBOFVRMD",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "RGLMSDWIHFBZSAAVQVXUEEICKWUBUDWBTMBMEGQSDBPFOUGBUOVXMMCBOWWE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "RIFMYNXVKLBMJDCZARYWAUHEBSSBKHPHKBWOFWGTPCSLNQULZPBLUIWBMQQM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "RLGPRTKYLGQLNGMMGFICINHFQLFDZALWLBUZSJODXDZHQNCWLNGGWFRBPWSN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "RMFDAWDPMVCDUBWUQJCUYMCQUNBBIXDMHTYCLDMBFEKZPHLRTOCNTPTAYSZJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "RWWRBWJNWBUQEGVSVYXPWFRFLAEAMOTOGMMEJUJCJCVHECUXDDACWMWDHDBB",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "SGRMOMWMMYNHUGMPDOGJLAWTPDWATPJYHHQBVZAHRDYDTCYNNKRDATWAGTAH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "SJCTYFFPDVVRDAXTPIKAUTGIZZBASVZPWBCPPECWFCADCZLUNIAZBDEEGTCJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "SPSMDRBGCOLSCEEVFVZCMVXCZWMAOYDUYJAVLKNYFFRHQGOZNHYENGSDMKYE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "SQGRLILCBFNEIHGFABYCWJGKTWOBEQTHTJMUJZBYMGANSAAWOIUHMRDDQLHE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "SVEMBFSRGDZZHCIFATEKQYEOFMCAVXGACGECGUIKIFCICVIBHYZQKYIBGLPH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "TFBQQWEDGZCXAEJFTVBYDMTXOGSDIMQIDMKHDJNGJFILYACDFLCOHGECUJWH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "TLHUPPLBNHDIHCIQQOLTCFZQZCCBWKAJANUEJAVFCECAAOPJISLIZFGFTMDG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "TRDSVKTETELVRFYJCJDKGOJGKQJCZBPKQRVNUYEFLAGNJKUQYSVVAJQDXTZL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "TRRNCNOWPELYTGTCLGVVNOXKPUWCMQIIYNATVHIFLGNDBCXCQZTVYOKDTNPA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UHBVDROUJEHBZEZGUNRAKMBTSZPDWPANZPVOFZRKLAWHSBVBUQNZMKOEWVAA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UKHMOEEIFIQUXGQPFJTXFJBIPCJAINYHNPMDMXRUMEKGKNQFDQWFTRYAHDVN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UMTDEZXVRCIUZGFKHCJLOSGUOPCDXODGUFHWLDEGOBCQFDNLEOZIALVCVORN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UORKITKHLQIITCBSNSHQOGALHMLALSGSQNMDNJNHXEAOEOKSPYLNTUDEGRBN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UQIGIQTSIOLFNDBHNWXFQOFQZFJDSVISAREYGHEJNDMGSSBQLWVXTSKDPQCL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UTZIMKARQEDCJFKOAQTNIHTKIUBDPRCVCTYDIHPGQEAMPAESIKYMPBUEPTWH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UUSZQISEYRXOLAZOKNFHSOOTDSDBUVIOYVEOKGNGDDYUTWKJUYDOBOKEDLBC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UUYYETYIHUBSPFCRWVZDYQZCVWKDIUKWCSIFVWRQKAJHFRWOAPAEVCKGOEXO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UVLVTIJLXWMITGGPAUGFYYIQPFXBWYXALYDZISOASAIMUGREJFGYGGRAMZHK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "UYCLYQEMCYHBZCCHKPQYWNGLHHTARLWMBWLSPUPYOBTXWUDOUWTLEIGFMTEA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VCVTQUISWCQBTBZGQMRKXCXDEGSDTQJYBRGPASPGWFKYJEKSILZFFFUGFODE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VMINZRUBOIQWYGFNGYIBWRRKGMJCYAEGZHJCPJCMMDBPUVVFQCCDMPXFXFSM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VMYBKJWIAJDDLCSPFCNTFEXSOJRDPXVQOIOQIMYKQADTKFHRKVLRQEWFPPXA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VNZQTRRLRMXUBBKLZVKUCTGRUXNDSWCVJLKVCLZZFCBYMUGYQDBGLRNGBQQL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VQFDTPPPNDAOPDLMAFSVSYZAQAUCDWZEKIBLZHYXYGIUAHOVDXSHPGFBOHQJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VSKFWHEQPBDNKEKRBNHRXUFBUPYAGEHSNOEMIYPLBFXGNNDCKEAXUNACKYSM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VTGIVJIUHRCPXGUNTSMHWAVUZRIAFYUZXDRXGJGZLALHXGHHTSSZGESDFYNI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VTRDHUOPSDMHIALXASXVNATXFVKBFTNPWEGVZELYJALGINMPLARNQAVEPMYM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VUBAVDNBIBBVWGDKDFARJHLMXAHDNGSSIZSZUVIKTGVWHTUYHUIWZQJBGERN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VUZACMHVUWFFLEOQTDPMXAOZIBWBNJYUDGKTBYIXXFRADQPFJCZUWLXDOHDJ",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "VYGJCPQWZMXGWBRMFPAQPRXCISNBWCPUSVVWBDJRUDUZGDYQNVUQAPCDANJM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WAONDCBELOMNLFJDADVPJSXZLYLDAAWUVIXQYJDNAFBIUGUZTCQQJENEMTHH",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WCNQJZGIRWGWYBIOVMXWVPCYCCOCTCATWYNEJHCEMDZJLLXYHJMSLAOFQWRN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WCYTCNXGKSOWZDTHZBJWIQUVIHKAQKOQVQVEDKQDWGXDNVYJJRCSNKSAMGAI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WDHPDDJATPWWADDURXLTWEKOSEADNSXRKJPNQPXWDAZYMILYZREXMRQAQSZC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WMDIHDOUNRUVJEDMJWQCFYHPWTJAEYWVOFBDBQTXWGNMTVSPNLEAOESCAUUF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WONHUPTGIRNWDDCXHJXURBKJKRLAVDLJSKTDPESJBATSSWAPJMWPAJPDBAIO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WPDVWEEVEUCTEGFJWSSTKGCFDHGBJYEZEAZPYKVYAGUUZTIGVVQFLICHDHTN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WPXQKTCMBASOVEZCDQZKVQJILBMBQYWEYOJPZDUFWCBWBVZUIFUAUGEGEUGK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WRRPDMHZOALYSDXQTHSUOMDPTTIDSFZVOKWZKEUHXFEQUQCGFDXWFQQGYLNE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WTRIEXXPNYLNTBKALMTITBABZLWBTJBFUHBPNBRBAFGFDPMFGLTZMEUEWWKM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WVSKZZFSEVSOYBUEDQOZVQAYJTLAFMLATHVAHBHCCEFHBMALBYXIBMEFYPNL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "WWKNSKRREAODEAPGHUSEGZFRUTBDSVTOCKAEZDRQPAZQKPILJYSOULCBEALA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "XCAEAGIQQNBMIEIPEUYGXZFAPHRBMYBVQDZFEPILPEBQYJQNNMYIDGAEHYGG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "XCOPMHQGWJTIJAFVZGBRLIQSUWECQQKKTNPUCTLLRANMZKSMRTVQFIADQJVG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "XFTOIEMMQQIDQDWTXXXMZAMFTGEBWQEEVSPTOBWNRBRDLCHOGYLATOHFSJFM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "XUUGRMVUKKTXRDXMFTRRHJDHRFDDWYQYNNQSGIQBYBMCKLRQSBDQJOFBMQAF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "XVYDQBTQVMPNUFHSBTETRISYUYSCJJVLPXVKDXYLIGYGMXXOOAMXGISBDROO",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "YCNIOJPNIRRNSEVGKYPFPKMLMZLCNQPZBUYINBVVGDWBNJLIUZBMABJAFDID",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "YGXNRMEXMVPDPGRPKUAGSWZUSCLBKBKYNZOJGVAUJGUAVVRRMGJCZBAGIQVL",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "YQXSXPYIJMGQYCIAEAPZRIZZHTUBYGIKZFGSWTCFQDITFCGALMGXPMRDSMEE",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "YSCXIKHFIYJPAELNUHAJTYIJZFSDJJZNRZJLKTETQBETTAONYOIBHLDHZYOG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "YWUHXINMLCZAIDMBIHBBABIMTSNCGCVSSIAAVMPPBGXFUEZXJJKLSLDEYSZF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "YXPNNDWFBIBHJBQJPLHNLUMKVPOCGPGBSNDPZYRMDHGENNREVOWNORLGQYNM",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "YZOZPPLHJUTYPDDGOZIJJIUCVWDBDRNXEUIQWSMCDADFXEHAEGPKCAPGOPBG",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ZDGXWMQHYTRRLGFHMARSKAVOJHOCIDBSEJBYXVWFGHLHTIBBFLWGVLTFSDID",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ZFZYKKXHENVLPCASYUWEZXNKZJJAFQZSWIAHAYNEHCTMTGPYBGUIEXSAWHJK",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ZOPZUBWMZDJUDFVJPJWUUYXVPUABBRTVSDQMBJHKIFOFRNBENWLQOELHLJRN",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ZQCYZGOEGOMMFFKHTARUCGCLDVBBNEMRWWURHLKVGCHVMXJSJKIUECBDNJFF",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ZUWAYPLIYZDYTAPAPNMXCTOYWWQDGWQBBGLCOTKJCDFGUOKPGFMCXYKCJCTC",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ZWPXXCGFTHNUBFWBLFOAENANAYZAAMGWKACZPIWTOELUTOTHFMPTMVICVERA",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    },
+    {
+      "identity": "ZYSZQCZYBIDSNAPSZLOPZMUEELJCKOMIMLRUPOVVUCVNCDASWVLHFWGBPMYI",
+      "pool": "glyphpool",
+      "stage": "hosted",
+      "node": "frankfurt-2",
+      "live": true,
+      "qualified": false,
+      "inscribedThisEpoch": 0,
+      "issuedAt": null
+    }
+  ],
+  "note": "stage: issued = yours to mine on, not hosted yet; hosted = a node holds the seed (live=true once pushed); archived = released. Submit via POST /v1/ant/solutions."
+}

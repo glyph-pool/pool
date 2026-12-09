@@ -1,13 +1,17 @@
 import { app } from "./app.ts";
-import { reconcileAdminUsernames } from "./auth/admin.ts";
+import { reconcileAdminUserIds } from "./auth/admin.ts";
 import { env } from "./config.ts";
+import { assertDatabaseReachable } from "./readiness.ts";
 
 export { app, createApp } from "./app.ts";
 
 if (import.meta.main) {
-  const promoted = await reconcileAdminUsernames();
+  // Fail closed: never start serving traffic against an unreachable database.
+  await assertDatabaseReachable();
+
+  const promoted = await reconcileAdminUserIds();
   if (promoted > 0) {
-    console.log(`granted admin to ${promoted} configured account(s)`);
+    console.log(`granted admin to ${promoted} configured user ID(s)`);
   }
 
   const server = Bun.serve({

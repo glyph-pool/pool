@@ -1,10 +1,11 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
-import { admin, bearer, captcha, username } from "better-auth/plugins";
+import { APIError } from "better-auth/api";
+import { admin, captcha, username } from "better-auth/plugins";
 import { env, isProduction } from "../config.ts";
 import { db } from "../db/client.ts";
 import * as schema from "../db/schema.ts";
-import { isBootstrapAdmin } from "./admin.ts";
+import { betterAuthRateLimitStorage } from "./rate-limit.ts";
 
 /**
  * Names that must never become a miner account. They are reserved before the
@@ -32,15 +33,28 @@ function isAllowedUsername(value: string): boolean {
   );
 }
 
+function normalizeUsername(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+/**
+ * Accounts are username-first. The address is derived exclusively on the
+ * server from the normalized username, so a client cannot choose an email.
+ */
+function syntheticEmail(username: string): string {
+  return `${username}@id.glyph-pool.invalid`;
+}
+
 /**
  * Cookie behavior differs by environment:
  *
  * - localhost: host-only cookie, `Secure` off, `SameSite=Lax`; ports do not
  *   affect cookie scope, so `localhost:3000` and `localhost:4000` share it over
  *   plain HTTP.
- * - production: `Secure` on and, when `COOKIE_DOMAIN` is set to
- *   `.pool.glyphq.org`, the cookie is shared by `pool.glyphq.org` and
- *   `api.pool.glyphq.org`. The domain is configuration, never hardcoded.
+ * - production: `Secure` on. The canonical topology proxies `/api/*` through
+ *   the web origin, so the cookie stays host-only. `COOKIE_DOMAIN` may only be
+ *   the exact product subdomain when an operator deliberately shares sessions
+ *   with the API host; config validation enforces that value.
  */
 const cookieAttributes = {
   httpOnly: true,
@@ -49,6 +63,8 @@ const cookieAttributes = {
   path: "/",
   ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {}),
 };
+
+const trustedProxies = env.TRUSTED_PROXY_CIDRS;
 
 export const auth = betterAuth({
   appName: "Glyph Pool",
@@ -74,14 +90,62 @@ export const auth = betterAuth({
     ...(env.COOKIE_DOMAIN
       ? { crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN } }
       : {}),
+    ...(isProduction
+      ? {
+          ipAddress: {
+            // Cloudflare overwrites cf-connecting-ip at the edge. Do not trust
+            // x-forwarded-for unless the operator supplies the proxy CIDRs.
+            ipAddressHeaders: trustedProxies.length
+              ? ["cf-connecting-ip", "x-forwarded-for"]
+              : ["cf-connecting-ip"],
+            ...(trustedProxies.length ? { trustedProxies } : {}),
+          },
+        }
+      : {}),
   },
   trustedOrigins: [env.WEB_ORIGIN, env.BETTER_AUTH_URL],
+  rateLimit: {
+    enabled: isProduction,
+    window: 60,
+    max: 120,
+    ...(env.REDIS_URL ? { customStorage: betterAuthRateLimitStorage } : {}),
+    customRules: {
+      "/sign-in/username": { window: 300, max: 10 },
+      "/sign-in/email": { window: 300, max: 10 },
+      "/sign-up/email": { window: 3600, max: 5 },
+      "/get-session": { window: 60, max: 120 },
+    },
+  },
   databaseHooks: {
     user: {
       create: {
         before: async (newUser) => {
-          if (isBootstrapAdmin(newUser.username)) {
-            return { data: { ...newUser, role: "admin" } };
+          if (typeof newUser.username !== "string") {
+            return;
+          }
+          const normalized = normalizeUsername(newUser.username);
+          if (!normalized) {
+            return;
+          }
+          return {
+            data: {
+              ...newUser,
+              username: normalized,
+              email: syntheticEmail(normalized),
+            },
+          };
+        },
+      },
+      update: {
+        before: async (updatedUser) => {
+          // The username plugin blocks the self-service route. Reject rename
+          // data here as well so admin endpoints cannot move an account to a
+          // different synthetic email identity.
+          if (Object.hasOwn(updatedUser, "username")) {
+            throw APIError.from("BAD_REQUEST", {
+              code: "USERNAME_IS_IMMUTABLE",
+              message: "Username cannot be changed",
+            });
           }
         },
       },
@@ -91,14 +155,13 @@ export const auth = betterAuth({
     username({
       minUsernameLength: 3,
       maxUsernameLength: 24,
-      usernameNormalization: (value) => value.toLowerCase(),
+      usernameNormalization: normalizeUsername,
       validationOrder: { username: "post-normalization" },
       usernameValidator: isAllowedUsername,
-      immutableUsername: false,
+      immutableUsername: true,
     }),
-    bearer(),
     admin({ defaultRole: "user", adminRoles: ["admin"] }),
-    ...(env.TURNSTILE_SECRET_KEY
+    ...(env.TURNSTILE_SECRET_KEY && !env.TURNSTILE_OPT_OUT
       ? [
           captcha({
             provider: "cloudflare-turnstile",

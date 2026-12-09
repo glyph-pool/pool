@@ -1,8 +1,10 @@
 # GPP/1 in the pool
 
-Status: scaffold. The pool's GPP/1 implementation will live in `src/protocol` (codec and validation),
-`src/api` (WebSocket termination) and `src/mining` (session and share state). Nothing is
-implemented yet.
+Status: implemented through the gateway slice. The codec lives in `src/protocol`, the session
+gateway and persistence in `src/mining`, and the HTTP artifact surface is registered from
+`src/mining/artifacts.ts`. Provider job projection and native scorer wiring are injected
+boundaries (`JobSource`, `ShareScorer`); until those are wired the pool serves no jobs and all
+shares receive a typed retryable error instead of credit.
 
 ## 1. Source of truth
 
@@ -12,7 +14,7 @@ The canonical protocol is the separate [`protocol`](https://github.com/glyph-poo
 | --- | --- |
 | `spec/00-overview.md` | Goals, actors, trust boundaries, provider/pool split |
 | `spec/01-transport.md` | WSS, binary frames, MessagePack profile, limits, close codes |
-| `spec/02-handshake.md` | `hello`/`welcome`, bearer auth, version/capability negotiation, resume |
+| `spec/02-handshake.md` | `hello`/`welcome`, auth, version/capability negotiation, resume (the pool substitutes a rig token for the fixture bearer) |
 | `spec/03-messages.md` | Envelope and message registry |
 | `spec/04-jobs-shares.md` | Jobs, tasks, shares, dedup, verdicts, credit |
 | `spec/05-errors.md` | Error and close codes, retry semantics |
@@ -22,22 +24,23 @@ The canonical protocol is the separate [`protocol`](https://github.com/glyph-poo
 
 There is **no npm package** and **no `package.json`** in the protocol repo. The pool does not depend
 on a shared protocol package or any shared protocol library. It implements the contract from the
-documents and validates against the JSON Schema and conformance fixtures, vendored into
-`src/protocol/` (or regenerated at build time) with the spec version recorded.
+documents and validates its codec against the repository's `protocol/fixtures` vectors in the test
+suite (the fixtures are read from the sibling `protocol` checkout, never copied or edited).
 
 ## 2. Transport mapping
 
 | Spec rule | Pool implementation |
 | --- | --- |
-| Endpoint `wss://api.pool.glyphq.org/gpp/v1` | Hono route upgrades `/gpp/v1` on port 4000; `/v1/ws` is an alias for the same GPP/1 upgrade |
+| Endpoint `wss://api.pool.glyphq.org/gpp/v1` | `createMiningGateway(...).handleUpgrade` upgrades `/gpp/v1`; `/v1/ws` is an alias |
 | Binary frames only, one envelope per frame | Reject text with close `1003`; decode exactly one MessagePack map |
-| 256 KiB absolute frame cap | Enforced while accumulating fragments, before allocation |
-| MessagePack profile | `msgpackr` with extension types disabled, floats rejected, duplicate keys rejected |
+| 256 KiB absolute frame cap | Enforced on every received frame before decode; Bun reassembles fragmented WebSocket messages |
+| MessagePack profile | Strict profile walker (no floats, ext, duplicate keys, numeric map keys, depth/collection overflows, trailing bytes) before `msgpackr` decodes |
+| Canonical encoding | Canonical writer sorts keys bytewise, uses shortest widths, and emits `bin` for bytes; fixture bytes round-trip exactly |
 | ANN as `bin` | Raw bytes in `job.parent.ann`; hashes in `job.task`; never hex |
-| Task artifacts out of band | `job.task` descriptor with HTTPS URL, SHA-256 and size; bytes from R2 |
+| Task artifacts out of band | `job.task` descriptor with HTTPS URL, SHA-256 and size; the pool serves verified content-addressed bytes from `GET /v1/tasks/:sha256` |
 | TLS only | Caddy/Tunnel terminates TLS; cleartext only on loopback development |
 | No compression | `permessage-deflate` disabled |
-| Subprotocol `gpp.v1` | Selected when offered |
+| Subprotocol `gpp.v1` | Selected when offered; browsers with a foreign `Origin` are rejected with 403 before upgrade |
 | Heartbeat 15 s / 45 s | Control ping plus application `ping`/`pong`, negotiated in `welcome` |
 | Max 8 inflight shares | `welcome.limits.maxInflightShares`; excess rejected with `BACKPRESSURE` |
 
@@ -50,40 +53,43 @@ sequenceDiagram
     participant A as auth
     participant P as provider
     M->>W: upgrade /gpp/v1 (subprotocol gpp.v1)
-    M->>W: hello { protocolVersion, client, capabilities, auth.bearer, resume? }
-    W->>A: validate bearer, load miner
-    A-->>W: session user + miner
-    W->>P: assignment/context (cached or fresh)
+    M->>W: hello { protocolVersion, client, capabilities, auth.rigToken, resume? }
+    W->>A: authenticateRigToken(token)
+    A-->>W: { rigId, userId }
+    W->>P: JobSource.snapshotFor({ rigId, userId })
     P-->>W: epoch, job, ANN, difficulty
     W-->>M: welcome { sessionId, negotiated version, caps, limits, resumeToken }
     W-->>M: epoch, job, difficulty
-    M->>W: share { shareId, jobId, nonce, solution }
+    M->>W: share { shareId, jobId, nonce hint, 32-byte solution }
     W-->>M: verdict stage=pool provisional (optional capability)
-    W->>P: submit solution with shareId as dedup id
+    W->>P: submit full 32-byte solution as provider nonce (shareId dedup id)
     P-->>W: final verdict
     W-->>M: verdict stage=provider final
 ```
 
-- `hello` is always the first frame and contains `auth.bearer`; there is no separate auth frame.
-  The token is never in the URL or an HTTP header for GPP/1.
+- `hello` is always the first frame and contains `auth.rigToken`, a user-created rig credential.
+  There is no better-auth session, cookie, bearer-header, or username/password fallback on GPP/1.
+  The credential is never in the URL or an HTTP header for GPP/1, and it is never logged.
 - The pool closes with `AUTH_REQUIRED` (4000) if `hello` does not arrive within 10 s, and with the
   matching error/close code for invalid or expired tokens.
 - The pool sends `welcome` before any other message, then `epoch`, `job` (if active) and
-  `difficulty`.
+  `difficulty`. `welcome.rigId` and `welcome.userId` are additive identification fields; the
+  protocol fixture schema does not know them, so strict fixture validators ignore them.
 - A second `hello` on the same connection is a protocol violation (4004); renegotiation requires a
   reconnect.
 - Session auth is rechecked against better-auth expiry during the connection; expiry closes with
   `AUTH_EXPIRED` (4002).
 
-Pool-side session state in Redis (`gpp:sess:<sessionId>`) holds the user/miner binding, negotiated
-capabilities, last server sequence, inflight share IDs and resume token hash. Postgres holds share
-state; Redis state is reconstructible.
+Pool-side session state is in-process for the current single-instance runtime: user/rig binding,
+negotiated capabilities, current job, in-flight share IDs, liveness timestamps, and resume tokens
+(single-use, five-minute TTL). Postgres holds the durable job, share, verdict, and artifact rows
+that survive reconnect and restart. Shared Redis/DO session state remains a deployment target.
 
 ## 4. Message registry mapping
 
 | Message | Direction | Pool module | Action |
 | --- | --- | --- | --- |
-| `hello` | miner → pool | `protocol` validate, `auth` verify | Resolve bearer, parse semver/capabilities/resume |
+| `hello` | miner → pool | `protocol` validate, `rigs` verify | Resolve rig token, parse semver/capabilities/resume |
 | `welcome` | pool → miner | `mining` | Create session, grant capabilities, issue resume token and limits |
 | `epoch` | pool → miner | `mining` | Project provider phase; snapshot on change |
 | `job` | pool → miner | `provider` → `mining` | Build from provider assignment/context; ANN bytes; task descriptor |
@@ -93,7 +99,7 @@ state; Redis state is reconstructible.
 | `verdict` | pool → miner | `mining` | Two-stage: optional provisional pool verdict, final provider verdict |
 | `hashrate` | miner → pool | `mining` | Telemetry only; update workers; never credit |
 | `credit` | pool → miner | `ledger` | Outstanding-window and settled-credit counters |
-| `stats` | pool → miner | `mining` | Session/pool aggregate counters |
+| `stats` | pool → miner | `mining` | Granted, but periodic provider aggregate snapshots are not emitted until the provider slice lands |
 | `ping` / `pong` | both | `api` | Application RTT; nonce echo |
 | `error` | both | `api` | Typed code, retryable, retryAfterMs |
 | `close` | both | `api` | Application close paired with WS close frame |
@@ -105,42 +111,62 @@ unknown message types produce a typed error, never a silent drop.
 
 | Capability | Pool grants when | Pool behaviour |
 | --- | --- | --- |
-| `gpp/resume-1` | Always at launch | Sends `resumeToken`, accepts `hello.resume`, replays unacked verdicts |
-| `gpp/two-stage-verdict-1` | Always at launch | Sends provisional `stage: "pool"` verdict after local scoring, then final provider verdict |
-| `gpp/hashrate-1` | Always at launch | Accepts `hashrate`, updates worker telemetry |
-| `gpp/credit-1` | Always at launch | Sends `credit` counters |
-| `gpp/stats-1` | Always at launch | Sends `stats` on a bounded cadence |
+| `gpp/resume-1` | Always granted when requested | Sends `resumeToken`, accepts `hello.resume`, replays recent verdicts from Postgres |
+| `gpp/two-stage-verdict-1` | Always granted when requested | Sends provisional `stage: "pool"` verdict after local scoring; the provider-stage final verdict lands with provider submission |
+| `gpp/hashrate-1` | Always granted when requested | Accepts `hashrate` telemetry; never affects credit |
+| `gpp/credit-1` | Always granted when requested | Sends a `credit` snapshot derived from stored verdicts after a share is decided |
+| `gpp/stats-1` | Always granted when requested | No periodic `stats` producer yet; granting the capability is not a promise of traffic |
 
 Capabilities are additive. A new capability is enabled server-side and negotiated; old miners keep
 working without it. The pool never grants a capability mid-session.
 
 ## 6. Shares, scoring and verdicts
 
-1. Decode and validate the `share` payload against the schema; enforce size, nonce range, job
-   ownership, deadline, inflight limit and the `(jobId, nonce)` uniqueness rule.
+1. Decode and validate the `share` payload against the schema; enforce size, nonce-hint range,
+   job ownership, deadline, inflight limit and the `(jobId, sha256(solution))` uniqueness rule.
 2. Check `shareId` idempotency. A decided or pending share returns the stored verdict with
    `duplicate: true`; the same ID with different content is `INVALID_PAYLOAD`; never rescore or
    resubmit.
-3. Re-score with the scorer HTTP service. If the scorer is unavailable, return a retryable
-   `SCORER_UNAVAILABLE` and write no share row; the miner resends the same `shareId`.
-4. Persist the share with its solution bytes, score and dedup IDs. A scorer rejection is persisted
-   as a final pool-stage verdict with no provider submission.
-5. Send the optional provisional `stage: "pool"` accepted verdict when the capability is granted.
-6. Submit to the provider with `shareId` as the dedup id. Persist the submit attempt and any
-   response before replying.
-7. Map the provider verdict to the final `verdict` message; insert the score credit only for
-   `accepted`. If the provider is slow, hold final credit; if it is unavailable, the share stays
-   `submitted` and the reconciliation sweep resolves it by dedup ID later.
+3. Re-score through the injected `ShareScorer` using the full 32-byte `solution`, `job.seed`
+   (identity public key) and the epoch mining seed from the verified `glyph-task-v1` artifact. With
+   no scorer wired the default implementation throws `ScorerUnavailableError`; the gateway returns
+   retryable `SCORER_UNAVAILABLE` and writes **no** share row, so the miner resends the same
+   `shareId`. A negative or malformed scorer result is a final pool-stage rejection
+   (`SHARE_INVALID`), never a guessed score.
+4. Persist the share and its first pool-stage verdict in one Postgres transaction. bpp9000 scores
+   are error counts, so lower is better: a score above `thresholds.pool` is persisted as a final
+   rejection with `SCORE_ABOVE_THRESHOLD`; equality is eligible.
+5. Send the provisional `stage: "pool"`, `final: false`, `accepted` verdict only when
+   `gpp/two-stage-verdict-1` was granted. Without it no provisional verdict is fabricated.
+6. The provider submission path is not part of this slice. Accepted shares remain pending with no
+   `credit`; the gateway sends a retryable `PROVIDER_UNAVAILABLE` for clients without two-stage.
+   No final verdict and no credit are invented while `ShareScorer`/provider wiring is absent.
 
 `job` thresholds are immutable for the life of the job. A `difficulty` update applies to the next
 job, never retroactively.
 
+`job.seed` carries the 32-byte computor identity public key required by bpp9000
+ant root and mutation scoring; it is not a random mining seed. The injected
+`ShareScorer` receives the same bytes through `job.seed`, and the provider
+assignment is their only source. The epoch mining seed is the provider
+`spectrumDigest`, carried inside the verified `glyph-task-v1` artifact rather
+than a job field; the scorer is initialized with both values.
+
+For bpp9000, `share.solution` is the full 32-byte Qubic nonce and is passed to
+the scorer and provider submission unchanged. `share.nonce` is only the uint64
+search-index/dedup hint bounded by `job.nonce`; it is never the provider nonce.
+Work is deduplicated by `(jobId, sha256(solution))`, with a database unique
+constraint on `(job_id, solution_hash)`. Distinct solutions may share a hint.
+
 ## 7. Resume and replay
 
-- `welcome.resumeToken` is opaque, single-use, bound to the user, client identity and session, valid
-  for 5 minutes after disconnect.
+- `welcome.resumeToken` is opaque, single-use, bound to the rig, user, client identity and session,
+  valid for 5 minutes after issue. Tokens live in the gateway process; a restart invalidates them
+  and a miner falls back to a fresh hello.
 - `hello.resume.token` resumes the same `sessionId`; the pool replies `resumed: true`, a new token,
-  and replays unacknowledged verdicts plus `epoch`/`job`/`difficulty`.
+  and replays recent verdicts from Postgres plus `epoch`/`job`/`difficulty`. GPP/1 v1 has no
+  in-band acknowledgement message: replay is bounded by the five-minute window and a 1,000-message
+  cap, and pending (`final: false`) shares are always included.
 - Replay is at-least-once; miners dedupe by `shareId` + `stage` + `final`.
 - Invalid, expired or reused token → `RESUME_UNKNOWN` (4008); the miner discards it and reconnects
   with a fresh `hello` without `resume`. This is not an auth failure.
@@ -200,8 +226,8 @@ provider states is defined in [PROVIDER.md](PROVIDER.md).
 | `RATE_LIMITED` | yes | Session rate limit; close 4005 on abuse |
 | `JOB_UNKNOWN` / `JOB_STALE` / `JOB_EXPIRED` / `JOB_CANCELLED` | no | Job is not usable |
 | `DEADLINE_PASSED` / `NONCE_OUT_OF_RANGE` / `SHARE_INVALID` / `ANCHOR_MISMATCH` | no | Share cannot earn credit |
-| `SHARE_DUPLICATE` | no | A different `shareId` claims the same `(jobId, nonce)` |
-| `SCORE_BELOW_THRESHOLD` | no | Local pool threshold not met |
+| `SHARE_DUPLICATE` | no | A different `shareId` claims the same `(jobId, sha256(solution))` |
+| `SCORE_ABOVE_THRESHOLD` | no | Local pool threshold exceeded (error count too high) |
 | `SCORER_UNAVAILABLE` | yes | Scorer down; share was **not** recorded; resend same `shareId` |
 | `PROVIDER_DEGRADED` / `PROVIDER_TIMEOUT` | yes | Provider delayed; existing shares stay pending |
 | `PROVIDER_UNAVAILABLE` | yes | No new work or verdicts; close 4010 if the session cannot be served |
@@ -209,15 +235,15 @@ provider states is defined in [PROVIDER.md](PROVIDER.md).
 
 ## 10. Validation and conformance
 
-- Schemas are JSON Schema 2020-12, vendored under `src/protocol/schemas/` with the spec version in
-  a manifest. The pool validates decoded envelopes against the schema before touching domain code.
-- MessagePack profile checks (no floats, no extension types, no duplicate keys, depth/collection
-  bounds) run before schema validation.
-- The mandatory fixtures from the protocol repo are copied into `src/protocol/fixtures/` and run by
-  `bun test`. A CI job may additionally check the vendored copy against the upstream protocol repo
-  and fail on drift.
-- Canonical encoding is used for fixtures and logs; the receiver accepts any valid MessagePack
-  encoding within the profile.
+- `src/protocol/messages.ts` encodes the release's field constraints with Zod; decoded payloads are
+  validated before any domain code sees them.
+- MessagePack profile checks (no floats, no extension types, no duplicate keys, string map keys,
+  depth/collection bounds, no trailing bytes) run before `msgpackr` decodes the value.
+- `src/protocol/codec.test.ts` reads every published fixture from `protocol/fixtures`, asserts the
+  JSON projection, re-encodes canonical bytes byte-for-byte, and covers negative vectors
+  (duplicate keys, floats, ext, trailing bytes, per-type size cap, wrong major, unknown type).
+- The canonical encoder is used for outbound envelopes; the receiver accepts any valid MessagePack
+  encoding within the profile, not only canonical bytes.
 - The pool records the negotiated GPP/1 version and capability set on every session for support.
 
 ## 11. Versioning
@@ -236,4 +262,6 @@ provider states is defined in [PROVIDER.md](PROVIDER.md).
 - No protocol npm package and no runtime import from the `protocol` repo.
 - No task bytes inlined per job beyond the ANN bytes the spec places in `job.parent.ann`.
 - No credit based on hashrate reports, self-reported scores or unverified shares.
-- No browser GPP/1 session; web uses cookie HTTP APIs only.
+- No browser GPP/1 session; web uses cookie HTTP APIs and rig creation only.
+- No provider submission or final provider verdict is fabricated while the `ShareScorer` and
+  provider job source remain unwired; the default scorer returns `SCORER_UNAVAILABLE`.

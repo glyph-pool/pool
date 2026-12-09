@@ -1,21 +1,19 @@
 import { count, eq, gt, inArray } from "drizzle-orm";
-import { uuidv7 } from "uuidv7";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import packageJson from "../package.json" with { type: "json" };
 import { app } from "../src/app.ts";
-import { reconcileAdminUsernames } from "../src/auth/admin.ts";
+import { reconcileAdminUserIds } from "../src/auth/admin.ts";
 import { configurationStatus, env } from "../src/config.ts";
 import { closeDatabase, db } from "../src/db/client.ts";
 import { miners, session as sessionTable, user } from "../src/db/schema.ts";
 
 const BASE_URL = "http://localhost:4000";
 const PASSWORD = "glyph-pool-test-password";
-const BOOTSTRAP_ADMIN = "t_bootstrap_admin";
-const RECONCILE_ADMIN = "t_reconcile_admin";
-const usedUsernames = new Set<string>([BOOTSTRAP_ADMIN, RECONCILE_ADMIN]);
+const usedUsernames = new Set<string>();
+let adminUsername: string;
 
 function makeUsername(): string {
-  const username = `t_${uuidv7().replaceAll("-", "").slice(0, 18)}`;
+  const username = `t_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
   usedUsernames.add(username);
   return username;
 }
@@ -58,7 +56,14 @@ async function createUserWithSession(username = makeUsername()): Promise<string>
 }
 
 beforeAll(async () => {
-  await db.delete(user).where(inArray(user.username, [BOOTSTRAP_ADMIN, RECONCILE_ADMIN]));
+  adminUsername = makeUsername();
+  expect((await signUp(adminUsername)).status).toBe(200);
+  const rows = await db.select({ id: user.id }).from(user).where(eq(user.username, adminUsername));
+  const account = rows[0];
+  if (!account) {
+    throw new Error("admin test user was not created");
+  }
+  expect(await reconcileAdminUserIds([account.id])).toBe(1);
 });
 
 afterAll(async () => {
@@ -176,35 +181,41 @@ describe("user overview", () => {
 });
 
 describe("admin bootstrap", () => {
-  it("promotes a configured username when the account is created", async () => {
-    const response = await signUp(BOOTSTRAP_ADMIN);
-    expect(response.status).toBe(200);
+  it("does not promote by username", async () => {
+    const username = makeUsername();
+    expect((await signUp(username)).status).toBe(200);
 
-    const rows = await db.select().from(user).where(eq(user.username, BOOTSTRAP_ADMIN));
+    const rows = await db.select().from(user).where(eq(user.username, username));
     expect(rows).toHaveLength(1);
-    expect(rows[0]?.role).toBe("admin");
+    expect(rows[0]?.role).toBe("user");
   });
 
-  it("promotes an existing matching account idempotently", async () => {
-    expect((await signUp(RECONCILE_ADMIN)).status).toBe(200);
+  it("promotes an existing matching immutable ID idempotently", async () => {
+    const username = makeUsername();
+    expect((await signUp(username)).status).toBe(200);
+    const rows = await db.select({ id: user.id }).from(user).where(eq(user.username, username));
+    const account = rows[0];
+    if (!account) {
+      throw new Error("user was not created");
+    }
 
-    await db.update(user).set({ role: "user" }).where(eq(user.username, RECONCILE_ADMIN));
+    await db.update(user).set({ role: "user" }).where(eq(user.id, account.id));
+    expect(await reconcileAdminUserIds([account.id])).toBe(1);
 
-    expect(await reconcileAdminUsernames()).toBe(1);
-    const promoted = await db.select().from(user).where(eq(user.username, RECONCILE_ADMIN));
+    const promoted = await db.select().from(user).where(eq(user.id, account.id));
     expect(promoted[0]?.role).toBe("admin");
-
-    expect(await reconcileAdminUsernames()).toBe(0);
+    expect(await reconcileAdminUserIds([account.id])).toBe(0);
   });
 });
 
 describe("admin overview", () => {
   it("returns real counts, configuration flags and recent users without secrets", async () => {
-    const bootstrapRows = await db.select().from(user).where(eq(user.username, BOOTSTRAP_ADMIN));
-    if (bootstrapRows.length === 0) {
-      expect((await signUp(BOOTSTRAP_ADMIN)).status).toBe(200);
-    }
-    const adminSession = await signIn(BOOTSTRAP_ADMIN);
+    const bootstrapRows = await db
+      .select({ role: user.role })
+      .from(user)
+      .where(eq(user.username, adminUsername));
+    expect(bootstrapRows[0]?.role).toBe("admin");
+    const adminSession = await signIn(adminUsername);
     expect(adminSession.status).toBe(200);
 
     const newestUsername = makeUsername();
