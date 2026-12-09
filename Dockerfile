@@ -9,7 +9,7 @@ RUN bun install --frozen-lockfile --production
 # Migration stage: includes dev dependencies (drizzle-kit), never serves traffic.
 FROM oven/bun:1.4-slim AS migrator
 WORKDIR /app
-COPY package.json bun.lock ./
+COPY --chown=bun:bun package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
 COPY --chown=bun:bun drizzle.config.ts tsconfig.json ./
