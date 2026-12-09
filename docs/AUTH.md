@@ -54,7 +54,7 @@ betterAuth({
     bearer(),
     admin({ defaultRole: "user", adminRoles: ["admin"] }),
     // only when TURNSTILE_SECRET_KEY is set:
-    captcha({ provider: "cloudflare-turnstile", endpoints: ["/sign-up/email", "/sign-in/username"] }),
+    captcha({ provider: "cloudflare-turnstile", endpoints: ["/sign-up/email"] }),
   ],
 });
 ```
@@ -126,8 +126,8 @@ revocation while the cache is enabled.
 
 ## 6. TUI bearer flow
 
-1. TUI calls `POST /api/auth/sign-in/username` with username, password and Turnstile token if the
-   provider requires it for non-browser clients.
+1. TUI calls `POST /api/auth/sign-in/username` with username and password. Turnstile is a browser-only
+   sign-up gate and is not required for TUI sign-in.
 2. The bearer plugin returns the session token in the `set-auth-token` response header.
 3. TUI stores it with `Bun.secrets`:
 
@@ -185,9 +185,10 @@ plain-text fallback files are not acceptable.
 
 Turnstile is server-verified with the secret key; the token is never trusted client-side. The
 `captcha()` plugin is installed only when `TURNSTILE_SECRET_KEY` is non-empty, and it protects
-`/sign-up/email` and `/sign-in/username` using the `x-captcha-response` header. Expected action and
-allowed hostnames are not pinned yet; do that when production Turnstile keys exist. Verification
-failure is a hard failure. Local development without the secret has no captcha.
+`/sign-up/email` only, using the `x-captcha-response` header. Sign-in stays username/password so the
+terminal client can authenticate; it is protected by edge WAF rate limits and better-auth's limiter.
+Expected action and allowed hostnames are not pinned yet; do that when production Turnstile keys
+exist. Verification failure is a hard failure. Local development without the secret has no captcha.
 
 The limits above are target values. This slice does not emit `RateLimit-*` headers and does not
 configure the Redis-backed per-IP/user limits. Better-auth's built-in in-memory limiter applies in
@@ -239,6 +240,6 @@ is revocable and expires. If machine credentials are added later:
 | Repeated failures | Exponential delay after 5 failures, 15-minute lockout after 20 |
 | Stolen bearer token | Revoke session, rotate, audit last-used IP/UA |
 | Redis down | Auth fails closed; no in-memory fallback |
-| Turnstile down | Sign-in/sign-up unavailable; existing sessions remain valid |
+| Turnstile down | Browser sign-up unavailable; sign-in and existing sessions remain valid |
 | Admin role removal | Sessions revoked, audit event, admin endpoints immediately deny |
 | Suspicious origin | Reject with `403`, log origin and request ID |

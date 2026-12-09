@@ -91,7 +91,7 @@ export const auth = betterAuth({
           captcha({
             provider: "cloudflare-turnstile",
             secretKey: env.TURNSTILE_SECRET_KEY,
-            endpoints: ["/sign-up/email", "/sign-in/username"],
+            endpoints: ["/sign-up/email"],
           }),
         ]
       : []),
