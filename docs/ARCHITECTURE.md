@@ -1,0 +1,236 @@
+# Pool architecture
+
+Status: scaffold. This document fixes boundaries and data flow; no runtime implementation is
+checked in yet. Module directories under `src/` carry `.gitkeep` placeholders.
+
+## 1. System context
+
+| Component | Repo | Runtime | Responsibility |
+| --- | --- | --- | --- |
+| Web | `web` | Bun + SvelteKit, port 3000 | Public pages, authenticated dashboard, cookie sessions |
+| Pool API / WS | `pool` | Bun + Hono, port 4000 | Auth, GPP/1 gateway, share intake, ledger, payouts, admin |
+| Worker | `pool` (same image) | Bun, no public port | Assignment polling, SSE ingest, submission retries, epoch close |
+| Scorer | `scorer` | C++20 HTTP service, port 4100 | Stateless native scoring (bpp9000), library/CLI/HTTP/sidecar |
+| Database | `infra` | PostgreSQL 17 | Durable users, miners, epochs, shares, ledger, payouts |
+| Cache | `infra` | Redis 7 | Sessions, rate limits, SSE cursors, idempotency leases |
+| Edge | `infra` | Caddy behind Cloudflare Tunnel | TLS termination, routing, request size limits |
+| Object storage | Cloudflare R2 | — | Task artifacts, releases, database backups |
+| Mining provider | external | HTTPS + SSE | Sole path to Qubic: identities, assignments, solutions, verdicts, balance |
+| Glyph API | external | HTTPS read-only | Network status and identity display data |
+
+Hard boundary: **the pool never talks to a Qubic node.** It has no node URL, no node client, and no
+node credentials. Everything that touches the chain goes through the provider API. Read-only
+network data comes from Glyph API. See [PROVIDER.md](PROVIDER.md) and [GLYPH.md](GLYPH.md).
+
+## 2. Trust and authority
+
+1. The provider owns on-chain mining identity and solution submission. It is the authoritative
+   source for assignments, phase transitions, solution verdicts and balances. Payout execution is
+   a separate, signer-isolated path; the pool API never signs or submits directly.
+2. The pool re-scores every share locally with the scorer before submitting it. This is an
+   anti-abuse and accounting check, not a replacement for the provider.
+3. A share receives a credit only after the provider verdict is `accepted`. Local scorer output can
+   reject a share early; it can never create credit on its own.
+4. The ledger is append-only double-entry. Balances are derived, never edited in place.
+5. Mining lifecycle submission is provider-only. Payout signing is isolated from the API process
+   and from the database credentials (see [PAYOUTS.md](PAYOUTS.md)).
+
+## 3. HTTP request flow
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant CF as Cloudflare
+    participant W as Web (3000)
+    participant A as Pool API (4000)
+    participant R as Redis
+    participant P as PostgreSQL
+    B->>CF: https://pool.glyphq.org
+    CF->>W: tunnel + WAF
+    W->>A: /v1/public/* (server-side fetch)
+    A->>R: cache lookup
+    A->>P: query on miss
+    A-->>W: JSON
+    B->>CF: https://api.pool.glyphq.org/api/auth/*
+    CF->>A: auth request
+    A->>P: user + account
+    A->>R: session / rate limit
+    A-->>B: Set-Cookie Domain=.pool.glyphq.org
+```
+
+Middleware order in `src/api` (to be implemented):
+
+1. Request ID (`crypto.randomUUID`) and structured pino logger.
+2. OpenTelemetry span, route template as span name.
+3. Security headers, CORS allowlist, body size limit.
+4. Redis-backed rate limit keyed by IP and, when present, user ID.
+5. Auth resolution: better-auth cookie session or bearer token.
+6. Zod request parsing at the boundary; handlers receive typed values.
+7. Response serialization; every error becomes RFC 9457 `application/problem+json`.
+
+Public read endpoints are cacheable at the edge. Authenticated endpoints are `no-store`. See
+[API.md](API.md).
+
+## 4. WebSocket and mining flow
+
+Miners connect to `wss://api.pool.glyphq.org/gpp/v1` with one MessagePack envelope per binary frame.
+The wire contract lives in the `protocol` repo (GPP/1); the pool implements the codec from the spec
+and conformance fixtures without importing a package. See [PROTOCOL.md](PROTOCOL.md).
+
+```mermaid
+sequenceDiagram
+    participant M as Miner
+    participant A as Pool API
+    participant R as Redis
+    participant P as Provider
+    participant S as Scorer
+    participant D as PostgreSQL
+    M->>A: WS upgrade + hello (bearer, version, caps)
+    A->>R: session lookup
+    A-->>M: welcome (versions, limits, resume token)
+    A-->>M: epoch + job + difficulty
+    A->>P: GET assignment (30 s poll / SSE expedite)
+    P-->>A: epoch phase, job, ANN bytes
+    A->>D: persist job snapshot
+    A-->>M: epoch + job
+    M->>A: share.submit (client share id, nonce, solution)
+    A->>S: POST /score
+    alt scorer unavailable
+        A-->>M: retryable error (no row written)
+    else scorer rejects
+        A->>D: persist scorer_rejected
+        A-->>M: verdict.reject (local)
+    else scorer accepts
+        A->>D: insert share + score (idempotency, nonce)
+        A->>P: POST solution (dedup id)
+        P-->>A: accepted / pending / rejected
+        A->>D: verdict + final score credit
+        A-->>M: verdict + credit
+    end
+```
+
+Key properties:
+
+- **Session continuity.** The miner remains connected across jobs. Epoch and job pushes do not
+  require a new handshake. A reconnect uses the single-use resume token; the server replays
+  unacknowledged verdicts and the current `epoch`/`job`. If the token is invalid or expired, the
+  miner starts a fresh session and receives a full snapshot.
+- **Idempotency.** Every share carries a client-generated idempotency key. The database enforces
+  `(miner_id, client_share_id)` uniqueness; the provider dedup ID is also unique. Retries after a
+  timeout return the stored outcome instead of creating a second share.
+- **Backpressure.** The server advertises an outstanding-share credit window. Miners must stop
+  submitting when the window is exhausted; the server sends `credit` frames as verdicts settle.
+- **Task artifacts.** ANN is transported as raw bytes in the job message. Larger task data is
+  content-addressed and fetched out of band from R2 over HTTPS with a SHA-256 check; it is never
+  inlined per job.
+- **Hashrate reports** are telemetry for dashboards and rig alerts. They never affect credit.
+
+## 5. Share and credit lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> scoring
+    scoring --> scorer_rejected
+    scoring --> submitted
+    submitted --> accepted
+    submitted --> rejected
+    submitted --> submit_failed
+    submit_failed --> submitted: retry with same dedup id
+    accepted --> score_credited
+    rejected --> void
+    scorer_rejected --> void
+    score_credited --> [*]
+    void --> [*]
+```
+
+- Durability first: a locally accepted share is committed before any provider call. A provider
+  outage never loses accepted work. If the scorer is unavailable, no row is written and the miner
+  retries with the same `shareId`.
+- `submit_failed` rows are retried by the worker with exponential backoff. The provider's
+  `solution/{dedupId}` lookup resolves ambiguous outcomes; a duplicate submission returns the same
+  verdict.
+- Epoch close freezes shares at the boundary defined by the provider epoch. Late provider verdicts
+  become ledger adjustments in the next open epoch, never retroactive edits.
+
+## 6. Ledger and payout flow
+
+1. Accepted verdict → final score credit (a weight in the PPLNS window). This is accounting points,
+   not currency; the epoch revenue is not known until close.
+2. Epoch close → recognize provider-confirmed revenue in the ledger, compute PPLNS weights from
+   accepted share credits, post the balanced distribution transaction to
+   `miner:<id>:payable` and the pool fee, and create a draft payout.
+3. Approval → signer service signs a canonical payout batch and returns a receipt; the API records
+   the receipt hash and transaction IDs.
+4. Reconciliation → provider balance and verdict totals must match the ledger movement for the
+   epoch. Any variance blocks settlement and pages on-call.
+5. Published proof → per-epoch Merkle root of ledger entries and signed payout receipt hash are
+   published for miners to verify.
+
+Details and formulas: [PAYOUTS.md](PAYOUTS.md).
+
+## 7. Docker topology
+
+```mermaid
+flowchart LR
+    Miner[Miner / TUI] -->|WSS| CF[Cloudflare edge]
+    Browser[Browser] -->|HTTPS| CF
+    CF -->|Tunnel| Caddy[Caddy]
+    Caddy -->|pool.glyphq.org| Web[web:3000]
+    Caddy -->|api.pool.glyphq.org| API[pool api:4000]
+    Worker[pool worker] --> PG[(PostgreSQL 17)]
+    API --> PG
+    API --> Redis[(Redis)]
+    Worker --> Redis
+    API --> Scorer[scorer:4100]
+    Worker --> Scorer
+    API -->|HTTPS + SSE| Provider[(mining provider)]
+    Worker -->|HTTPS + SSE| Provider
+    API -->|read-only| Glyph[(Glyph API)]
+    Worker --> R2[(Cloudflare R2)]
+    Worker -->|signed requests| Signer[payout signer / KMS]
+```
+
+- `api` and `worker` use the same image with different commands. Only `api` publishes 4000.
+- `scorer`, Postgres and Redis stay on the private Docker network; only Caddy is reachable from the
+  tunnel.
+- The signer is not part of the pool image. It has its own network policy, KMS permissions and no
+  database credentials.
+- Containers run as the non-root `bun` user, with health checks and read-only root filesystems where
+  the runtime permits it.
+
+## 8. Failure modes
+
+| Failure | Detection | Behaviour |
+| --- | --- | --- |
+| Provider 5xx / timeout | circuit breaker, error rate alert | Reads serve last known assignment with `provider_degraded`; submissions queue durably and retry; no credit without verdict |
+| Provider SSE disconnect | heartbeat timeout | Reconnect with `Last-Event-ID`; on 400/410 or cursor gap, full context resync |
+| Provider assignment stale | age > 2 poll intervals | Flag miners, stop issuing new jobs; do not invent work |
+| Scorer unavailable | readiness probe, request errors | No share row is written; the miner gets a retryable `SCORER_UNAVAILABLE`; intake backpressure; no unscored submission |
+| Redis unavailable | readiness probe | Auth fails closed (503); public reads fall back to DB; WS resume disabled |
+| PostgreSQL unavailable | readiness probe, pool errors | API returns 503; WS stops accepting shares; never buffer credits in memory |
+| Duplicate share frame | unique constraint | Return stored verdict; no second provider submission |
+| Epoch boundary race | advisory lock on epoch close | Single closer; shares map to the job epoch that issued them |
+| Late verdict after close | provider reconciliation | Adjustment entry in next epoch; audit event |
+| Clock skew | NTP monitoring, provider timestamps | Epoch decisions use provider timestamps and stored job snapshots, not wall-clock guesswork |
+| Signer unavailable | payout job errors | Payout stays `approved`; no unsigned/handcrafted fallback |
+
+## 9. Module ownership
+
+| Directory | Owns |
+| --- | --- |
+| `src/api` | Hono app, route groups, middleware, WS upgrade and frame dispatch |
+| `src/auth` | better-auth instance, session/bearer resolution, roles, Turnstile |
+| `src/config` | Zod-validated environment and constants |
+| `src/db` | Drizzle client and schema definitions |
+| `src/glyph` | Read-only Glyph API client and cache |
+| `src/ledger` | Double-entry postings, balances, epoch ledger roots |
+| `src/mining` | Epoch/job state machine, share intake, assignment snapshots |
+| `src/observability` | pino, OpenTelemetry, Prometheus metrics, health |
+| `src/payouts` | PPLNS calculation, payout batches, reconciliation, receipts |
+| `src/protocol` | GPP/1 envelope validation and MessagePack codecs |
+| `src/provider` | Provider HTTP/SSE client, retries, ETag cache, dedup |
+| `src/scoring` | Scorer HTTP client and result mapping |
+| `src/jobs` | Leader-elected background loops and their schedules |
+
+Dependency direction is one-way: `api` and `jobs` are entry points; they call domain modules; domain
+modules call `db`, `provider`, `scoring`, `glyph` and `ledger`. Domain modules never import `api`.
