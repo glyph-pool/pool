@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { pack } from "msgpackr";
 import { describe, expect, it } from "vitest";
 import {
@@ -38,7 +38,7 @@ function fixtureFiles(): string[] {
 }
 
 function readFixture(file: string): Fixture {
-  return JSON.parse(readFileSync(new URL(file, FIXTURE_DIR), "utf8")) as Fixture;
+  return JSON.parse(readFileSync(join(FIXTURE_DIR, file), "utf8")) as Fixture;
 }
 
 function binary(value: unknown): Uint8Array {
