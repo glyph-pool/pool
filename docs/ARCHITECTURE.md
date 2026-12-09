@@ -7,10 +7,10 @@ checked in yet. Module directories under `src/` carry `.gitkeep` placeholders.
 
 | Component | Repo | Runtime | Responsibility |
 | --- | --- | --- | --- |
-| Web | `web` | Cloudflare Worker (SvelteKit); Bun locally | Public pages, authenticated dashboard, cookie sessions |
-| Pool API / WS | `pool` | Cloudflare Worker (Hono) + Durable Objects; Bun locally | Auth, GPP/1 gateway, share intake, ledger, payouts, admin |
-| Mining sessions | `pool` | Durable Object `MiningSession` | One WebSocket session per miner, resume, credit, backpressure |
-| Provider feed | `pool` | Durable Object `ProviderFeed` | One SSE/assignment feed per tenant, fan-out, resync |
+| Web | `web` | Cloudflare Worker (SvelteKit); Bun locally | Public pages, dashboard, same-origin `/api/*` proxy |
+| Pool API / WS | `pool` | Origin VPS Bun/Hono (current); Cloudflare Worker + DO target | Auth, GPP/1 gateway, share intake, ledger, payouts, admin |
+| Mining sessions | `pool` | Durable Object `MiningSession` (target) | One WebSocket session per miner, resume, credit, backpressure |
+| Provider feed | `pool` | Durable Object `ProviderFeed` (target) | One SSE/assignment feed per tenant, fan-out, resync |
 | Scorer | `scorer` | C++20 HTTP service on the origin VPS behind a private Tunnel | Stateless native scoring (bpp9000), library/CLI/HTTP/sidecar |
 | Payout signer | `pool` (signer entrypoint) | Separate origin process with its own key | Consumes approved outbox intents, signs, broadcasts, reports results |
 | Database | external / `infra` | PostgreSQL 17 via Hyperdrive | Durable users, miners, epochs, shares, ledger, payouts |

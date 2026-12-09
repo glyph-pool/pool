@@ -1,9 +1,11 @@
 # Cloudflare runtime
 
-Status: scaffold. Production runs the Hono HTTP/WebSocket surface on Cloudflare
-Workers. Local development and Docker Compose run the same Hono app on Bun. The
-C++ scorer, payout signer, and any long-running provider ingest worker stay on the
-origin VPS; they do not run in a Worker.
+Status: target architecture. The current production API is the Bun/Hono service
+on the origin VPS behind Cloudflare Tunnel; the web Worker proxies browser
+`/api/*` calls to it. The Worker + Durable Objects layout below is the migration
+target. Local development and Docker Compose run the same Hono app on Bun. The
+C++ scorer, payout signer, and any long-running provider ingest worker stay on
+the origin VPS; they do not run in a Worker.
 
 ## Target topology
 
