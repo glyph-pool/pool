@@ -7,16 +7,18 @@ checked in yet. Module directories under `src/` carry `.gitkeep` placeholders.
 
 | Component | Repo | Runtime | Responsibility |
 | --- | --- | --- | --- |
-| Web | `web` | Bun + SvelteKit, port 3000 | Public pages, authenticated dashboard, cookie sessions |
-| Pool API / WS | `pool` | Bun + Hono, port 4000 | Auth, GPP/1 gateway, share intake, ledger, payouts, admin |
-| Worker | `pool` (same image) | Bun, no public port | Assignment polling, SSE ingest, submission retries, epoch close |
-| Scorer | `scorer` | C++20 HTTP service, port 4100 | Stateless native scoring (bpp9000), library/CLI/HTTP/sidecar |
-| Database | `infra` | PostgreSQL 17 | Durable users, miners, epochs, shares, ledger, payouts |
-| Cache | `infra` | Redis 7 | Sessions, rate limits, SSE cursors, idempotency leases |
-| Edge | `infra` | Caddy behind Cloudflare Tunnel | TLS termination, routing, request size limits |
+| Web | `web` | Cloudflare Worker (SvelteKit); Bun locally | Public pages, authenticated dashboard, cookie sessions |
+| Pool API / WS | `pool` | Cloudflare Worker (Hono) + Durable Objects; Bun locally | Auth, GPP/1 gateway, share intake, ledger, payouts, admin |
+| Mining sessions | `pool` | Durable Object `MiningSession` | One WebSocket session per miner, resume, credit, backpressure |
+| Provider feed | `pool` | Durable Object `ProviderFeed` | One SSE/assignment feed per tenant, fan-out, resync |
+| Scorer | `scorer` | C++20 HTTP service on the origin VPS behind a private Tunnel | Stateless native scoring (bpp9000), library/CLI/HTTP/sidecar |
+| Payout signer | `pool` (signer entrypoint) | Separate origin process with its own key | Consumes approved outbox intents, signs, broadcasts, reports results |
+| Database | external / `infra` | PostgreSQL 17 via Hyperdrive | Durable users, miners, epochs, shares, ledger, payouts |
+| Cache | Cloudflare DO storage / KV; Redis locally | — | Sessions, rate limits, SSE cursors, idempotency leases |
+| Edge | Cloudflare | Workers, WAF, Turnstile, R2, Tunnel | TLS, routing, bot protection, artifacts, origin access |
 | Object storage | Cloudflare R2 | — | Task artifacts, releases, database backups |
 | Mining provider | external | HTTPS + SSE | Sole path to Qubic: identities, assignments, solutions, verdicts, balance |
-| Glyph API | external | HTTPS read-only | Network status and identity display data |
+| Glyph API | external | HTTPS read-only + optional broadcast | Network status, identity data, signed payout broadcast |
 
 Hard boundary: **the pool never talks to a Qubic node.** It has no node URL, no node client, and no
 node credentials. Everything that touches the chain goes through the provider API. Read-only

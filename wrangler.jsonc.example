@@ -1,0 +1,43 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "glyph-pool-api",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-09",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "ENVIRONMENT": "production"
+  },
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "REPLACE_WITH_HYPERDRIVE_ID"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "MINING_SESSION", "class_name": "MiningSession" },
+      { "name": "PROVIDER_FEED", "class_name": "ProviderFeed" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MiningSession", "ProviderFeed"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACTS",
+      "bucket_name": "glyph-pool-task-artifacts"
+    }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "PAYOUT_QUEUE", "queue": "glyph-pool-payouts" },
+      { "binding": "PROVIDER_QUEUE", "queue": "glyph-pool-provider-retries" }
+    ]
+  }
+}
