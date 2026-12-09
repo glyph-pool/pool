@@ -5,8 +5,8 @@ web uses cookie sessions, the TUI uses a bearer token. Redis secondary storage a
 remain production work and are not wired into the local slice.
 
 Later sections describe the target security model as well as the current slice. Where a control is
-not implemented yet (Redis failover, `/v1/admin/*` guards, payout step-up, transaction rate limits),
-the text says so. Do not treat aspirational limits as live behavior.
+not implemented yet (Redis failover, most `/v1/admin/*` routes, payout step-up, transaction rate
+limits), the text says so. Do not treat aspirational limits as live behavior.
 
 ## 1. Model
 
@@ -49,6 +49,16 @@ betterAuth({
     crossSubDomainCookies: { enabled: true, domain: env.COOKIE_DOMAIN },
   },
   trustedOrigins: [env.WEB_ORIGIN, env.BETTER_AUTH_URL],
+  databaseHooks: {
+    user: {
+      create: {
+        before: async (user) => {
+          // ADMIN_USERNAMES, normalized at parse time
+          if (isBootstrapAdmin(user.username)) return { data: { ...user, role: "admin" } };
+        },
+      },
+    },
+  },
   plugins: [
     username({ minUsernameLength: 3, maxUsernameLength: 24 }),
     bearer(),
@@ -169,10 +179,14 @@ plain-text fallback files are not acceptable.
 
 - Roles: `user` (default) and `admin`. No other role grants admin API access.
 - `admin()` provides role and ban fields plus `/api/auth/admin/*` endpoints, which are mounted by the
-  auth handler. The pool-specific `/v1/admin/*` routes, `requireAdmin` guard and audit events are
-  not implemented in this slice.
-- Admin bootstrap is an out-of-band, audited database operation. The first registered user never
-  becomes admin automatically.
+  auth handler. `GET /v1/admin/overview` is implemented with an explicit role check and returns
+  `403 forbidden` to non-admins. Other pool-specific `/v1/admin/*` routes and audit events are not
+  implemented in this slice.
+- Admin bootstrap is configuration, never a hardcoded account. `ADMIN_USERNAMES` is a
+  comma-separated list normalized to trimmed lower-case usernames. A better-auth user-creation hook
+  grants `admin` to a matching account on sign-up, and server startup promotes existing matching
+  accounts with an idempotent update. The first registered user never becomes admin automatically,
+  and removing a username does not demote anyone.
 - Payout approval requires an admin session and a fresh step-up check (recent authentication,
   target threshold). A session older than 15 minutes cannot approve a payout. Mainnet payouts also
   require the two distinct admin approval signatures described in [PAYOUTS.md](PAYOUTS.md); one

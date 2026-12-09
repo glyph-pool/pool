@@ -40,14 +40,16 @@ step.
 | `image` | text null | Optional avatar key |
 | `username` | text not null unique | Normalized lower-case |
 | `display_username` | text null | Original casing |
-| `role` | text not null default `user` | `user` or `admin` |
+| `role` | text not null default `user` | `user` or `admin`; admin granted by `ADMIN_USERNAMES` on create and at startup reconciliation |
 | `banned` | boolean not null default false | |
 | `ban_reason` | text null | |
 | `ban_expires` | timestamptz null | |
 | `created_at`, `updated_at` | timestamptz not null | |
 
 Indexes: unique `username` (stored normalized), unique `email`, index `role`. The 30-day username
-change cooldown column and `username_history` table are not implemented yet.
+change cooldown column and `username_history` table are not implemented yet. Admin bootstrap is
+configuration-only: `ADMIN_USERNAMES` is normalized at parse time and promotion is an idempotent
+`role = 'admin'` update, so there is no bootstrap account or seed row.
 
 ### `username_history`
 

@@ -1,8 +1,9 @@
 # HTTP and WebSocket API
 
 Status: partially implemented. Live in the local auth slice: `GET /healthz`,
-`GET /v1/public/status`, `POST|GET /api/auth/*` and `GET /v1/me`. Everything else in this document
-describes later slices and is not routed yet.
+`GET /v1/public/status`, `POST|GET /api/auth/*`, `GET /v1/me`, `GET /v1/me/overview` and
+`GET /v1/admin/overview`. Everything else in this document describes later slices and is not
+routed yet.
 
 ## 1. Hosts and versions
 
@@ -143,12 +144,13 @@ better-auth's envelope; the pool does not wrap them.
 
 ## 7. Authenticated routes
 
-Cookie or bearer. Responses are `Cache-Control: no-store`. In this slice only `GET /v1/me` is
-implemented; the remaining rows describe later slices.
+Cookie or bearer. Responses are `Cache-Control: no-store`. In this slice `GET /v1/me` and
+`GET /v1/me/overview` are implemented; the remaining rows describe later slices.
 
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/v1/me` | Session user (`id`, `username`, display name, role, synthetic email) |
+| GET | `/v1/me/overview` | Account summary, linked miner profile, miner count and pool status |
 | PATCH | `/v1/me` | Display name |
 | GET | `/v1/me/miners` | Miners with status and provider claim state |
 | POST | `/v1/me/miners` | Request a miner + provider identity claim |
@@ -165,13 +167,35 @@ implemented; the remaining rows describe later slices.
 Miner creation is asynchronous: the response is `202` with a claim in `pending`; the client polls
 the miner or watches the WS. Deleting a miner is `202` until the provider confirms release.
 
+`GET /v1/me/overview` returns only persisted account state; it never fabricates hashrate, shares,
+credit or payouts. `miner` is the oldest linked profile or `null`, and `miners` is the count of
+profiles for the account.
+
+```json
+{
+  "user": {
+    "id": "0199c3f2-7a1e-7c3a-9f10-2b7c1d4e8a90",
+    "username": "satoshi",
+    "displayUsername": "Satoshi",
+    "role": "user",
+    "createdAt": "2026-01-01T00:00:00.000Z"
+  },
+  "miner": { "displayName": "Workshop rig", "createdAt": "2026-01-01T00:05:00.000Z" },
+  "miners": 1,
+  "session": { "expiresAt": "2026-01-08T00:00:00.000Z" },
+  "pool": { "status": "ok", "version": "0.0.0", "environment": "production" }
+}
+```
+
 ## 8. Admin routes
 
-Admin role required; every mutation writes an audit event and accepts `Idempotency-Key`.
+Admin role required; every mutation writes an audit event and accepts `Idempotency-Key`. A
+non-admin session receives `403 forbidden`. Admin bootstrap is configuration, not a hardcoded
+account; see [AUTH.md](AUTH.md).
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/v1/admin/overview` | Epoch, provider, scorer, ledger and payout health |
+| GET | `/v1/admin/overview` | User, session and miner counts, system configuration, recent users |
 | GET | `/v1/admin/users` | Search/list users |
 | PATCH | `/v1/admin/users/{id}` | Role, ban/unban, display name correction |
 | GET | `/v1/admin/epochs` | All epochs with reconciliation state |
@@ -188,6 +212,28 @@ Admin role required; every mutation writes an audit event and accepts `Idempoten
 
 Admin reads never include tokens or raw provider secrets. Payout receipts are downloadable as
 canonical JSON and detached signature.
+
+`GET /v1/admin/overview` reports SQL counts at request time and configuration presence flags, never
+the configured values. `recentUsers` is the 10 newest accounts.
+
+```json
+{
+  "users": { "total": 12, "admins": 1, "banned": 0 },
+  "sessions": { "active": 4 },
+  "miners": { "profiles": 3 },
+  "system": {
+    "environment": "production",
+    "version": "0.0.0",
+    "uptimeSeconds": 86400,
+    "providerConfigured": true,
+    "scorerConfigured": true,
+    "turnstileConfigured": true
+  },
+  "recentUsers": [
+    { "username": "satoshi", "role": "admin", "createdAt": "2026-01-01T00:00:00.000Z", "banned": false }
+  ]
+}
+```
 
 ## 9. WebSocket
 
