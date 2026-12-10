@@ -48,7 +48,7 @@ describe("engine doctor", () => {
   });
 
   it("walks the ladder, then rests and restarts", () => {
-    let episode = { cause: "coupled", rung: 0, rungAt: 0, startedAt: 0, bestAtStart: 100 };
+    let episode: import("./types.ts").DoctorEpisode = { cause: "coupled", rung: 0, rungAt: 0, startedAt: 0, bestAtStart: 100 };
     let decision = doctorTick(view(), episode, 30_000, policy, config);
     expect(decision.action).toMatchObject({ kind: "rung", rung: "plan_decoupled", rungIndex: 1 });
     episode = decision.episode!;

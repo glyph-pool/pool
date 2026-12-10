@@ -66,7 +66,7 @@ export function doctorTick(
       episode: { ...episode, rung: next, rungAt: now },
       action: {
         kind: "rung",
-        rung: ladder[next],
+        rung: ladder[next] ?? "wait",
         rungIndex: next,
         rungCount: ladder.length,
       },
@@ -89,7 +89,7 @@ export function doctorTick(
     episode: started,
     action: {
       kind: "start",
-      rung: ladder[0],
+      rung: ladder[0] ?? "wait",
       rungIndex: 0,
       rungCount: ladder.length,
     },

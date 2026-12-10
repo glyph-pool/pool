@@ -158,6 +158,7 @@ export class CraftQueue<P> {
       const pending = this.#pending.shift();
       if (!pending) return;
       const worker = this.#workers[this.#active % this.#workers.length];
+      if (!worker) return;
       this.#active += 1;
       void worker
         .craft(pending.request)

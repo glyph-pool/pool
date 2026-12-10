@@ -6,7 +6,6 @@
  * children and moves to the best one. It never trusts a worker's score.
  */
 import { createHash } from "node:crypto";
-import type { Design } from "./planner.ts";
 
 export type Seed = number | string;
 
