@@ -109,6 +109,9 @@ export interface RigTelemetryInput {
   threads?: number | undefined;
   jobId?: string | undefined;
   shares?: { submitted: number; accepted: number; rejected: number } | undefined;
+  state?: string | undefined;
+  errorCode?: string | undefined;
+  errorMessage?: string | undefined;
 }
 
 export interface FinalVerdictRecord {
@@ -454,6 +457,9 @@ export class PostgresMiningStore implements MiningStore {
         sharesSubmitted: input.shares?.submitted ?? null,
         sharesAccepted: input.shares?.accepted ?? null,
         sharesRejected: input.shares?.rejected ?? null,
+        state: input.state ?? null,
+        errorCode: input.errorCode ?? null,
+        errorMessage: input.errorMessage ?? null,
         updatedAt: new Date(),
       })
       .onConflictDoUpdate({
@@ -470,6 +476,9 @@ export class PostgresMiningStore implements MiningStore {
           sharesSubmitted: input.shares?.submitted ?? null,
           sharesAccepted: input.shares?.accepted ?? null,
           sharesRejected: input.shares?.rejected ?? null,
+          state: input.state ?? null,
+          errorCode: input.errorCode ?? null,
+          errorMessage: input.errorMessage ?? null,
           updatedAt: new Date(),
         },
       });

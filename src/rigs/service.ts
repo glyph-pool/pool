@@ -25,6 +25,9 @@ export interface RigTelemetrySummary {
   threads: number | null;
   jobId: string | null;
   shares: { submitted: number; accepted: number; rejected: number } | null;
+  state: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
 }
 
 /** A rig listing row plus the effective mode for that rig. */
@@ -112,6 +115,9 @@ export async function listRigs(userId: string): Promise<RigListing[]> {
         backend: row.backend,
         threads: row.threads,
         jobId: row.jobId,
+        state: row.state,
+        errorCode: row.errorCode,
+        errorMessage: row.errorMessage,
         shares:
           row.sharesSubmitted === null && row.sharesAccepted === null && row.sharesRejected === null
             ? null

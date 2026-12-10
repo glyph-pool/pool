@@ -166,6 +166,9 @@ interface SessionState {
     threads: number | null;
     jobId: string | null;
     shares: { submitted: number; accepted: number; rejected: number } | null;
+    state: string | null;
+    errorCode: string | null;
+    errorMessage: string | null;
   } | null;
   epoch: EpochState | null;
   difficulty: MiningDifficulty | null;
@@ -1786,6 +1789,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       threads: envelope.payload.threads ?? null,
       jobId: envelope.payload.jobId ?? null,
       shares: envelope.payload.shares ?? null,
+      state: envelope.payload.state ?? null,
+      errorCode: envelope.payload.errorCode ?? null,
+      errorMessage: envelope.payload.errorMessage ?? null,
     };
     if (state.rigId && state.epoch) {
       const rigId = state.rigId;
@@ -1802,6 +1808,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
           threads: envelope.payload.threads,
           jobId: envelope.payload.jobId,
           shares: envelope.payload.shares,
+          state: envelope.payload.state,
+          errorCode: envelope.payload.errorCode,
+          errorMessage: envelope.payload.errorMessage,
         })
         .catch(() => {
           // Telemetry is advisory; never fail a mining session on a write.

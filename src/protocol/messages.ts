@@ -191,6 +191,9 @@ const hashrateSchema = z.object({
       rejected: z.number().int().min(0),
     })
     .optional(),
+  state: z.enum(["running", "idle", "error"]).optional(),
+  errorCode: z.string().min(1).max(64).optional(),
+  errorMessage: z.string().min(1).max(256).optional(),
 });
 
 export const sharePayloadSchema = z.object({

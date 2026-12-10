@@ -174,6 +174,9 @@ function serializeRig(
                   threads: rig.telemetry.threads,
                   jobId: rig.telemetry.jobId,
                   shares: rig.telemetry.shares,
+                  state: rig.telemetry.state,
+                  errorCode: rig.telemetry.errorCode,
+                  errorMessage: rig.telemetry.errorMessage,
                 },
         }),
   };
