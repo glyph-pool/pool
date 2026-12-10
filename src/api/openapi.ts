@@ -1102,6 +1102,42 @@ export const openApiDocument = {
           lastSeenAt: { type: ["string", "null"], format: "date-time" },
           revokedAt: { type: ["string", "null"], format: "date-time" },
           rotatedAt: { type: ["string", "null"], format: "date-time" },
+          telemetry: {
+            oneOf: [{ $ref: "#/components/schemas/RigTelemetry" }, { type: "null" }],
+          },
+        },
+      },
+      RigTelemetry: {
+        type: "object",
+        required: ["epoch", "sampledAt", "windowMs", "hashesPerSecond", "devices"],
+        properties: {
+          epoch: { type: "integer" },
+          sampledAt: { type: "string", format: "date-time" },
+          windowMs: { type: "integer" },
+          hashesPerSecond: { type: "string" },
+          devices: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["id", "hashesPerSecond"],
+              properties: {
+                id: { type: "string" },
+                hashesPerSecond: { type: "string" },
+              },
+            },
+          },
+          backend: { type: ["string", "null"], enum: ["cpu", "gpu", "auto", null] },
+          threads: { type: ["integer", "null"] },
+          jobId: { type: ["string", "null"] },
+          shares: {
+            type: ["object", "null"],
+            required: ["submitted", "accepted", "rejected"],
+            properties: {
+              submitted: { type: "integer", minimum: 0 },
+              accepted: { type: "integer", minimum: 0 },
+              rejected: { type: "integer", minimum: 0 },
+            },
+          },
         },
       },
       RigList: {
