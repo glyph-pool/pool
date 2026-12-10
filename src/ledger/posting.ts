@@ -220,11 +220,18 @@ export async function postTransactionTx(
     };
   }
 
-  for (const code of accounts) {
-    accountKind(code);
+  // Create any missing accounts in one statement; kinds are re-validated here
+  // because the account code is the only input the caller supplies.
+  if (accounts.length > 0) {
     await executor
       .insert(ledgerAccounts)
-      .values({ code, kind: code.slice(0, code.indexOf(":")), currency })
+      .values(
+        accounts.map((code) => ({
+          code,
+          kind: accountKind(code),
+          currency,
+        })),
+      )
       .onConflictDoNothing({ target: ledgerAccounts.code });
   }
 

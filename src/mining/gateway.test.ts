@@ -11,6 +11,7 @@ import {
   type Envelope,
   encodeMessage,
   encodeMessagePack,
+  MAX_FRAME_BYTES,
   type MessageType,
   type PayloadByType,
   POOL_CAPABILITIES,
@@ -382,7 +383,7 @@ describeWithBun("GPP/1 gateway authentication", () => {
     expect(error.payload).toMatchObject({ code: "AUTH_INVALID", retryable: false });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4001 });
-    await expect(client.closed).resolves.toMatchObject({ code: 4001 });
+    expect(await client.closed).toMatchObject({ code: 4001 });
   });
 
   it("requires a rig token in hello", async () => {
@@ -460,7 +461,7 @@ describeWithBun("GPP/1 accounting mode", () => {
 
     const welcome = await client.nextType("welcome");
     expect(welcome.payload).toMatchObject({ rigId: identity.rigId, userId: identity.userId });
-    await expect(getMode("rig", identity.rigId)).resolves.toBe("solo");
+    expect(await getMode("rig", identity.rigId)).toBe("solo");
 
     const audits = await db
       .select()
@@ -493,10 +494,10 @@ describeWithBun("GPP/1 accounting mode", () => {
 
     const error = await client.nextType("error");
     expect(error.payload).toMatchObject({ code: "INVALID_PAYLOAD" });
-    await expect(getMode("rig", identity.rigId)).resolves.toBeNull();
+    expect(await getMode("rig", identity.rigId)).toBeNull();
 
     client.send("hello", helloPayload(identity.token));
-    await expect(client.nextType("welcome")).resolves.toBeDefined();
+    expect(await client.nextType("welcome")).toBeDefined();
   });
 });
 
@@ -578,7 +579,7 @@ describeWithBun("GPP/1 gateway session", () => {
     const error = await client.nextType("error");
     expect(error.payload).toMatchObject({ code: "INVALID_PAYLOAD", ref: envelopeId });
     client.send("ping", { nonce: 1 });
-    await expect(client.nextType("pong")).resolves.toMatchObject({ type: "pong" });
+    expect(await client.nextType("pong")).toMatchObject({ type: "pong" });
   });
 
   it("reports unknown types without closing", async () => {
@@ -593,7 +594,7 @@ describeWithBun("GPP/1 gateway session", () => {
     const error = await client.nextType("error");
     expect(error.payload).toMatchObject({ code: "UNKNOWN_TYPE" });
     client.send("ping", { nonce: 2 });
-    await expect(client.nextType("pong")).resolves.toMatchObject({ type: "pong" });
+    expect(await client.nextType("pong")).toMatchObject({ type: "pong" });
   });
 
   it("closes on a text frame with 1003", async () => {
@@ -603,7 +604,18 @@ describeWithBun("GPP/1 gateway session", () => {
     });
     const client = await TestClient.connect(harness.port);
     client.ws.send("not a binary frame");
-    await expect(client.closed).resolves.toMatchObject({ code: 1003 });
+    expect(await client.closed).toMatchObject({ code: 1003 });
+  });
+
+  it("closes with 1009 at the transport cap before decoding an oversized frame", async () => {
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.sendRaw(new Uint8Array(MAX_FRAME_BYTES + 1));
+    expect(await client.closed).toMatchObject({ code: 1009 });
   });
 });
 
@@ -710,7 +722,7 @@ describeWithBun("GPP/1 shares", () => {
     });
     const error = await client.nextType("error");
     expect(error.payload).toMatchObject({ code: "NONCE_OUT_OF_RANGE" });
-    await expect(miningStore.findShareBySolution(jobId, sha256(shareSolution))).resolves.toBeNull();
+    expect(await miningStore.findShareBySolution(jobId, sha256(shareSolution))).toBeNull();
   });
 
   it("rejects a solution whose error count exceeds the pool threshold", async () => {
@@ -781,16 +793,25 @@ describeWithBun("GPP/1 shares", () => {
       retryable: true,
       retryAfterMs: 1_000,
     });
-    await expect(miningStore.findShareByClientId(identity.userId, shareId)).resolves.toBeNull();
+    expect(await miningStore.findShareByClientId(identity.userId, shareId)).toBeNull();
   });
 
   it("returns a stale verdict for an expired job", async () => {
-    const now = Date.now();
-    const expired = makeJob({
-      issuedAt: now - 120_000,
-      deadline: now - 60_000,
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const expiring = makeJob({
+      issuedAt: clock.value - 1_000,
+      deadline: clock.value + 500,
     });
-    const { client, jobId } = await readyWithJob(DEFAULT_SCORE, expired);
+    const harness = await startHarness({
+      jobSource: makeJobSource(expiring),
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    clock.value = expiring.deadline + 2_001;
+
     const shareId = uuidv7();
     client.send("share", { shareId, jobId, nonce: "3", solution: solution(9) });
 
@@ -827,10 +848,18 @@ describeWithBun("GPP/1 shares", () => {
       scorer,
     });
     const { client, jobId } = await openReady(harness.port, identity.token, ["gpp/credit-1"]);
-    client.send("share", { shareId: uuidv7(), jobId, nonce: "6", solution: solution(11) });
+    const shareId = uuidv7();
+    client.send("share", { shareId, jobId, nonce: "6", solution: solution(11) });
 
-    const error = await client.nextType("error");
-    expect(error.payload).toMatchObject({ code: "PROVIDER_UNAVAILABLE", retryable: true });
+    // The accepted share is pending, and without two-stage the pool stays
+    // silent until the provider-final verdict (one verdict per share).
+    await expect(client.nextType("error", 250)).rejects.toThrow(/timed out/);
+    await expect(client.nextType("verdict", 250)).rejects.toThrow(/timed out/);
+    expect(scorer.calls).toHaveLength(1);
+
+    // A retransmission of the still-pending share must not leak the provisional
+    // pool verdict that this session never negotiated.
+    client.send("share", { shareId, jobId, nonce: "6", solution: solution(11) });
     await expect(client.nextType("verdict", 250)).rejects.toThrow(/timed out/);
     expect(scorer.calls).toHaveLength(1);
   });
@@ -890,6 +919,36 @@ describeWithBun("GPP/1 resume", () => {
     expect(error.payload).toMatchObject({ code: "RESUME_UNKNOWN" });
     const close = await thirdClient.nextType("close");
     expect(close.payload).toMatchObject({ code: 4008 });
+  });
+
+  it("starts the resume window when the connection closes, not when it opened", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client, welcome } = await openReady(harness.port, identity.token);
+    const resumeToken = (welcome.payload as { resumeToken?: string }).resumeToken;
+    const sessionId = (welcome.payload as { sessionId: string }).sessionId;
+    if (!resumeToken) throw new Error("welcome did not include a resume token");
+
+    // A long-lived session must remain resumable: the five-minute token TTL
+    // begins at disconnect, not at welcome. The client's close event is
+    // delivered after the server processed the Close frame.
+    clock.value += 60 * 60_000;
+    await client.close();
+
+    const resumedClient = await TestClient.connect(harness.port);
+    resumedClient.send("hello", {
+      ...helloPayload(identity.token),
+      resume: { token: resumeToken },
+    });
+    const resumedWelcome = await resumedClient.nextType("welcome");
+    expect(resumedWelcome.payload).toMatchObject({ resumed: true, sessionId });
+    await resumedClient.close();
   });
 });
 
@@ -1002,7 +1061,9 @@ describeWithBun("GPP/1 job lifecycle", () => {
     const accepted = await client.nextType("verdict");
     expect(accepted.payload).toMatchObject({ status: "accepted", stage: "pool", final: false });
 
-    clock.value = first.deadline + 1;
+    // The job is retired once the transit grace after its deadline has passed;
+    // shares received after that point report the deadline miss.
+    clock.value = first.deadline + 2_001;
     await harness.gateway.refreshSessions();
 
     const cancel = await client.nextType("job_cancel");
@@ -1014,7 +1075,76 @@ describeWithBun("GPP/1 job lifecycle", () => {
       solution: solution(24),
     });
     const stale = await client.nextType("verdict");
-    expect(stale.payload).toMatchObject({ status: "stale", final: true, reasonCode: "JOB_STALE" });
+    expect(stale.payload).toMatchObject({
+      status: "stale",
+      final: true,
+      reasonCode: "DEADLINE_PASSED",
+    });
+  });
+
+  it("retires a job the provider keeps advertising after its deadline", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const epoch = makeEpoch({ startsAt: clock.value - 1_000, endsAt: clock.value + 3_600_000 });
+    const first = makeJob({ issuedAt: clock.value - 1_000, deadline: clock.value + 60_000 });
+    const source = new MutableJobSource(makeSnapshot(first, { epoch }));
+    const harness = await startHarness({
+      jobSource: source,
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    clock.value = first.deadline + 2_001;
+    await harness.gateway.refreshSessions();
+    const cancel = await client.nextType("job_cancel");
+    expect(cancel.payload).toMatchObject({ jobId: first.jobId, reason: "expired" });
+
+    // The expired job is not re-advertised on the next snapshot, and the
+    // cancellation is announced only once.
+    await harness.gateway.refreshSessions();
+    await expect(client.nextType("job", 150)).rejects.toThrow(/timed out/);
+    await expect(client.nextType("job_cancel", 150)).rejects.toThrow(/timed out/);
+  });
+
+  it("retires a job the provider keeps advertising when the epoch stops mining", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const epoch = makeEpoch({ startsAt: clock.value - 1_000, endsAt: clock.value + 3_600_000 });
+    const first = makeJob({ issuedAt: clock.value - 1_000, deadline: clock.value + 60_000 });
+    const source = new MutableJobSource(makeSnapshot(first, { epoch }));
+    const harness = await startHarness({
+      jobSource: source,
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    source.snapshot = makeSnapshot(first, { epoch: { ...epoch, phase: "closing" } });
+    await harness.gateway.refreshSessions();
+    const cancel = await client.nextType("job_cancel");
+    expect(cancel.payload).toMatchObject({ jobId: first.jobId, reason: "epoch_closed" });
+    const closing = await client.nextType("epoch");
+    expect(closing.payload).toMatchObject({ epoch: 243, phase: "closing" });
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: first.jobId,
+      nonce: "5",
+      solution: solution(30),
+    });
+    const stale = await client.nextType("verdict");
+    expect(stale.payload).toMatchObject({
+      status: "stale",
+      final: true,
+      reasonCode: "JOB_STALE",
+    });
+
+    await harness.gateway.refreshSessions();
+    await expect(client.nextType("job_cancel", 150)).rejects.toThrow(/timed out/);
+    await expect(client.nextType("job", 150)).rejects.toThrow(/timed out/);
   });
 
   it("keeps serving the current job when a refresh payload is invalid", async () => {
@@ -1074,7 +1204,7 @@ describeWithBun("GPP/1 job lifecycle", () => {
     });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4009, reconnectAfterMs: 5_000 });
-    await expect(closed).resolves.toMatchObject({ code: 4009 });
+    expect(await closed).toMatchObject({ code: 4009 });
     expect(harness.gateway.stats().sessions).toBe(0);
   });
 
@@ -1195,25 +1325,75 @@ describeWithBun("GPP/1 share backpressure and scorer faults", () => {
     const windowError = await client.nextType("error");
     expect(windowError.payload).toMatchObject({ code: "BACKPRESSURE", retryable: true });
 
+    // A retransmission of the in-flight share is coalesced with the first
+    // attempt instead of spending a second in-flight slot or erroring.
     client.send("share", {
       shareId: firstShareId,
       jobId,
       nonce: "7",
       solution: solution(26),
     });
-    const duplicateError = await client.nextType("error");
-    expect(duplicateError.payload).toMatchObject({ code: "BACKPRESSURE", retryable: true });
+    await expect(client.nextType("error", 150)).rejects.toThrow(/timed out/);
     expect(harness.gateway.stats()).toMatchObject({
       sharesReceived: 1,
-      backpressureEvents: 2,
+      backpressureEvents: 1,
     });
 
     scorer.release.resolve();
     const verdict = await client.nextType("verdict");
-    expect(verdict.payload).toMatchObject({ shareId: firstShareId, status: "accepted" });
+    expect(verdict.payload).toMatchObject({
+      shareId: firstShareId,
+      status: "accepted",
+      duplicate: false,
+    });
+    const duplicate = await client.nextType("verdict");
+    expect(duplicate.payload).toMatchObject({
+      shareId: firstShareId,
+      status: "accepted",
+      duplicate: true,
+    });
     await client.nextType("credit");
     expect(scorer.calls).toBe(1);
     expect(harness.gateway.stats()).toMatchObject({ pendingShares: 0, sharesReceived: 1 });
+  });
+
+  it("escalates repeated in-flight abuse to RATE_LIMITED and close 4005", async () => {
+    const identity = await createIdentity();
+    const scorer = new GatedScorer();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer,
+      maxInflightShares: 1,
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId,
+      nonce: "20",
+      solution: solution(40),
+    });
+    await scorer.entered.promise;
+
+    const overflowShare = (tag: number) => ({
+      shareId: uuidv7(),
+      jobId,
+      nonce: String(tag),
+      solution: solution(tag),
+    });
+    client.send("share", overflowShare(41));
+    const first = await client.nextType("error");
+    expect(first.payload).toMatchObject({ code: "BACKPRESSURE", retryable: true });
+
+    client.send("share", overflowShare(42));
+    const second = await client.nextType("error");
+    expect(second.payload).toMatchObject({ code: "RATE_LIMITED", retryable: true });
+
+    client.send("share", overflowShare(43));
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4005 });
+    expect(await client.closed).toMatchObject({ code: 4005 });
   });
 
   it("turns a malformed scorer result into a recorded SHARE_INVALID rejection", async () => {
@@ -1301,6 +1481,23 @@ describeWithBun("GPP/1 handshake admission", () => {
     expect(close.payload).toMatchObject({ code: 4000 });
   });
 
+  it("treats a slow credential lookup after hello as an internal delay, not missing auth", async () => {
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      authenticate: () => new Promise<null>(() => {}),
+      handshakeTimeoutMs: 1_000,
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", helloPayload("gpr_slow_authentication"));
+
+    const error = await client.nextType("error", 2_000);
+    expect(error.payload).toMatchObject({ code: "INTERNAL", retryable: true });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 1013 });
+  });
+
   it("rejects an over-budget IP before the upgrade allocates state", async () => {
     let calls = 0;
     const admission: HandshakeAdmission = {
@@ -1381,7 +1578,7 @@ describeWithBun("GPP/1 handshake admission", () => {
     expect(error.payload).toMatchObject({ code: "SERVER_OVERLOADED", retryable: true });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4011 });
-    await expect(client.closed).resolves.toMatchObject({ code: 4011 });
+    expect(await client.closed).toMatchObject({ code: 4011 });
     expect(harness.gateway.stats().sessions).toBe(0);
   });
 });
@@ -1401,7 +1598,7 @@ describeWithBun("GPP/1 banned accounts", () => {
     expect(error.payload).toMatchObject({ code: "AUTH_FORBIDDEN", retryable: false });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4001 });
-    await expect(client.closed).resolves.toMatchObject({ code: 4001 });
+    expect(await client.closed).toMatchObject({ code: 4001 });
     expect(harness.gateway.stats().sessions).toBe(0);
   });
 
@@ -1420,7 +1617,7 @@ describeWithBun("GPP/1 banned accounts", () => {
     expect(error.payload).toMatchObject({ code: "AUTH_FORBIDDEN", retryable: false });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4001 });
-    await expect(client.closed).resolves.toMatchObject({ code: 4001 });
+    expect(await client.closed).toMatchObject({ code: 4001 });
   });
 
   it("closes a live session when the account is banned", async () => {
@@ -1439,8 +1636,45 @@ describeWithBun("GPP/1 banned accounts", () => {
     expect(error.payload).toMatchObject({ code: "AUTH_FORBIDDEN" });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4001 });
-    await expect(client.closed).resolves.toMatchObject({ code: 4001 });
+    expect(await client.closed).toMatchObject({ code: 4001 });
     expect(harness.gateway.stats().sessions).toBe(0);
+  });
+});
+
+describeWithBun("GPP/1 live rig invalidation", () => {
+  it("closes only the invalidated rig session with AUTH_INVALID", async () => {
+    const revoked = await createIdentity();
+    const healthy = await createIdentity();
+    const harness = await startHarness({
+      // No provider work: the test only needs two ready sessions.
+      jobSource: {
+        async snapshotFor() {
+          return { epoch: null, job: null, difficulty: null };
+        },
+      },
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const first = await TestClient.connect(harness.port);
+    first.send("hello", helloPayload(revoked.token));
+    await first.nextType("welcome");
+    const second = await TestClient.connect(harness.port);
+    second.send("hello", helloPayload(healthy.token));
+    await second.nextType("welcome");
+
+    expect(harness.gateway.closeRig("another-rig")).toBe(0);
+    expect(harness.gateway.closeRig(revoked.rigId)).toBe(1);
+
+    const error = await first.nextType("error");
+    expect(error.payload).toMatchObject({ code: "AUTH_INVALID" });
+    const close = await first.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4001 });
+    expect(await first.closed).toMatchObject({ code: 4001 });
+
+    second.send("ping", { nonce: 7 });
+    const pong = await second.nextType("pong");
+    expect(pong.payload).toMatchObject({ nonce: 7 });
+    expect(harness.gateway.stats().sessions).toBe(1);
   });
 });
 
@@ -1462,7 +1696,7 @@ describeWithBun("GPP/1 session budgets", () => {
     await client.nextType("difficulty");
 
     client.send("ping", { nonce: 1 });
-    await expect(client.nextType("pong")).resolves.toMatchObject({
+    expect(await client.nextType("pong")).toMatchObject({
       payload: { nonce: 1 },
     });
 
@@ -1473,7 +1707,7 @@ describeWithBun("GPP/1 session budgets", () => {
 
     clock.value += 1_001;
     client.send("ping", { nonce: 3 });
-    await expect(client.nextType("pong")).resolves.toMatchObject({
+    expect(await client.nextType("pong")).toMatchObject({
       payload: { nonce: 3 },
     });
   });
@@ -1523,7 +1757,7 @@ describeWithBun("GPP/1 session budgets", () => {
     expect(persistent.payload).toMatchObject({ code: "RATE_LIMITED" });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4005 });
-    await expect(client.closed).resolves.toMatchObject({ code: 4005 });
+    expect(await client.closed).toMatchObject({ code: 4005 });
   });
 
   it("counts malformed frames and closes the third with 4004", async () => {
@@ -1548,7 +1782,7 @@ describeWithBun("GPP/1 session budgets", () => {
     });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4004 });
-    await expect(client.closed).resolves.toMatchObject({ code: 4004 });
+    expect(await client.closed).toMatchObject({ code: 4004 });
   });
 
   it("caps unknown message types and then closes with 4004", async () => {

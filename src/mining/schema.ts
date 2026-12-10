@@ -74,8 +74,7 @@ export const jobs = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index("jobs_user_epoch_idx").on(table.userId, table.epoch),
-    // Ledger credit scans select one epoch across all users.
+    // Ledger credit scans and admin aggregates select one epoch across all users.
     index("jobs_epoch_idx").on(table.epoch),
     index("jobs_deadline_idx").on(table.deadlineAt),
     check("jobs_deadline_check", sql`${table.deadlineAt} > ${table.issuedAt}`),
@@ -120,7 +119,6 @@ export const shares = pgTable(
     uniqueIndex("shares_user_client_share_unique").on(table.userId, table.clientShareId),
     // Dedup is by the full solution bytes, not the uint64 search-index hint.
     uniqueIndex("shares_job_solution_unique").on(table.jobId, table.solutionHash),
-    index("shares_job_nonce_idx").on(table.jobId, table.nonce),
     index("shares_user_received_idx").on(table.userId, table.receivedAt),
     // The submission worker scans unresolved shares in receipt order; the
     // per-user index cannot serve that global scan.

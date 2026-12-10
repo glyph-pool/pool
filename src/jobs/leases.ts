@@ -1,4 +1,4 @@
-import { and, eq, lt } from "drizzle-orm";
+import { and, eq, lt, or, type SQL } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import { providerIdentityLeases } from "./schema.ts";
 
@@ -34,37 +34,12 @@ export class PostgresAssignmentLeaseStore implements AssignmentLeaseStore {
     const now = new Date(request.now);
     const expiresAt = new Date(request.now + request.ttlMs);
 
-    // Remove an expired row first: relying on an UPDATE ... WHERE expiry race
-    // with another rig's INSERT is avoidable, and DELETE is idempotent.
-    await this.database
-      .delete(providerIdentityLeases)
-      .where(
-        and(
-          eq(providerIdentityLeases.identity, request.identity),
-          eq(providerIdentityLeases.epoch, request.epoch),
-          lt(providerIdentityLeases.expiresAt, now),
-        ),
-      );
-
-    const updated = await this.database
-      .update(providerIdentityLeases)
-      .set({
-        rigId: request.rigId,
-        userId: request.userId,
-        leasedAt: now,
-        expiresAt,
-      })
-      .where(
-        and(
-          eq(providerIdentityLeases.identity, request.identity),
-          eq(providerIdentityLeases.epoch, request.epoch),
-          eq(providerIdentityLeases.rigId, request.rigId),
-        ),
-      )
-      .returning({ identity: providerIdentityLeases.identity });
-    if (updated.length > 0) return true;
-
-    const inserted = await this.database
+    // One atomic upsert per candidate: a fresh row is inserted, and an existing
+    // lease is only rewritten while the same rig owns it or it has expired. Any
+    // other owner fails the `setWhere` predicate, so no row is returned and the
+    // caller moves on to the next identity. Doing this in one statement also
+    // removes the delete/update/insert race between contending rigs.
+    const rows = await this.database
       .insert(providerIdentityLeases)
       .values({
         identity: request.identity,
@@ -74,11 +49,21 @@ export class PostgresAssignmentLeaseStore implements AssignmentLeaseStore {
         leasedAt: now,
         expiresAt,
       })
-      .onConflictDoNothing({
+      .onConflictDoUpdate({
         target: [providerIdentityLeases.identity, providerIdentityLeases.epoch],
+        set: {
+          rigId: request.rigId,
+          userId: request.userId,
+          leasedAt: now,
+          expiresAt,
+        },
+        setWhere: or(
+          eq(providerIdentityLeases.rigId, request.rigId),
+          lt(providerIdentityLeases.expiresAt, now),
+        ) as SQL,
       })
       .returning({ identity: providerIdentityLeases.identity });
-    return inserted.length > 0;
+    return rows.length > 0;
   }
 
   async release(identity: string, epoch: number, rigId: string): Promise<void> {

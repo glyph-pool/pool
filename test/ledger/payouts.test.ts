@@ -1,9 +1,9 @@
-import { inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, describe, expect, it } from "vitest";
 import { closeDatabase, db } from "../../src/db/client.ts";
 import { LedgerValidationError } from "../../src/ledger/money.ts";
 import { accountBalance, postTransaction } from "../../src/ledger/posting.ts";
-import { ledgerEntries, ledgerTransactions } from "../../src/ledger/schema.ts";
+import { ledgerEntries, ledgerTransactions, payoutRequests } from "../../src/ledger/schema.ts";
 import {
   type Actor,
   approvePayout,
@@ -159,6 +159,23 @@ describe("payout withdrawal lifecycle", () => {
     const paid = await markPayoutPaid(created.payout.id, "tx-abc12345", admin);
     expect(paid.status).toBe("paid");
     expect(paid.txReference).toBe("tx-abc12345");
+
+    // The paid row is linked to the exact ledger transaction that settled it.
+    const settledRows = await db
+      .select({ settleTxnId: payoutRequests.settleTxnId })
+      .from(payoutRequests)
+      .where(eq(payoutRequests.id, created.payout.id));
+    const settleTxnId = settledRows[0]?.settleTxnId;
+    expect(settleTxnId).toBeTruthy();
+    if (!settleTxnId) throw new Error("paid payout has no settlement transaction");
+    const settlementTxns = await db
+      .select({ kind: ledgerTransactions.kind, refId: ledgerTransactions.refId })
+      .from(ledgerTransactions)
+      .where(eq(ledgerTransactions.id, settleTxnId));
+    expect(settlementTxns[0]).toMatchObject({
+      kind: "payout_paid",
+      refId: created.payout.id,
+    });
 
     const replay = await markPayoutPaid(created.payout.id, "tx-abc12345", admin);
     expect(replay.status).toBe("paid");

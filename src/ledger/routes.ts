@@ -298,6 +298,7 @@ const creditSchema = z.object({
   workEpoch: z.number().int().min(0).max(MAX_EPOCH),
   evidence: z.enum(["onchain", "epoch_close"]),
   evidenceRef: z.string().min(1).max(200),
+  reconcileUncommitted: z.boolean().optional(),
   shares: z
     .array(
       z.object({
@@ -788,6 +789,9 @@ ledgerRoutes.post("/admin/accounting/credits", async (c) => {
         workEpoch: parsed.data.workEpoch,
         evidence: parsed.data.evidence,
         evidenceRef: parsed.data.evidenceRef,
+        ...(parsed.data.reconcileUncommitted === undefined
+          ? {}
+          : { reconcileUncommitted: parsed.data.reconcileUncommitted }),
         ...(parsed.data.shares === undefined ? {} : { shares: parsed.data.shares }),
       },
       { type: "admin", id: guard.session.user.id },

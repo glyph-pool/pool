@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
@@ -523,47 +523,47 @@ export class ProviderJobSource implements JobSource {
   async #retireStaleJobs(state: ProviderState, now: number): Promise<void> {
     const at = new Date(now);
     const currentEpoch = state.context.epoch;
-    // Only jobs this job manager created are cancelled; unrelated GPP rows with
-    // the same epoch/anchor are left alone.
-    const managed = () =>
-      this.#database.select({ id: providerJobIdentities.jobId }).from(providerJobIdentities);
+    const mining = phaseOf(state.context) === "mining";
+    const anchorTick = state.anchor.status === "ok" ? state.anchor.tick : null;
 
-    // A job from an older epoch is stale whatever the provider is doing now.
-    await this.#database
-      .update(jobs)
-      .set({ cancelledAt: at, cancelReason: "replaced" })
-      .where(
-        and(isNull(jobs.cancelledAt), lt(jobs.epoch, currentEpoch), inArray(jobs.id, managed())),
-      );
+    // Only jobs this job manager created are cancelled. A correlated EXISTS
+    // probes the mapping by primary key, so the sweep cost follows the jobs that
+    // match the indexes rather than materialising every persisted mapping on
+    // every refresh.
+    const managed = exists(
+      this.#database
+        .select({ jobId: providerJobIdentities.jobId })
+        .from(providerJobIdentities)
+        .where(eq(providerJobIdentities.jobId, jobs.id)),
+    );
 
-    if (phaseOf(state.context) !== "mining") {
-      await this.#database
-        .update(jobs)
-        .set({ cancelledAt: at, cancelReason: "epoch_closed" })
-        .where(
-          and(isNull(jobs.cancelledAt), eq(jobs.epoch, currentEpoch), inArray(jobs.id, managed())),
-        );
-    } else if (state.anchor.status === "ok") {
-      const anchorTick = state.anchor.tick;
-      if (anchorTick !== undefined) {
-        await this.#database
-          .update(jobs)
-          .set({ cancelledAt: at, cancelReason: "replaced" })
-          .where(
-            and(
-              isNull(jobs.cancelledAt),
-              eq(jobs.epoch, currentEpoch),
-              lt(jobs.anchorTick, anchorTick),
-              inArray(jobs.id, managed()),
-            ),
-          );
+    // One sweep per refresh instead of four. The CASE priority reproduces the
+    // order the separate statements ran in, so a job keeps the same reason:
+    // older epoch replaced > current epoch closed > current epoch before the
+    // anchor replaced > deadline expired.
+    const cancelReason = sql`case
+      when ${jobs.epoch} < ${currentEpoch} then 'replaced'
+      ${mining ? sql`` : sql`when ${jobs.epoch} = ${currentEpoch} then 'epoch_closed'`}
+      ${
+        mining && anchorTick !== null && anchorTick !== undefined
+          ? sql`when ${jobs.epoch} = ${currentEpoch} and ${jobs.anchorTick} < ${anchorTick} then 'replaced'`
+          : sql``
       }
-    }
+      else 'expired'
+    end`;
+    const stale = or(
+      lt(jobs.epoch, currentEpoch),
+      mining ? undefined : eq(jobs.epoch, currentEpoch),
+      mining && anchorTick !== null && anchorTick !== undefined
+        ? and(eq(jobs.epoch, currentEpoch), lt(jobs.anchorTick, anchorTick))
+        : undefined,
+      lt(jobs.deadlineAt, at),
+    );
 
     await this.#database
       .update(jobs)
-      .set({ cancelledAt: at, cancelReason: "expired" })
-      .where(and(isNull(jobs.cancelledAt), lt(jobs.deadlineAt, at), inArray(jobs.id, managed())));
+      .set({ cancelledAt: at, cancelReason })
+      .where(and(isNull(jobs.cancelledAt), managed, stale));
   }
 
   #pruneCaches(state: ProviderState): void {
@@ -788,7 +788,17 @@ export class ProviderJobSource implements JobSource {
           ),
         ),
       );
-    await this.#database
+    const mappingColumns = {
+      identity: providerJobIdentities.identity,
+      epoch: providerJobIdentities.epoch,
+      anchorTick: providerJobIdentities.anchorTick,
+      pooledScore: providerJobIdentities.poolThreshold,
+      taskShiftLimit: providerJobIdentities.taskShiftLimit,
+      parentTick: providerJobIdentities.parentTick,
+      parentIndex: providerJobIdentities.parentIndex,
+      parentShift: providerJobIdentities.parentShift,
+    } as const;
+    const insertedMapping = await this.#database
       .insert(providerJobIdentities)
       .values({
         jobId: job.jobId,
@@ -805,23 +815,20 @@ export class ProviderJobSource implements JobSource {
         taskShiftLimit: shiftLimit,
         parentAnnSha256: Buffer.from(sha256Hex(job.parent.ann), "hex"),
       })
-      .onConflictDoNothing({ target: providerJobIdentities.jobId });
+      .onConflictDoNothing({ target: providerJobIdentities.jobId })
+      .returning(mappingColumns);
 
-    const mapped = await this.#database
-      .select({
-        identity: providerJobIdentities.identity,
-        epoch: providerJobIdentities.epoch,
-        anchorTick: providerJobIdentities.anchorTick,
-        pooledScore: providerJobIdentities.poolThreshold,
-        taskShiftLimit: providerJobIdentities.taskShiftLimit,
-        parentTick: providerJobIdentities.parentTick,
-        parentIndex: providerJobIdentities.parentIndex,
-        parentShift: providerJobIdentities.parentShift,
-      })
-      .from(providerJobIdentities)
-      .where(eq(providerJobIdentities.jobId, job.jobId))
-      .limit(1);
-    const row = mapped[0];
+    // The returning row proves the mapping in the normal path; only a repeated
+    // job id needs a read-back, so issuing a job costs one statement here.
+    const row =
+      insertedMapping[0] ??
+      (
+        await this.#database
+          .select(mappingColumns)
+          .from(providerJobIdentities)
+          .where(eq(providerJobIdentities.jobId, job.jobId))
+          .limit(1)
+      )[0];
     if (
       !row ||
       row.identity !== seed.identity ||

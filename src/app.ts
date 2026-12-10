@@ -19,6 +19,7 @@ import { miners, session as sessionTable, user } from "./db/schema.ts";
 import { ledgerRoutes } from "./ledger/routes.ts";
 import { readAdminMiningOverview, readMiningMetrics } from "./mining/admin.ts";
 import { registerMiningRoutes } from "./mining/artifacts.ts";
+import { invalidateRigSessions, invalidateUserSessions } from "./mining/gateway.ts";
 import {
   isMetricsAuthorized,
   METRICS_CONTENT_TYPE,
@@ -119,6 +120,27 @@ async function requestedUsername(request: Request): Promise<string | null> {
   try {
     const body = (await request.clone().json()) as { username?: unknown };
     return typeof body.username === "string" ? body.username.trim().toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * User targeted by an admin ban, if this request is one. The body is cloned
+ * because better-auth consumes the original. Purely a routing hint: the ban
+ * is applied (or rejected) by the auth handler, and only a successful response
+ * closes live GPP sessions.
+ */
+async function adminBanTarget(request: Request): Promise<string | null> {
+  if (request.method !== "POST" || new URL(request.url).pathname !== "/api/auth/admin/ban-user") {
+    return null;
+  }
+  try {
+    const body = (await request.clone().json()) as { userId?: unknown };
+    // better-auth coerces the id; keep the routing hint identical to its body.
+    if (typeof body.userId !== "string" && typeof body.userId !== "number") return null;
+    const userId = String(body.userId);
+    return userId.length > 0 ? userId : null;
   } catch {
     return null;
   }
@@ -283,7 +305,14 @@ export function createApp(): Hono<AppEnv> {
       if (limited) {
         return limited;
       }
-      return await auth.handler(c.req.raw);
+      const bannedUser = await adminBanTarget(c.req.raw);
+      const response = await auth.handler(c.req.raw);
+      // A ban revokes browser sessions inside better-auth; the rig credential
+      // has no browser session, so live GPP sessions are closed explicitly.
+      if (bannedUser !== null && response.ok) {
+        invalidateUserSessions(bannedUser);
+      }
+      return response;
     } catch (error) {
       if (error instanceof RateLimitStorageUnavailable) {
         return problem(
@@ -295,6 +324,24 @@ export function createApp(): Hono<AppEnv> {
         );
       }
       throw error;
+    }
+  });
+
+  // Revocation and rotation change durable rig state inside the route; the
+  // live GPP session for that rig is terminated as soon as the mutation
+  // succeeds instead of lingering until the miner reconnects.
+  app.use("/v1/rigs/:id/rotate", async (c, next) => {
+    await next();
+    if (c.req.method === "POST" && c.res.status === 200) {
+      const rigId = c.req.param("id");
+      if (rigId) invalidateRigSessions(rigId);
+    }
+  });
+  app.use("/v1/rigs/:id", async (c, next) => {
+    await next();
+    if (c.req.method === "DELETE" && c.res.status === 204) {
+      const rigId = c.req.param("id");
+      if (rigId) invalidateRigSessions(rigId);
     }
   });
 

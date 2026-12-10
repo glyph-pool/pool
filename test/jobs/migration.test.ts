@@ -110,4 +110,34 @@ describe("depth-job migration", () => {
     const epochRows = epochIndex as unknown as { index_name: string | null }[];
     expect(epochRows[0]?.index_name).toBe("jobs_epoch_idx");
   });
+
+  it("drops indexes that no query uses", async () => {
+    const speculative = [
+      "provider_identity_leases_rig_epoch_idx",
+      "provider_identity_leases_expires_idx",
+      "provider_job_identities_rig_idx",
+      "provider_submissions_job_idx",
+      "identity_bindings_user_idx",
+      "ledger_accounts_owner_idx",
+      "ledger_audit_events_target_idx",
+      "ledger_audit_events_actor_idx",
+      "ledger_transactions_epoch_idx",
+      "ledger_transactions_created_idx",
+      "share_credit_batches_epoch_idx",
+      "share_credits_identity_epoch_idx",
+      "jobs_user_epoch_idx",
+      "shares_job_nonce_idx",
+    ];
+    const names = sql.join(
+      speculative.map((name) => sql`${`public.${name}`}`),
+      sql`, `,
+    );
+    const dropped = await db.execute(sql`
+      select name, to_regclass(name) as present
+      from unnest(array[${names}]::text[]) as name
+    `);
+    const droppedRows = dropped as unknown as { name: string; present: string | null }[];
+    expect(droppedRows).toHaveLength(speculative.length);
+    expect(droppedRows.filter((row) => row.present !== null)).toEqual([]);
+  });
 });

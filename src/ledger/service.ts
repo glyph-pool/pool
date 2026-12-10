@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { type Db, db } from "../db/client.ts";
 import { user } from "../db/schema.ts";
@@ -99,6 +99,8 @@ export interface DistributionResult {
 }
 
 const MAX_EPOCH = 2_147_483_647;
+/** Worker journal state for a provider-accepted share without an on-chain commit. */
+const ACCEPTED_UNCOMMITTED = "accepted_uncommitted";
 
 function assertEpoch(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > MAX_EPOCH) {
@@ -199,14 +201,30 @@ interface ModeMaps {
   rig: Map<string, AccountingMode>;
 }
 
-async function loadModeMaps(executor: Executor): Promise<ModeMaps> {
+async function loadModeMaps(
+  executor: Executor,
+  userIds: Iterable<string>,
+  rigIds: Iterable<string>,
+): Promise<ModeMaps> {
+  const users = [...new Set(userIds)];
+  const rigs = [...new Set(rigIds)];
+  const conditions = [
+    ...(users.length > 0
+      ? [and(eq(accountModes.subjectType, "user"), inArray(accountModes.subjectId, users))]
+      : []),
+    ...(rigs.length > 0
+      ? [and(eq(accountModes.subjectType, "rig"), inArray(accountModes.subjectId, rigs))]
+      : []),
+  ];
+  if (conditions.length === 0) return { user: new Map(), rig: new Map() };
   const rows = await executor
     .select({
       subjectType: accountModes.subjectType,
       subjectId: accountModes.subjectId,
       mode: accountModes.mode,
     })
-    .from(accountModes);
+    .from(accountModes)
+    .where(or(...conditions));
   const maps: ModeMaps = { user: new Map(), rig: new Map() };
   for (const row of rows) {
     if (row.mode !== "solo" && row.mode !== "pplns") continue;
@@ -381,6 +399,14 @@ export interface CreditSharesInput {
   evidenceRef: string;
   idempotencyKey?: string;
   shares?: ConfirmedShareInput[];
+  /**
+   * Allow an explicit epoch-close reconciliation to finalize shares the
+   * provider accepted but never committed on-chain. Requires
+   * `evidence = "epoch_close"` and an explicit per-share list; the worker
+   * normally holds those shares in `accepted_uncommitted` with no final
+   * verdict. This is an operator assertion, never automatic.
+   */
+  reconcileUncommitted?: boolean;
 }
 
 export interface CreditSharesResult {
@@ -404,6 +430,8 @@ interface CandidateShare {
   shift: number;
   onchainTick: number | null;
   onchainIndex: number | null;
+  /** Provider-accepted but uncommitted; finalized by the epoch-close call. */
+  reconcile: boolean;
 }
 
 /**
@@ -415,6 +443,12 @@ interface CandidateShare {
  * (`evidence = 'epoch_close'`). Pending, retracted, rejected and unresolved
  * shares are not selectable. One credit per share is a unique constraint, and
  * an idempotent replay returns the stored batch instead of crediting twice.
+ *
+ * With `reconcileUncommitted`, named shares the provider accepted but that
+ * never acquired an on-chain commit are finalized `accepted` first, inside the
+ * same transaction as the credit. The caller's evidence reference is the
+ * operator assertion; the worker's own timeout path still finalizes stale with
+ * no credit.
  */
 export async function creditConfirmedShares(
   input: CreditSharesInput,
@@ -426,28 +460,59 @@ export async function creditConfirmedShares(
     throw new LedgerValidationError("evidence must be onchain or epoch_close");
   }
   assertText(input.evidenceRef, "evidenceRef", 200);
+  const reconcileUncommitted = input.reconcileUncommitted === true;
   if (input.evidence === "onchain" && (!input.shares || input.shares.length === 0)) {
     throw new LedgerValidationError("onchain evidence requires per-share commit proofs");
   }
+  if (reconcileUncommitted) {
+    if (input.evidence !== "epoch_close") {
+      throw new LedgerValidationError(
+        "reconcileUncommitted requires epoch-close evidence, not onchain evidence",
+      );
+    }
+    if (!input.shares || input.shares.length === 0) {
+      throw new LedgerValidationError(
+        "reconcileUncommitted requires an explicit per-share reconciliation list",
+      );
+    }
+  }
 
+  const supplied = new Map<string, ConfirmedShareInput>();
+  for (const share of input.shares ?? []) {
+    if (!share.shareId) throw new LedgerValidationError("shareId is required");
+    if (supplied.has(share.shareId)) {
+      throw new LedgerValidationError(`duplicate shareId ${share.shareId}`);
+    }
+    supplied.set(share.shareId, share);
+  }
+
+  // With per-share on-chain proofs or an explicit reconciliation list only the
+  // supplied shares can be credited, so the query is narrowed to them. A plain
+  // epoch-close batch still reads every provider-final accepted share.
+  const narrowed = input.evidence === "onchain" || reconcileUncommitted;
   const rows = await database
     .select({
       shareId: shares.id,
+      shareFinal: shares.final,
       jobId: shares.jobId,
       userId: providerJobIdentities.userId,
       rigId: providerJobIdentities.rigId,
       identity: providerJobIdentities.identity,
       workEpoch: jobs.epoch,
+      verdictId: verdicts.id,
       providerReference: verdicts.providerReference,
       verdictScore: verdicts.score,
       verdictShift: verdicts.shift,
       shareScore: shares.score,
       shareShift: shares.shift,
+      submissionState: providerSubmissions.state,
+      submissionVerdict: providerSubmissions.providerVerdict,
+      submissionReference: providerSubmissions.providerReference,
       submissionScore: providerSubmissions.providerScore,
     })
     .from(shares)
     .innerJoin(jobs, eq(jobs.id, shares.jobId))
-    .innerJoin(
+    .leftJoin(
       verdicts,
       and(
         eq(verdicts.shareId, shares.id),
@@ -460,28 +525,31 @@ export async function creditConfirmedShares(
     .leftJoin(providerSubmissions, eq(providerSubmissions.shareId, shares.id))
     .where(
       and(
-        eq(shares.final, true),
         eq(jobs.epoch, input.workEpoch),
-        isNotNull(verdicts.providerReference),
+        narrowed ? inArray(shares.id, [...supplied.keys()]) : eq(shares.final, true),
       ),
     )
     .orderBy(asc(shares.receivedAt), asc(shares.id));
 
-  const supplied = new Map<string, ConfirmedShareInput>();
-  for (const share of input.shares ?? []) {
-    if (!share.shareId) throw new LedgerValidationError("shareId is required");
-    if (supplied.has(share.shareId)) {
-      throw new LedgerValidationError(`duplicate shareId ${share.shareId}`);
-    }
-    supplied.set(share.shareId, share);
-  }
-
   const candidates: CandidateShare[] = [];
+  let reconciled = 0;
   for (const row of rows) {
     const proof = supplied.get(row.shareId);
-    if (input.evidence === "onchain" && !proof) continue;
-    if (row.providerReference === null) continue;
-    const scoreText = row.submissionScore ?? row.verdictScore ?? row.shareScore;
+    if (narrowed && !proof) continue;
+    const finalAccepted =
+      row.shareFinal === true && row.verdictId !== null && row.providerReference !== null;
+    const uncommitted =
+      reconcileUncommitted &&
+      row.shareFinal === false &&
+      row.submissionState === ACCEPTED_UNCOMMITTED &&
+      row.submissionVerdict === "accepted" &&
+      row.submissionReference !== null;
+    if (!finalAccepted && !uncommitted) continue;
+    const reference = uncommitted ? row.submissionReference : row.providerReference;
+    if (reference === null) continue;
+    const scoreText = uncommitted
+      ? (row.submissionScore ?? row.shareScore)
+      : (row.submissionScore ?? row.verdictScore ?? row.shareScore);
     if (scoreText === null) {
       throw new LedgerError(
         "missing_score",
@@ -489,7 +557,8 @@ export async function creditConfirmedShares(
       );
     }
     const score = parseUnits(scoreText, "provider score");
-    const shift = proof?.shift ?? row.verdictShift ?? row.shareShift ?? 0;
+    const shift =
+      proof?.shift ?? (uncommitted ? row.shareShift : row.verdictShift) ?? row.shareShift ?? 0;
     if (!Number.isSafeInteger(shift) || shift < 0 || shift > MAX_SHIFT) {
       throw new LedgerValidationError(
         `shift for share ${row.shareId} must be in [0, ${MAX_SHIFT}]`,
@@ -510,6 +579,7 @@ export async function creditConfirmedShares(
         throw new LedgerValidationError(`invalid onchain proof for share ${row.shareId}`);
       }
     }
+    if (uncommitted) reconciled += 1;
     candidates.push({
       shareId: row.shareId,
       jobId: row.jobId,
@@ -517,21 +587,22 @@ export async function creditConfirmedShares(
       rigId: row.rigId,
       identity: row.identity,
       workEpoch: row.workEpoch,
-      providerReference: row.providerReference,
+      providerReference: reference,
       providerScore: score,
       shift,
       onchainTick: proof?.onchainTick ?? null,
       onchainIndex: proof?.onchainIndex ?? null,
+      reconcile: uncommitted,
     });
   }
 
-  if (input.evidence === "onchain") {
+  if (input.evidence === "onchain" || reconcileUncommitted) {
     const found = new Set(candidates.map((candidate) => candidate.shareId));
     for (const shareId of supplied.keys()) {
       if (!found.has(shareId)) {
         throw new LedgerError(
           "share_not_final",
-          `share ${shareId} is not a provider-final accepted share for epoch ${input.workEpoch}`,
+          `share ${shareId} is not a provider-accepted share for epoch ${input.workEpoch}`,
         );
       }
     }
@@ -595,33 +666,127 @@ export async function creditConfirmedShares(
       };
     }
 
-    const modeMaps = await loadModeMaps(tx);
-    let credited = 0;
+    // Epoch-close reconciliation is the only path that may finalize a share
+    // without an on-chain commit. It is transactional with the credit below so
+    // a crash can never leave an accepted verdict with no credit row.
+    const now = new Date();
     for (const candidate of candidates) {
-      const weight = shareWeight(candidate.providerScore, candidate.shift);
+      if (!candidate.reconcile) continue;
+      const locked = await tx
+        .select({ final: shares.final, status: shares.status })
+        .from(shares)
+        .where(eq(shares.id, candidate.shareId))
+        .limit(1)
+        .for("update");
+      const share = locked[0];
+      if (!share) {
+        throw new LedgerError(
+          "share_not_final",
+          `share ${candidate.shareId} does not exist for epoch ${input.workEpoch}`,
+        );
+      }
+      if (share.final && share.status !== "accepted") {
+        throw new LedgerError(
+          "share_not_final",
+          `share ${candidate.shareId} is already final ${share.status}; reconcile it out of band`,
+        );
+      }
+      if (!share.final) {
+        const weight = shareWeight(candidate.providerScore, candidate.shift);
+        await tx
+          .insert(verdicts)
+          .values({
+            shareId: candidate.shareId,
+            stage: "provider",
+            status: "accepted",
+            final: true,
+            score: candidate.providerScore.toString(10),
+            shift: candidate.shift,
+            credit: weight.toString(10),
+            providerStatus: "accepted",
+            providerReference: candidate.providerReference,
+            duplicate: false,
+            revision: 1,
+          })
+          .onConflictDoNothing();
+        await tx
+          .update(shares)
+          .set({ status: "accepted", final: true })
+          .where(and(eq(shares.id, candidate.shareId), eq(shares.final, false)));
+        await tx
+          .update(providerSubmissions)
+          .set({
+            state: "accepted",
+            providerStatus: "accepted",
+            providerVerdict: "epoch_close_reconciled",
+            providerScore: candidate.providerScore.toString(10),
+            finalizedAt: now,
+            lockedUntil: null,
+            nextAttemptAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(providerSubmissions.shareId, candidate.shareId),
+              eq(providerSubmissions.state, ACCEPTED_UNCOMMITTED),
+            ),
+          );
+      }
+      const accepted = await tx
+        .select({ id: verdicts.id })
+        .from(verdicts)
+        .where(
+          and(
+            eq(verdicts.shareId, candidate.shareId),
+            eq(verdicts.stage, "provider"),
+            eq(verdicts.status, "accepted"),
+            eq(verdicts.final, true),
+          ),
+        )
+        .limit(1);
+      if (!accepted[0]) {
+        throw new LedgerError(
+          "share_not_final",
+          `share ${candidate.shareId} has no provider-final accepted verdict to reconcile`,
+        );
+      }
+    }
+
+    const modeMaps = await loadModeMaps(
+      tx,
+      candidates.map((candidate) => candidate.userId),
+      candidates.flatMap((candidate) => (candidate.rigId === null ? [] : [candidate.rigId])),
+    );
+    let credited = 0;
+    // One insert per batch (bounded by the protocol parameter limit) instead of
+    // a statement per share.
+    for (let start = 0; start < candidates.length; start += 500) {
+      const chunk = candidates.slice(start, start + 500);
       const inserted = await tx
         .insert(shareCredits)
-        .values({
-          shareId: candidate.shareId,
-          jobId: candidate.jobId,
-          userId: candidate.userId,
-          rigId: candidate.rigId,
-          identity: candidate.identity,
-          mode: modeFromMaps(modeMaps, candidate.userId, candidate.rigId),
-          workEpoch: candidate.workEpoch,
-          providerReference: candidate.providerReference,
-          providerScore: candidate.providerScore.toString(10),
-          providerShift: candidate.shift,
-          weight: weight.toString(10),
-          formula: WEIGHT_FORMULA,
-          evidence: input.evidence,
-          evidenceRef: input.evidenceRef,
-          onchainTick: candidate.onchainTick,
-          onchainIndex: candidate.onchainIndex,
-        })
+        .values(
+          chunk.map((candidate) => ({
+            shareId: candidate.shareId,
+            jobId: candidate.jobId,
+            userId: candidate.userId,
+            rigId: candidate.rigId,
+            identity: candidate.identity,
+            mode: modeFromMaps(modeMaps, candidate.userId, candidate.rigId),
+            workEpoch: candidate.workEpoch,
+            providerReference: candidate.providerReference,
+            providerScore: candidate.providerScore.toString(10),
+            providerShift: candidate.shift,
+            weight: shareWeight(candidate.providerScore, candidate.shift).toString(10),
+            formula: WEIGHT_FORMULA,
+            evidence: input.evidence,
+            evidenceRef: input.evidenceRef,
+            onchainTick: candidate.onchainTick,
+            onchainIndex: candidate.onchainIndex,
+          })),
+        )
         .onConflictDoNothing({ target: shareCredits.shareId })
         .returning({ id: shareCredits.id });
-      if (inserted.length > 0) credited += 1;
+      credited += inserted.length;
     }
 
     let insertedBatch: typeof shareCreditBatches.$inferSelect | undefined;
@@ -659,6 +824,7 @@ export async function creditConfirmedShares(
       evidenceRef: input.evidenceRef,
       shareCount: candidates.length,
       creditedCount: credited,
+      reconciled,
       shareSetHash: setHash,
     });
 
@@ -1081,7 +1247,11 @@ export async function distributeEpoch(
             .from(identityBindings)
             .where(inArray(identityBindings.identity, identityRows));
     const bindingByIdentity = new Map(bindings.map((binding) => [binding.identity, binding]));
-    const modeMaps = await loadModeMaps(tx);
+    const modeMaps = await loadModeMaps(
+      tx,
+      bindings.map((binding) => binding.userId),
+      bindings.flatMap((binding) => (binding.rigId === null ? [] : [binding.rigId])),
+    );
 
     const soloAmounts = new Map<string, { gross: bigint; fee: bigint; net: bigint }>();
     let totalGross = 0n;
@@ -1177,20 +1347,25 @@ export async function distributeEpoch(
       lines,
     });
 
-    for (const allocation of allocations) {
+    // Allocations are inserted in batches; a large epoch can have one row per
+    // participant and a statement per row dominated the transaction.
+    for (let start = 0; start < allocations.length; start += 500) {
+      const chunk = allocations.slice(start, start + 500);
       await tx
         .insert(epochAllocations)
-        .values({
-          revenueEpoch,
-          workEpoch: window.workEpoch,
-          userId: allocation.userId,
-          mode: allocation.mode,
-          weight: allocation.weight.toString(10),
-          grossAmount: allocation.grossAmount.toString(10),
-          feeAmount: allocation.feeAmount.toString(10),
-          netAmount: allocation.netAmount.toString(10),
-          ledgerTxnId: posted.id,
-        })
+        .values(
+          chunk.map((allocation) => ({
+            revenueEpoch,
+            workEpoch: window.workEpoch,
+            userId: allocation.userId,
+            mode: allocation.mode,
+            weight: allocation.weight.toString(10),
+            grossAmount: allocation.grossAmount.toString(10),
+            feeAmount: allocation.feeAmount.toString(10),
+            netAmount: allocation.netAmount.toString(10),
+            ledgerTxnId: posted.id,
+          })),
+        )
         .onConflictDoNothing({
           target: [epochAllocations.revenueEpoch, epochAllocations.userId],
         });
@@ -1243,24 +1418,25 @@ export async function userBalance(
   executor: Executor = db,
 ): Promise<{ available: bigint; reserved: bigint; paid: bigint; currency: "QU" }> {
   const available = await accountBalance(`liability:miner:${userId}:payable`, executor);
-  const reservedRows = await executor
-    .select({ amount: payoutRequests.amount })
+  // Sum in Postgres instead of transferring every payout row for the user on
+  // each balance read. The user prefix of the payout index serves the filter.
+  const rows = await executor
+    .select({
+      reserved: sql<string>`coalesce(sum(${payoutRequests.amount}) filter (where ${inArray(
+        payoutRequests.status,
+        ["requested", "approved"],
+      )}), 0)::text`,
+      paid: sql<string>`coalesce(sum(${payoutRequests.amount}) filter (where ${payoutRequests.status} = 'paid'), 0)::text`,
+    })
     .from(payoutRequests)
-    .where(
-      and(
-        eq(payoutRequests.userId, userId),
-        inArray(payoutRequests.status, ["requested", "approved"]),
-      ),
-    );
-  const paidRows = await executor
-    .select({ amount: payoutRequests.amount })
-    .from(payoutRequests)
-    .where(and(eq(payoutRequests.userId, userId), eq(payoutRequests.status, "paid")));
-  let reserved = 0n;
-  for (const row of reservedRows) reserved += BigInt(row.amount);
-  let paid = 0n;
-  for (const row of paidRows) paid += BigInt(row.amount);
-  return { available, reserved, paid, currency: "QU" };
+    .where(eq(payoutRequests.userId, userId));
+  const row = rows[0];
+  return {
+    available,
+    reserved: BigInt(row?.reserved ?? "0"),
+    paid: BigInt(row?.paid ?? "0"),
+    currency: "QU",
+  };
 }
 
 export async function userCreditSummary(
@@ -1672,7 +1848,7 @@ export async function markPayoutPaid(
     if (payout.status !== "approved") {
       throw new LedgerError("payout_not_approved", "a payout must be approved before it is paid");
     }
-    await postTransactionTx(tx, {
+    const settled = await postTransactionTx(tx, {
       kind: "payout_paid",
       idempotencyKey: `payout:paid:${payoutId}`,
       refType: "payout",
@@ -1688,6 +1864,7 @@ export async function markPayoutPaid(
       .set({
         status: "paid",
         txReference,
+        settleTxnId: settled.id,
         paidBy: actor.id,
         paidAt: new Date(),
         updatedAt: new Date(),

@@ -1,6 +1,6 @@
-import { and, asc, desc, eq, gt, gte, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, or, sql } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
-import { db } from "../db/client.ts";
+import { type Db, db } from "../db/client.ts";
 import { bytesToHex, sha256 } from "./hash.ts";
 import { assertServableJob, jobPayloadHash, miningJobFromPayload } from "./job.ts";
 import { type JobRow, jobs, type ShareRow, shares, type VerdictRow, verdicts } from "./schema.ts";
@@ -73,6 +73,12 @@ export interface RecordShareInput {
   solution: Uint8Array;
   receivedAt: Date;
   verdict: RecordShareVerdict;
+}
+
+interface CreditAggregateRow extends Record<string, unknown> {
+  accepted_shares: number | string;
+  credited_score: string | null;
+  credited_shift: number | string | null;
 }
 
 export interface CreditSnapshot {
@@ -197,25 +203,32 @@ function mapShare(row: ShareRow, shareVerdicts: VerdictRow[]): StoredShare {
   };
 }
 
-async function loadVerdictsFor(shareIds: string[]): Promise<VerdictRow[]> {
+async function loadVerdictsFor(database: Db, shareIds: string[]): Promise<VerdictRow[]> {
   if (shareIds.length === 0) return [];
-  return await db
+  return await database
     .select()
     .from(verdicts)
     .where(inArray(verdicts.shareId, shareIds))
     .orderBy(asc(verdicts.createdAt), asc(verdicts.revision));
 }
 
-async function loadShare(row: ShareRow): Promise<StoredShare> {
-  return mapShare(row, await loadVerdictsFor([row.id]));
+async function loadShare(database: Db, row: ShareRow): Promise<StoredShare> {
+  return mapShare(row, await loadVerdictsFor(database, [row.id]));
 }
 
 export class PostgresMiningStore implements MiningStore {
+  readonly #database: Db;
+
+  /** Tests inject a separate handle so statement counts are observable. */
+  constructor(database: Db = db) {
+    this.#database = database;
+  }
+
   async saveJob(job: MiningJob, userId: string, epoch: EpochState): Promise<void> {
     assertServableJob(job);
     const payloadHash = jobPayloadHash(job);
 
-    await db
+    const inserted = await this.#database
       .insert(jobs)
       .values({
         id: job.jobId,
@@ -248,10 +261,20 @@ export class PostgresMiningStore implements MiningStore {
         epochEndsAt: new Date(epoch.endsAt),
         payloadHash: Buffer.from(payloadHash, "hex"),
       })
-      .onConflictDoNothing({ target: jobs.id });
+      .onConflictDoNothing({ target: jobs.id })
+      .returning({ userId: jobs.userId, payloadHash: jobs.payloadHash });
 
-    const rows = await db.select().from(jobs).where(eq(jobs.id, job.jobId)).limit(1);
-    const row = rows[0];
+    // The insert already proves persistence in the normal path. Only an id
+    // conflict (a repeated job id) needs a read-back to compare content.
+    const row =
+      inserted[0] ??
+      (
+        await this.#database
+          .select({ userId: jobs.userId, payloadHash: jobs.payloadHash })
+          .from(jobs)
+          .where(eq(jobs.id, job.jobId))
+          .limit(1)
+      )[0];
     if (!row) {
       throw new Error(`job ${job.jobId} was not persisted`);
     }
@@ -261,7 +284,7 @@ export class PostgresMiningStore implements MiningStore {
   }
 
   async getJob(userId: string, jobId: string): Promise<StoredJob | null> {
-    const rows = await db
+    const rows = await this.#database
       .select()
       .from(jobs)
       .where(and(eq(jobs.id, jobId), eq(jobs.userId, userId)))
@@ -271,30 +294,30 @@ export class PostgresMiningStore implements MiningStore {
   }
 
   async findShareByClientId(userId: string, clientShareId: string): Promise<StoredShare | null> {
-    const rows = await db
+    const rows = await this.#database
       .select()
       .from(shares)
       .where(and(eq(shares.userId, userId), eq(shares.clientShareId, clientShareId)))
       .limit(1);
     const row = rows[0];
-    return row ? loadShare(row) : null;
+    return row ? loadShare(this.#database, row) : null;
   }
 
   async findShareBySolution(jobId: string, solutionHash: Uint8Array): Promise<StoredShare | null> {
-    const rows = await db
+    const rows = await this.#database
       .select()
       .from(shares)
       .where(and(eq(shares.jobId, jobId), eq(shares.solutionHash, solutionHash)))
       .limit(1);
     const row = rows[0];
-    return row ? loadShare(row) : null;
+    return row ? loadShare(this.#database, row) : null;
   }
 
   async recordShare(input: RecordShareInput): Promise<StoredShare> {
     const solutionHash = sha256(input.solution);
     const status: ShareStatus = input.verdict.final ? input.verdict.status : "pending";
 
-    return await db.transaction(async (tx) => {
+    return await this.#database.transaction(async (tx) => {
       const inserted = await tx
         .insert(shares)
         .values({
@@ -346,7 +369,7 @@ export class PostgresMiningStore implements MiningStore {
   async replayVerdicts(userId: string, since: Date, limit: number): Promise<StoredShare[]> {
     // The cap keeps the newest verdicts, then they are delivered oldest first so
     // a miner observes the same order in which the shares were decided.
-    const rows = await db
+    const rows = await this.#database
       .select()
       .from(shares)
       .where(
@@ -357,7 +380,10 @@ export class PostgresMiningStore implements MiningStore {
     if (rows.length === 0) return [];
     rows.reverse();
 
-    const allVerdicts = await loadVerdictsFor(rows.map((row) => row.id));
+    const allVerdicts = await loadVerdictsFor(
+      this.#database,
+      rows.map((row) => row.id),
+    );
     const byShare = new Map<string, VerdictRow[]>();
     for (const verdict of allVerdicts) {
       const list = byShare.get(verdict.shareId) ?? [];
@@ -372,7 +398,7 @@ export class PostgresMiningStore implements MiningStore {
     cursor: VerdictCursor,
     limit: number,
   ): Promise<FinalVerdictRecord[]> {
-    const rows = await db
+    const rows = await this.#database
       .select({ clientShareId: shares.clientShareId, verdict: verdicts })
       .from(verdicts)
       .innerJoin(shares, eq(shares.id, verdicts.shareId))
@@ -397,48 +423,35 @@ export class PostgresMiningStore implements MiningStore {
   }
 
   async creditSnapshot(userId: string, epoch: number): Promise<CreditSnapshot> {
-    const rows = await db
-      .select({
-        shareId: verdicts.shareId,
-        stage: verdicts.stage,
-        status: verdicts.status,
-        final: verdicts.final,
-        credit: verdicts.credit,
-        shift: verdicts.shift,
-        revision: verdicts.revision,
-      })
-      .from(verdicts)
-      .innerJoin(shares, eq(verdicts.shareId, shares.id))
-      .innerJoin(jobs, eq(shares.jobId, jobs.id))
-      .where(and(eq(shares.userId, userId), eq(jobs.epoch, epoch)));
-
-    // Revisions are append-only; only the newest verdict per share and stage is
-    // authoritative, so a corrected verdict is never double-counted.
-    const latest = new Map<string, (typeof rows)[number]>();
-    for (const row of rows) {
-      const key = `${row.shareId}:${row.stage}`;
-      const current = latest.get(key);
-      if (current === undefined || row.revision > current.revision) {
-        latest.set(key, row);
-      }
-    }
-
-    let acceptedShares = 0;
-    let creditedScore = 0n;
-    let creditedShift = 0;
-    const pendingScore = 0n;
-    for (const row of latest.values()) {
-      if (row.final && row.stage === "provider" && row.status === "accepted") {
-        acceptedShares += 1;
-        creditedScore += BigInt(row.credit ?? "0");
-        creditedShift += row.shift ?? 0;
-      }
-      // Provisional pool acceptance carries no credit. Its score is an error
-      // count, not a weight, so it is never summed into credit. Pending credit
-      // is published only once the provider mapping supplies it.
-    }
-
-    return { epoch, acceptedShares, creditedScore, pendingScore, creditedShift };
+    // This runs after every share frame and on every session refresh, so the
+    // per-share work stays in Postgres. Revisions are append-only; `distinct on`
+    // keeps the newest verdict per share and stage before summing, exactly as
+    // the previous in-memory fold did. Transferring one aggregate row instead of
+    // every verdict keeps the snapshot size independent of epoch activity.
+    const rows = await this.#database.execute<CreditAggregateRow>(sql`
+      select
+        count(*)::int as accepted_shares,
+        coalesce(sum(latest.credit), 0)::text as credited_score,
+        coalesce(sum(latest.shift), 0)::text as credited_shift
+      from (
+        select distinct on (v.share_id)
+          v.share_id, v.status, v.final, v.credit, v.shift
+        from verdicts v
+        join shares s on s.id = v.share_id
+        join jobs j on j.id = s.job_id
+        where s.user_id = ${userId} and j.epoch = ${epoch} and v.stage = 'provider'
+        order by v.share_id, v.revision desc
+      ) latest
+      where latest.final and latest.status = 'accepted'
+    `);
+    const row = rows[0];
+    return {
+      epoch,
+      acceptedShares: Number(row?.accepted_shares ?? 0),
+      creditedScore: BigInt(row?.credited_score ?? "0"),
+      pendingScore: 0n,
+      creditedShift: Number(row?.credited_shift ?? 0),
+    };
   }
 }
 

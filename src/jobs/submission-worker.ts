@@ -147,11 +147,27 @@ function isStaleVerdict(verdict: SolutionVerdict): boolean {
 
 function uniqueViolationConstraint(error: unknown): string | null {
   if (error === null || typeof error !== "object") return null;
+  // Drizzle wraps driver errors in DrizzleQueryError; the PostgreSQL fields are
+  // on the cause.
+  if ("cause" in error && error.cause !== undefined && error.cause !== error) {
+    const fromCause = uniqueViolationConstraint(error.cause);
+    if (fromCause !== null) return fromCause;
+  }
   if (!("code" in error) || error.code !== "23505") return null;
   if ("constraint_name" in error && typeof error.constraint_name === "string") {
     return error.constraint_name;
   }
   return "";
+}
+
+function foreignKeyViolation(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  // Drizzle wraps driver errors in DrizzleQueryError; the PostgreSQL fields are
+  // on the cause.
+  if ("cause" in error && error.cause !== undefined && error.cause !== error) {
+    return foreignKeyViolation(error.cause);
+  }
+  return "code" in error && error.code === "23503";
 }
 
 /**
@@ -239,8 +255,14 @@ export class ProviderSubmissionWorker {
       const now = this.#clock();
       const candidates = await this.#candidates(now);
       summary.scanned = candidates.length;
+      // One lookup for the whole batch instead of a statement per candidate.
+      const solutionOwners = await this.#solutionOwners(candidates);
       for (const candidate of candidates) {
-        const outcome = await this.#process(candidate, now);
+        const outcome = await this.#process(
+          candidate,
+          now,
+          solutionOwners.get(bytesToHex(candidate.solutionHash)) ?? null,
+        );
         summary[outcome] += 1;
       }
       return summary;
@@ -315,9 +337,9 @@ export class ProviderSubmissionWorker {
   async #process(
     candidate: Candidate,
     now: number,
+    duplicateOwner: string | null,
   ): Promise<"skipped" | "submitted" | "finalized" | "retried" | "blocked"> {
-    const duplicate = await this.#findBySolutionHash(candidate.solutionHash);
-    if (duplicate && duplicate !== candidate.shareId) {
+    if (duplicateOwner && duplicateOwner !== candidate.shareId) {
       // The solution was already submitted once. A later share with the same
       // bytes is stale, not a provider rejection, and never earns credit.
       await this.#finalizeWithoutSubmission(candidate, {
@@ -408,15 +430,26 @@ export class ProviderSubmissionWorker {
     }
 
     const submission = this.#submitPayload(candidate);
+    let verdict: SolutionVerdict;
     try {
-      const verdict = await this.#client.submitSolution(submission, {
+      verdict = await this.#client.submitSolution(submission, {
         idempotencyKey: row.idempotencyKey,
       });
-      await this.#applyVerdict(candidate, verdict, now);
-      return "submitted";
     } catch (error) {
       return await this.#handleFailure(candidate, row, error, now);
     }
+    // The provider call already happened. A persistence failure from here on
+    // must not be interpreted as a provider failure (which would resubmit and
+    // permanently consume the solution's one journal row). Leave the claim in
+    // `submitting`; the lock expires and the next run reconciles by reference
+    // or resubmits with the same idempotency key.
+    try {
+      await this.#applyVerdict(candidate, verdict, now);
+    } catch (error) {
+      this.#report(candidate.shareId, error);
+      return "blocked";
+    }
+    return "submitted";
   }
 
   /**
@@ -469,13 +502,20 @@ export class ProviderSubmissionWorker {
     };
   }
 
-  async #findBySolutionHash(solutionHash: Uint8Array): Promise<string | null> {
+  async #solutionOwners(candidates: readonly Candidate[]): Promise<Map<string, string>> {
+    const hashes = new Map<string, Uint8Array>();
+    for (const candidate of candidates) {
+      hashes.set(bytesToHex(candidate.solutionHash), candidate.solutionHash);
+    }
+    if (hashes.size === 0) return new Map();
     const rows = await this.#database
-      .select({ shareId: providerSubmissions.shareId })
+      .select({
+        shareId: providerSubmissions.shareId,
+        solutionHash: providerSubmissions.solutionHash,
+      })
       .from(providerSubmissions)
-      .where(eq(providerSubmissions.solutionHash, solutionHash))
-      .limit(1);
-    return rows[0]?.shareId ?? null;
+      .where(inArray(providerSubmissions.solutionHash, [...hashes.values()]));
+    return new Map(rows.map((row) => [bytesToHex(row.solutionHash), row.shareId]));
   }
 
   async #claim(candidate: Candidate, now: number): Promise<ClaimedSubmission | null> {
@@ -500,6 +540,9 @@ export class ProviderSubmissionWorker {
         })
         .onConflictDoNothing({ target: providerSubmissions.shareId });
     } catch (error) {
+      // The share can disappear between the batch scan and this insert (for
+      // example a concurrent cleanup); there is nothing left to journal.
+      if (foreignKeyViolation(error)) return null;
       const constraint = uniqueViolationConstraint(error);
       if (constraint === "provider_submissions_solution_hash_unique") {
         await this.#finalizeWithoutSubmission(candidate, {
@@ -617,6 +660,17 @@ export class ProviderSubmissionWorker {
 
   /** Provider acceptance plus an on-chain commit is the only credited outcome. */
   #acceptedOutcome(receipt: SolutionReceipt, reference: string): FinalizeOutcome {
+    // The provider score is authoritative. Its shift is used only when the
+    // protocol range holds; a malformed value would otherwise make the final
+    // verdict unwritable and permanently wedge receipt reconciliation. The
+    // local, already depth-checked shift is the conservative fallback.
+    const providerShift =
+      receipt.computedShift !== undefined &&
+      Number.isSafeInteger(receipt.computedShift) &&
+      receipt.computedShift >= 0 &&
+      receipt.computedShift <= MAX_SHIFT
+        ? receipt.computedShift
+        : undefined;
     return {
       status: "accepted",
       providerStatus: "accepted",
@@ -625,7 +679,7 @@ export class ProviderSubmissionWorker {
       ...(this.#resolveProviderScore && receipt.computedScore !== undefined
         ? { providerScore: BigInt(receipt.computedScore) }
         : {}),
-      ...(receipt.computedShift === undefined ? {} : { providerShift: receipt.computedShift }),
+      ...(providerShift === undefined ? {} : { providerShift }),
     };
   }
 
@@ -713,8 +767,10 @@ export class ProviderSubmissionWorker {
         providerReference: reference,
       });
     } catch (error) {
-      // A lookup outage does not extend the onchain window of an accepted
-      // solution; the share is finalized stale once the window has passed.
+      // A lookup failure is not a provider verdict. It must never rewrite an
+      // accepted share as rejected; it is retried, and only the explicit
+      // uncommitted window may finalize it stale. A pending reference stays
+      // pending instead of being rejected by a transient lookup 404/5xx.
       if (wasAccepted && this.#uncommittedTimedOut(claimed.row, now)) {
         await this.#finalize(claimed.candidate, now, {
           status: "stale",
@@ -725,7 +781,18 @@ export class ProviderSubmissionWorker {
         });
         return;
       }
-      await this.#handleFailure(claimed.candidate, claimed.row, error, now);
+      await this.#scheduleRetry(
+        claimed.candidate.shareId,
+        now,
+        {
+          state: wasAccepted ? ACCEPTED_UNCOMMITTED : "awaiting_verdict",
+          providerStatus: "lookup_failed",
+          ...(wasAccepted ? { providerVerdict: "accepted" } : {}),
+          providerReference: reference,
+        },
+        error,
+        isProviderError(error) ? error.retryAfterMs : undefined,
+      );
     }
   }
 
@@ -860,6 +927,7 @@ export class ProviderSubmissionWorker {
         })
         .onConflictDoNothing({ target: providerSubmissions.shareId });
     } catch (error) {
+      if (foreignKeyViolation(error)) return;
       if (uniqueViolationConstraint(error) !== "provider_submissions_solution_hash_unique") {
         throw error;
       }

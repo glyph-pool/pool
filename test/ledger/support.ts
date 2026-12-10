@@ -38,6 +38,12 @@ export interface SeedShareInput {
   verdictStatus?: "accepted" | "pending" | "rejected" | "stale";
   verdictFinal?: boolean;
   providerScore?: bigint | number | null;
+  /**
+   * Seed the worker's `accepted_uncommitted` state instead: provider-accepted,
+   * no provider-stage verdict yet, share non-final. Used by epoch-close
+   * reconciliation tests.
+   */
+  uncommitted?: boolean;
 }
 
 export interface SeededShare {
@@ -53,8 +59,9 @@ export async function seedShare(input: SeedShareInput): Promise<SeededShare> {
   const providerReference = `dedup-${shareId}`;
   const solutionHash = new Uint8Array(createHash("sha256").update(shareId).digest());
   const now = new Date();
-  const status = input.verdictStatus ?? "accepted";
-  const final = input.verdictFinal ?? status === "accepted";
+  const uncommitted = input.uncommitted === true;
+  const status = uncommitted ? "pending" : (input.verdictStatus ?? "accepted");
+  const final = uncommitted ? false : (input.verdictFinal ?? status === "accepted");
   const score = BigInt(input.score);
   const providerScore = input.providerScore === undefined ? score : input.providerScore;
 
@@ -105,19 +112,21 @@ export async function seedShare(input: SeedShareInput): Promise<SeededShare> {
     receivedAt: now,
   });
 
-  await db.insert(verdicts).values({
-    shareId,
-    stage: "provider",
-    status: status === "stale" ? "rejected" : status,
-    final,
-    score: score.toString(10),
-    shift: input.shift ?? 0,
-    credit: status === "accepted" && final ? score.toString(10) : null,
-    providerStatus: status,
-    providerReference,
-    duplicate: false,
-    revision: 1,
-  });
+  if (!uncommitted) {
+    await db.insert(verdicts).values({
+      shareId,
+      stage: "provider",
+      status: status === "stale" ? "rejected" : status,
+      final,
+      score: score.toString(10),
+      shift: input.shift ?? 0,
+      credit: status === "accepted" && final ? score.toString(10) : null,
+      providerStatus: status,
+      providerReference,
+      duplicate: false,
+      revision: 1,
+    });
+  }
 
   await db.insert(providerJobIdentities).values({
     jobId,
@@ -136,12 +145,15 @@ export async function seedShare(input: SeedShareInput): Promise<SeededShare> {
     epoch: input.epoch,
     solutionHash,
     idempotencyKey: `ledger-submit-${shareId}`,
-    state: status === "accepted" ? "accepted" : status,
-    providerStatus: status,
-    providerVerdict: status,
+    state: uncommitted ? "accepted_uncommitted" : status === "accepted" ? "accepted" : status,
+    providerStatus: uncommitted ? "scored" : status,
+    providerVerdict: uncommitted ? "accepted" : status,
     providerReference,
     providerScore: providerScore === null ? null : providerScore.toString(10),
-    finalizedAt: now,
+    attempts: uncommitted ? 1 : 0,
+    submittedAt: uncommitted ? now : null,
+    nextAttemptAt: uncommitted ? now : null,
+    finalizedAt: uncommitted ? null : now,
   });
 
   return { shareId, jobId, providerReference };

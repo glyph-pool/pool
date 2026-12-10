@@ -37,7 +37,6 @@ export const ledgerAccounts = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index("ledger_accounts_owner_idx").on(table.ownerType, table.ownerId),
     check(
       "ledger_accounts_kind_check",
       sql`${table.kind} in ('asset', 'liability', 'income', 'expense', 'equity')`,
@@ -72,11 +71,7 @@ export const ledgerTransactions = pgTable(
     reversesTxnId: uuid("reverses_txn_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [
-    uniqueIndex("ledger_transactions_idempotency_key_unique").on(table.idempotencyKey),
-    index("ledger_transactions_epoch_idx").on(table.epoch),
-    index("ledger_transactions_created_idx").on(table.createdAt, table.id),
-  ],
+  (table) => [uniqueIndex("ledger_transactions_idempotency_key_unique").on(table.idempotencyKey)],
 );
 
 /**
@@ -184,18 +179,14 @@ export const ledgerEpochWindows = pgTable(
  * optionally a rig). Solo accounting credits this identity's settled revenue to
  * the mapped user only; an unmapped identity can never be paid solo.
  */
-export const identityBindings = pgTable(
-  "identity_bindings",
-  {
-    identity: text("identity").primaryKey(),
-    userId: text("user_id").notNull(),
-    rigId: text("rig_id"),
-    createdBy: text("created_by"),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [index("identity_bindings_user_idx").on(table.userId)],
-);
+export const identityBindings = pgTable("identity_bindings", {
+  identity: text("identity").primaryKey(),
+  userId: text("user_id").notNull(),
+  rigId: text("rig_id"),
+  createdBy: text("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
 
 /**
  * Provider-final, explicitly evidenced share credits.
@@ -235,8 +226,8 @@ export const shareCredits = pgTable(
   },
   (table) => [
     uniqueIndex("share_credits_share_unique").on(table.shareId),
+    // Per-user epoch totals and credit listings filter both columns.
     index("share_credits_epoch_user_idx").on(table.workEpoch, table.userId),
-    index("share_credits_identity_epoch_idx").on(table.identity, table.workEpoch),
     check("share_credits_status_check", sql`${table.status} in ('final', 'reversed')`),
     check("share_credits_evidence_check", sql`${table.evidence} in ('onchain', 'epoch_close')`),
     check("share_credits_mode_check", sql`${table.mode} in ('solo', 'pplns')`),
@@ -272,7 +263,6 @@ export const shareCreditBatches = pgTable(
       table.evidence,
       table.evidenceRef,
     ),
-    index("share_credit_batches_epoch_idx").on(table.workEpoch),
     check(
       "share_credit_batches_evidence_check",
       sql`${table.evidence} in ('onchain', 'epoch_close')`,
@@ -447,8 +437,7 @@ export const ledgerAuditEvents = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index("ledger_audit_events_target_idx").on(table.targetType, table.targetId, table.createdAt),
-    index("ledger_audit_events_actor_idx").on(table.actorId, table.createdAt),
+    // `listAuditEvents` filters by action and orders by creation time.
     index("ledger_audit_events_action_idx").on(table.action, table.createdAt),
   ],
 );

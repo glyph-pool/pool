@@ -16,6 +16,7 @@ import {
   GPP_MINOR,
   GPP_VERSION,
   HANDSHAKE_TIMEOUT_MS,
+  MAX_FRAME_BYTES,
   type MessageType,
   POOL_CAPABILITY_SET,
   RESUME_REPLAY_LIMIT,
@@ -170,15 +171,23 @@ interface SessionState {
   /** Deadline and epoch of the job currently served to this session. */
   currentJobDeadline: number | null;
   currentJobEpoch: number | null;
+  /** Last job retired with `job_cancel`; shares for it map to the cancel reason. */
+  cancelledJobId: string | null;
+  cancelledJobReason: "replaced" | "expired" | "epoch_closed" | "draining" | null;
+  /** Resume token issued for this session; its TTL starts when the socket closes. */
+  resumeToken: string | null;
   /** Set while a snapshot push owns this session's provider state. */
   snapshotInFlight: boolean;
   pendingShares: Set<string>;
+  /** First attempt per in-flight `shareId`; retransmissions coalesce on it. */
+  inflightShares: Map<string, Promise<void>>;
   /** Fixed-window counters for share, hashrate, ping and unknown-type budgets. */
   shareWindow: { startedAt: number; count: number };
   hashrateWindow: { startedAt: number; count: number };
   pingWindow: { startedAt: number; count: number };
   unknownTypeWindow: { startedAt: number; count: number };
   shareRateStrikes: number;
+  backpressureStrikes: number;
   malformedFrames: number;
   /** Keyset position for provider-final verdicts already pushed to this socket. */
   finalVerdictCursor: VerdictCursor;
@@ -221,9 +230,41 @@ export interface MiningGateway {
    * The in-process registry is authoritative for the shipped single instance.
    */
   closeUser(userId: string): number;
+  /**
+   * Terminates live sessions authenticated with a now-revoked or rotated rig
+   * with `AUTH_INVALID`/4001. Hook the rig revoke and rotate actions to this
+   * method; it returns the number of closed sockets.
+   */
+  closeRig(rigId: string): number;
   /** Read-only in-memory counters; no database or provider I/O. */
   stats(): MiningGatewayStats;
   closeAll(): void;
+}
+
+/**
+ * Gateways with at least one live connection. HTTP surfaces (admin ban, rig
+ * revoke/rotate) use this process-local registry to invalidate sessions without
+ * holding the runtime handle; the shipped deployment runs one gateway and the
+ * registry is authoritative for it. Entry is removed once the last socket goes.
+ */
+const liveGateways = new Set<MiningGateway>();
+
+/** Close every live session of `userId` across mounted gateways. */
+export function invalidateUserSessions(userId: string): number {
+  let closed = 0;
+  for (const gateway of [...liveGateways]) {
+    closed += gateway.closeUser(userId);
+  }
+  return closed;
+}
+
+/** Close every live session authenticated with `rigId` across mounted gateways. */
+export function invalidateRigSessions(rigId: string): number {
+  let closed = 0;
+  for (const gateway of [...liveGateways]) {
+    closed += gateway.closeRig(rigId);
+  }
+  return closed;
 }
 
 export function isMiningPath(pathname: string): boolean {
@@ -266,6 +307,8 @@ const FINAL_VERDICT_KEY_LIMIT = 4_096;
 const FINAL_VERDICT_ZERO_ID = "00000000-0000-0000-0000-000000000000";
 /** Overlap past the handshake boundary so app/DB clock skew cannot drop a final. */
 const FINAL_VERDICT_CURSOR_OVERLAP_MS = 1_000;
+/** Close 4011 rather than let a slow socket grow an unbounded send queue. */
+const OUTBOUND_HIGH_WATER_BYTES = 1_048_576;
 
 interface SessionBudgets {
   share: AdmissionRule;
@@ -322,13 +365,18 @@ function createState(now: () => number): SessionState {
     currentJobId: null,
     currentJobDeadline: null,
     currentJobEpoch: null,
+    cancelledJobId: null,
+    cancelledJobReason: null,
+    resumeToken: null,
     snapshotInFlight: false,
     pendingShares: new Set<string>(),
+    inflightShares: new Map<string, Promise<void>>(),
     shareWindow: { startedAt: now(), count: 0 },
     hashrateWindow: { startedAt: now(), count: 0 },
     pingWindow: { startedAt: now(), count: 0 },
     unknownTypeWindow: { startedAt: now(), count: 0 },
     shareRateStrikes: 0,
+    backpressureStrikes: 0,
     malformedFrames: 0,
     finalVerdictCursor: { createdAt: new Date(now()), id: FINAL_VERDICT_ZERO_ID },
     finalVerdictKeys: new Set<string>(),
@@ -441,9 +489,19 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   const allowedOrigins = options.allowedOrigins ?? [env.WEB_ORIGIN, env.BETTER_AUTH_URL];
   const liveByUser = new Map<string, SessionState>();
   const connections = new Set<SessionState>();
+  let api: MiningGateway | null = null;
   let refreshing = false;
   let sharesReceived = 0;
   let backpressureEvents = 0;
+
+  /** Register only while a session is live; an idle gateway is never retained. */
+  function rememberGateway(): void {
+    if (api !== null) liveGateways.add(api);
+  }
+
+  function forgetGatewayIfIdle(): void {
+    if (api !== null && connections.size === 0) liveGateways.delete(api);
+  }
 
   function sendEnvelope<T extends MessageType>(
     state: SessionState,
@@ -452,6 +510,12 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   ): void {
     const ws = state.ws;
     if (!ws || state.phase === "closed") return;
+    if (ws.getBufferedAmount() > OUTBOUND_HIGH_WATER_BYTES) {
+      // A verdict must never be dropped silently; the miner reconnects and
+      // replays instead of the pool growing an unbounded queue.
+      markClosed(state, 4011, "outbound queue is full");
+      return;
+    }
     const ts = now();
     const envelope = { v: 1, type, id: ulid(ts), ts, payload } as Envelope;
     try {
@@ -510,8 +574,12 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   function markClosed(state: SessionState, code: number, reason: string): void {
     if (state.phase === "closed") return;
     state.phase = "closed";
+    if (state.resumeToken !== null) {
+      resumeTokens.extendOnClose(state.resumeToken);
+    }
     clearTimers(state);
     connections.delete(state);
+    forgetGatewayIfIdle();
     if (state.userId !== null && liveByUser.get(state.userId) === state) {
       liveByUser.delete(state.userId);
     }
@@ -653,13 +721,24 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     for (const stored of share.verdicts) {
       latest.set(stored.stage, stored);
     }
+    let sent = false;
     for (const stored of latest.values()) {
+      // Without gpp/two-stage-verdict-1 the pool sends only resolved verdicts;
+      // a provisional pool-stage acceptance must not leak through a replay.
+      if (
+        stored.stage === "pool" &&
+        !stored.final &&
+        !capabilityGranted(state, "gpp/two-stage-verdict-1")
+      ) {
+        continue;
+      }
       if (stored.stage === "provider" && stored.final) {
         state.finalVerdictKeys.add(`${share.clientShareId}:${stored.revision}`);
       }
       sendVerdictPayload(state, verdictPayloadFrom(stored, share.clientShareId, true));
+      sent = true;
     }
-    return true;
+    return sent;
   }
 
   async function sendCreditSnapshot(state: SessionState): Promise<void> {
@@ -740,7 +819,17 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         nextShiftLimit = snapshot.shiftLimit;
       }
 
-      const job = snapshot.job;
+      // A provider snapshot may still carry work in a non-mining phase or past
+      // its acceptance window; retire it instead of serving more of it.
+      let job = snapshot.job;
+      const nowMs = now();
+      if (job !== null && snapshot.epoch !== null && snapshot.epoch.phase !== "mining") {
+        job = null;
+      }
+      if (job !== null && nowMs > job.deadline + shareDeadlineGraceMs) {
+        job = null;
+      }
+
       if (job) {
         const newJob = job.jobId !== state.currentJobId;
         if (newJob && snapshot.shiftLimit === undefined) {
@@ -773,17 +862,6 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
           });
           return;
         }
-        if (snapshot.epoch.phase !== "mining") {
-          logError("gpp_job_phase_invalid", {
-            sessionId: state.sessionId,
-            jobId: job.jobId,
-            phase: snapshot.epoch.phase,
-          });
-          sendError(state, "PROVIDER_UNAVAILABLE", "provider job is not in the mining phase", {
-            retryAfterMs: 5_000,
-          });
-          return;
-        }
         try {
           assertServableJob(job);
         } catch (error) {
@@ -804,7 +882,6 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       const previousJobEpoch = state.currentJobEpoch;
       const previousEpoch = state.epoch;
       const previousDifficulty = state.difficulty;
-      const nowMs = now();
       const jobChanged = job !== null && job.jobId !== previousJobId;
 
       // A snapshot without a job does not invalidate work that is still valid:
@@ -853,6 +930,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       }
 
       if (cancelReason !== null && previousJobId !== null) {
+        state.cancelledJobId = previousJobId;
+        state.cancelledJobReason = cancelReason;
         sendEnvelope(state, "job_cancel", {
           jobId: previousJobId,
           reason: cancelReason,
@@ -1023,6 +1102,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     state.userId = userId;
     state.rigId = identity.rigId;
     liveByUser.set(userId, state);
+    rememberGateway();
   }
 
   async function handleHello(
@@ -1036,6 +1116,20 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     // Claim the handshake synchronously so a pipelined second hello or share
     // cannot race the asynchronous credential lookup.
     state.phase = "authenticating";
+    // The 10-second AUTH_REQUIRED deadline applies to receiving `hello`. Once a
+    // syntactically valid hello is in hand, a slow credential lookup is an
+    // internal delay (1013) rather than a missing-auth failure.
+    clearTimeout(state.handshakeTimer ?? undefined);
+    state.handshakeTimer = setTimeout(() => {
+      if (state.phase === "authenticating") {
+        fail(
+          state,
+          new GppError("INTERNAL", "authentication did not complete in time", {
+            closeCode: 1013,
+          }),
+        );
+      }
+    }, handshakeTimeoutMs);
     const payload = envelope.payload;
 
     // Authentication precedes version/capability checks (spec/05-errors.md §8).
@@ -1216,6 +1310,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
 
     const resumeToken = issueResumeToken(state);
+    state.resumeToken = resumeToken ?? null;
     sendEnvelope(state, "welcome", {
       sessionId,
       protocolVersion: negotiatedVersion,
@@ -1382,18 +1477,28 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     const nonce = BigInt(payload.nonce);
 
     if (storedJob.cancelledAt !== null) {
+      const cancelCode =
+        storedJob.cancelReason === "expired"
+          ? "DEADLINE_PASSED"
+          : storedJob.cancelReason === "draining" || storedJob.cancelReason === null
+            ? "JOB_CANCELLED"
+            : "JOB_STALE";
       await recordAndSendVerdict(state, payload, nonce, {
         status: "stale",
         final: true,
-        reasonCode: "JOB_CANCELLED",
+        reasonCode: cancelCode,
       });
       return;
     }
     if (state.currentJobId !== job.jobId) {
+      // An expired job retired by the pool is reported as a deadline miss; any
+      // other retired job is simply stale for this session.
+      const retiredExpired =
+        state.cancelledJobId === job.jobId && state.cancelledJobReason === "expired";
       await recordAndSendVerdict(state, payload, nonce, {
         status: "stale",
         final: true,
-        reasonCode: "JOB_STALE",
+        reasonCode: retiredExpired ? "DEADLINE_PASSED" : "JOB_STALE",
       });
       return;
     }
@@ -1566,14 +1671,10 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         state,
         verdictPayloadFrom(stored, payload.shareId, outcome.kind === "replayed"),
       );
-    } else {
-      sendError(
-        state,
-        "PROVIDER_UNAVAILABLE",
-        "provider submission is not wired; the accepted share is pending",
-        { ref: envelope.id, retryAfterMs: 5_000 },
-      );
     }
+    // Without two-stage the accepted share stays pending; the provider-final
+    // verdict is the single verdict this session receives, so nothing is sent
+    // until the submission worker resolves it.
     await sendCreditSnapshot(state);
   }
 
@@ -1601,29 +1702,55 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
     if (state.shareWindow.count === 1) state.shareRateStrikes = 0;
+    const shareId = envelope.payload.shareId;
+    const inflight = state.inflightShares.get(shareId);
+    if (inflight !== undefined) {
+      // Coalesce a retransmission with the first attempt instead of spending a
+      // second in-flight slot: the idempotency lookup then replays the stored
+      // verdict, or retries because the share was never recorded.
+      await inflight;
+      if (state.phase === "ready") await processShare(state, envelope);
+      return;
+    }
     if (state.pendingShares.size >= maxInflightShares) {
       backpressureEvents += 1;
+      state.backpressureStrikes += 1;
+      if (state.backpressureStrikes >= budgets.shareAbuseStrikes) {
+        fail(
+          state,
+          new GppError("RATE_LIMITED", "in-flight share limit exceeded persistently", {
+            retryAfterMs: 250,
+            ref: envelope.id,
+          }),
+        );
+        return;
+      }
+      if (state.backpressureStrikes > 1) {
+        sendError(state, "RATE_LIMITED", "in-flight share limit exceeded repeatedly", {
+          ref: envelope.id,
+          retryAfterMs: 250,
+        });
+        return;
+      }
       sendError(state, "BACKPRESSURE", "in-flight share window is full", {
         ref: envelope.id,
         retryAfterMs: 250,
       });
       return;
     }
-    const shareId = envelope.payload.shareId;
-    if (state.pendingShares.has(shareId)) {
-      backpressureEvents += 1;
-      sendError(state, "BACKPRESSURE", "share is already in flight", {
-        ref: envelope.id,
-        retryAfterMs: 100,
-      });
-      return;
-    }
+    state.backpressureStrikes = 0;
     sharesReceived += 1;
     state.pendingShares.add(shareId);
+    const work = processShare(state, envelope);
+    state.inflightShares.set(
+      shareId,
+      work.catch(() => {}),
+    );
     try {
-      await processShare(state, envelope);
+      await work;
     } finally {
       state.pendingShares.delete(shareId);
+      state.inflightShares.delete(shareId);
     }
   }
 
@@ -1810,13 +1937,18 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
 
   const websocket: WebSocketHandler<GppSocketData> = {
     data: {} as GppSocketData,
+    // MessagePack is already compact; compression must never be negotiated.
+    perMessageDeflate: false,
+    // Enforce the absolute envelope cap while the transport accumulates a
+    // message, before the gateway allocates the whole buffer.
+    maxPayloadLength: MAX_FRAME_BYTES,
     open(ws) {
       const state = ws.data.state;
       state.ws = ws;
       state.lastSeenAt = now();
       connections.add(state);
       state.handshakeTimer = setTimeout(() => {
-        if (state.phase === "awaiting_hello" || state.phase === "authenticating") {
+        if (state.phase === "awaiting_hello") {
           fail(state, new GppError("AUTH_REQUIRED", "no hello within the handshake timeout"));
         }
       }, handshakeTimeoutMs);
@@ -1832,7 +1964,13 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       const state = ws.data.state;
       clearTimers(state);
       state.phase = "closed";
+      if (state.resumeToken !== null) {
+        // The token is valid for five minutes after the connection closes, not
+        // five minutes after it was issued.
+        resumeTokens.extendOnClose(state.resumeToken);
+      }
       connections.delete(state);
+      forgetGatewayIfIdle();
       if (state.userId !== null && liveByUser.get(state.userId) === state) {
         liveByUser.delete(state.userId);
       }
@@ -1913,6 +2051,16 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     return closed;
   }
 
+  function closeRig(rigId: string): number {
+    let closed = 0;
+    for (const state of [...connections]) {
+      if (state.rigId !== rigId || state.phase !== "ready") continue;
+      fail(state, new GppError("AUTH_INVALID", "this rig credential is no longer valid"));
+      closed += 1;
+    }
+    return closed;
+  }
+
   function stats(): MiningGatewayStats {
     let sessions = 0;
     let pendingShares = 0;
@@ -1926,6 +2074,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   function closeAll(): void {
     for (const state of [...connections]) {
       if (state.phase === "ready" && state.currentJobId !== null) {
+        state.cancelledJobId = state.currentJobId;
+        state.cancelledJobReason = "draining";
         sendEnvelope(state, "job_cancel", {
           jobId: state.currentJobId,
           reason: "draining",
@@ -1947,13 +2097,15 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     timer.unref();
   }
 
-  return {
+  api = {
     websocket,
     handleUpgrade,
     refreshSessions,
     pollFinalVerdicts,
     closeUser,
+    closeRig,
     stats,
     closeAll,
   };
+  return api;
 }

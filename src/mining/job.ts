@@ -77,11 +77,13 @@ export function evaluateShareRating(
   if (shiftLimit === undefined || !Number.isInteger(shiftLimit) || shiftLimit < 0) {
     return { ok: false, reason: "SHIFT_UNAVAILABLE" };
   }
-  if (shift > MAX_SHIFT || shift > shiftLimit) {
-    return { ok: false, reason: "SHIFT_ABOVE_LIMIT" };
-  }
+  // Error precedence (spec/05-errors.md §8, depth gate) checks the frame-0
+  // floor before the shift limit.
   if (!clearsRatingFloor({ score: input.score, shift }, input.threshold)) {
     return { ok: false, reason: "SCORE_ABOVE_THRESHOLD" };
+  }
+  if (shift > MAX_SHIFT || shift > shiftLimit) {
+    return { ok: false, reason: "SHIFT_ABOVE_LIMIT" };
   }
   if (input.parentIsRoot) return { ok: true };
 

@@ -43,11 +43,7 @@ export const providerIdentityLeases = pgTable(
     leasedAt: timestamp("leased_at", { withTimezone: true }).notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
-  (table) => [
-    primaryKey({ columns: [table.identity, table.epoch] }),
-    index("provider_identity_leases_rig_epoch_idx").on(table.rigId, table.epoch),
-    index("provider_identity_leases_expires_idx").on(table.expiresAt),
-  ],
+  (table) => [primaryKey({ columns: [table.identity, table.epoch] })],
 );
 
 /**
@@ -81,8 +77,8 @@ export const providerJobIdentities = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
+    // Parent selection reads a job's issued children by identity and epoch.
     index("provider_job_identities_identity_epoch_idx").on(table.identity, table.epoch),
-    index("provider_job_identities_rig_idx").on(table.rigId),
   ],
 );
 
@@ -124,8 +120,8 @@ export const providerSubmissions = pgTable(
   (table) => [
     uniqueIndex("provider_submissions_idempotency_key_unique").on(table.idempotencyKey),
     uniqueIndex("provider_submissions_solution_hash_unique").on(table.solutionHash),
+    // The submission worker claims due rows by state and next attempt time.
     index("provider_submissions_state_next_attempt_idx").on(table.state, table.nextAttemptAt),
-    index("provider_submissions_job_idx").on(table.jobId),
   ],
 );
 

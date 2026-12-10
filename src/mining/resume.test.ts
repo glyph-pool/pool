@@ -58,6 +58,16 @@ describe("resume token store", () => {
     expect(store.consume(expired.token, binding())).toBeNull();
   });
 
+  it("starts the five-minute window when the connection closes", () => {
+    let now = 1_000_000;
+    const store = new ResumeTokenStore(() => now);
+    const record = issue(store);
+
+    now += RESUME_TOKEN_TTL_MS * 4;
+    store.extendOnClose(record.token);
+    expect(store.consume(record.token, binding())).not.toBeNull();
+  });
+
   it("drops expired tokens on prune without touching live ones", () => {
     let now = 1_000_000;
     const store = new ResumeTokenStore(() => now);

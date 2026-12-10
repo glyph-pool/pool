@@ -16,7 +16,7 @@ import { taskArtifactStore } from "../../src/mining/artifacts.ts";
 import { bytesToHex, sha256Hex } from "../../src/mining/hash.ts";
 import { assertServableJob, miningJobToPayload } from "../../src/mining/job.ts";
 import { jobs, taskArtifacts } from "../../src/mining/schema.ts";
-import { miningStore } from "../../src/mining/store.ts";
+import { miningStore, PostgresMiningStore } from "../../src/mining/store.ts";
 import { JobSourceUnavailableError } from "../../src/mining/types.ts";
 import { ANN_BYTES } from "../../src/protocol/constants.ts";
 import { jobPayloadSchema } from "../../src/protocol/messages.ts";
@@ -25,6 +25,7 @@ import {
   type AntTreeNode,
   createProviderClient,
 } from "../../src/provider/index.ts";
+import { instrumentDatabase } from "../db/instrument.ts";
 import { loadFixture, TOKEN } from "../provider/fixtures.ts";
 import {
   addTreeParent,
@@ -669,5 +670,47 @@ describe("ProviderJobSource", () => {
       rigId: "rig-scorer",
     });
     expect(result.job).toBeNull();
+  });
+
+  it("sweeps stale jobs once per refresh with a correlated mapping probe", async () => {
+    clock = 11_000_000;
+    const instance = await provider();
+    const userId = newUser();
+    const recorder = instrumentDatabase();
+    const client = createProviderClient({
+      baseUrl: instance.server.baseUrl,
+      token: TOKEN,
+      maxAttempts: 1,
+      retryBaseDelayMs: 1,
+      sleep: async () => {},
+    });
+    try {
+      const jobSource = createProviderJobSource({
+        client,
+        artifactStore: taskArtifactStore,
+        publicApiBaseUrl: "https://pool.test",
+        leaseStore: new PostgresAssignmentLeaseStore(recorder.db),
+        database: recorder.db,
+        miningStore: new PostgresMiningStore(recorder.db),
+        clock: () => clock,
+        refreshIntervalMs: 1,
+        staleGraceMs: 0,
+        jobTtlMs: 60_000,
+      });
+      const result = await jobSource.snapshotFor({ userId, rigId: "rig-sweep" });
+      expect(result.job).not.toBeNull();
+      if (result.job) rememberJob(result.job);
+
+      // One CASE statement retires every stale reason. The mapping is probed by
+      // a correlated EXISTS instead of materialising all mapping ids.
+      const sweeps = recorder.statements.filter((statement) =>
+        statement.startsWith('update "jobs" set "cancelled_at" = $1, "cancel_reason" = case'),
+      );
+      expect(sweeps).toHaveLength(1);
+      expect(sweeps[0]).toContain("exists (");
+      expect(sweeps[0]).not.toContain(" in (select");
+    } finally {
+      await recorder.close();
+    }
   });
 });

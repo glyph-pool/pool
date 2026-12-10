@@ -64,6 +64,13 @@
       "when": 1796857952135,
       "tag": "0008_provider_event_cursors",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796909649028,
+      "tag": "0009_drop_unused_indexes",
+      "breakpoints": true
     }
   ]
 }

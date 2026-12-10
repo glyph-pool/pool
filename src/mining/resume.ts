@@ -51,6 +51,16 @@ export class ResumeTokenStore {
     return record;
   }
 
+  /**
+   * Starts the five-minute resume window at disconnect. A token issued long
+   * before the connection drops would otherwise expire before it is usable.
+   */
+  extendOnClose(token: string, at: number = this.now()): void {
+    const record = this.tokens.get(token);
+    if (!record) return;
+    record.expiresAt = at + RESUME_TOKEN_TTL_MS;
+  }
+
   /** Consumes a token exactly once; returns null when any binding fails. */
   consume(token: string, binding: ResumeClientBinding): ResumeRecord | null {
     const record = this.tokens.get(token);
