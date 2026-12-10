@@ -295,6 +295,8 @@ describe("ProviderJobSource", () => {
     expect(second.job?.jobId).toBe(firstId);
     expect(second.job?.deadline).toBe(firstDeadline);
     expect(second.job?.anchor.tick).toBe(anchorTick);
+    const liveRow = await db.select().from(jobs).where(eq(jobs.id, firstId));
+    expect(liveRow[0]?.cancelledAt).toBeNull();
 
     // Only after the TTL does the source issue work for the new anchor.
     clock += 60_001;
@@ -305,7 +307,7 @@ describe("ProviderJobSource", () => {
 
     const oldRow = await db.select().from(jobs).where(eq(jobs.id, firstId));
     expect(oldRow[0]?.cancelledAt).not.toBeNull();
-    expect(oldRow[0]?.cancelReason).toBe("replaced");
+    expect(oldRow[0]?.cancelReason).toBe("expired");
   });
 
   it("retires the previous job for the same identity and anchor after a restart", async () => {

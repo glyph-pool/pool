@@ -606,7 +606,6 @@ export class ProviderJobSource implements JobSource {
     const at = new Date(now);
     const currentEpoch = state.context.epoch;
     const mining = phaseOf(state.context) === "mining";
-    const anchorTick = state.anchor.status === "ok" ? state.anchor.tick : null;
 
     // Only jobs this job manager created are cancelled. A correlated EXISTS
     // probes the mapping by primary key, so the sweep cost follows the jobs that
@@ -619,26 +618,18 @@ export class ProviderJobSource implements JobSource {
         .where(eq(providerJobIdentities.jobId, jobs.id)),
     );
 
-    // One sweep per refresh instead of four. The CASE priority reproduces the
-    // order the separate statements ran in, so a job keeps the same reason:
-    // older epoch replaced > current epoch closed > current epoch before the
-    // anchor replaced > deadline expired.
+    // A job is issued with an anchor that was fresh at issue time and stays
+    // servable for its TTL. Anchor ticks advance every second; retiring a job
+    // as soon as the provider anchor moves makes every share on that job stale
+    // within one tick. Only epoch closure and the job deadline retire work.
     const cancelReason = sql`case
       when ${jobs.epoch} < ${currentEpoch} then 'replaced'
       ${mining ? sql`` : sql`when ${jobs.epoch} = ${currentEpoch} then 'epoch_closed'`}
-      ${
-        mining && anchorTick !== null && anchorTick !== undefined
-          ? sql`when ${jobs.epoch} = ${currentEpoch} and ${jobs.anchorTick} < ${anchorTick} then 'replaced'`
-          : sql``
-      }
       else 'expired'
     end`;
     const stale = or(
       lt(jobs.epoch, currentEpoch),
       mining ? undefined : eq(jobs.epoch, currentEpoch),
-      mining && anchorTick !== null && anchorTick !== undefined
-        ? and(eq(jobs.epoch, currentEpoch), lt(jobs.anchorTick, anchorTick))
-        : undefined,
       lt(jobs.deadlineAt, at),
     );
 
