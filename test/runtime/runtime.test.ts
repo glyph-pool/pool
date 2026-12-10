@@ -369,13 +369,12 @@ describe("mining runtime configuration", () => {
 
     runtime.start();
     await runtime.provider?.submissionWorker.runOnce();
-    expect(getMiningRuntimeStatus()).toMatchObject({
-      mode: "active",
-      provider: { configured: true, running: true },
-      scorer: { configured: true, ready: null },
-    });
     expect(await runtime.scorerReady()).toBe(false);
-    expect(getMiningRuntimeStatus().scorer.ready).toBe(false);
+    expect(getMiningRuntimeStatus()).toMatchObject({
+      mode: "degraded",
+      provider: { configured: true, running: true },
+      scorer: { configured: true, ready: false },
+    });
 
     ready = true;
     expect(await runtime.scorerReady()).toBe(true);

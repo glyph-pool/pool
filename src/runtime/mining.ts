@@ -288,6 +288,9 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     start: () => {
       stopped = false;
       provider.start();
+      // Establish the public scorer state at boot instead of waiting for the
+      // first job-issue probe; jobs still re-check the cached readiness gate.
+      void scorerReady();
       updateMiningRuntimeStatus({
         mode: "active",
         reasons: [],
