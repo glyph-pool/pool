@@ -1,9 +1,10 @@
-import { count, isNull, max } from "drizzle-orm";
+import { count, inArray, isNull, max } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { afterAll, describe, expect, it } from "vitest";
 import { app } from "../../src/app.ts";
 import { closeDatabase, db } from "../../src/db/client.ts";
 import { miners } from "../../src/db/schema.ts";
+import { providerAssignments } from "../../src/jobs/schema.ts";
 import { jobs } from "../../src/mining/schema.ts";
 import { rigs } from "../../src/rigs/schema.ts";
 import { cleanupLedgerData, seedShare } from "../ledger/support.ts";
@@ -13,6 +14,7 @@ const userIds: string[] = [];
 const epochs: number[] = [];
 
 afterAll(async () => {
+  await db.delete(providerAssignments).where(inArray(providerAssignments.epoch, epochs));
   await cleanupLedgerData({ userIds, epochs });
   await closeDatabase();
 });
@@ -26,12 +28,24 @@ describe("public stats", () => {
     const userId = `public-stats-${uuidv7()}`;
     userIds.push(userId);
     epochs.push(epoch);
+    const identity = `PUBLIC${uuidv7().replaceAll("-", "").slice(0, 20)}`;
     await seedShare({
       userId,
-      identity: `PUBLIC${uuidv7().replaceAll("-", "").slice(0, 20)}`,
+      identity,
       epoch,
       score: 5,
       verdictStatus: "accepted",
+    });
+    await db.insert(providerAssignments).values({
+      identity,
+      epoch,
+      live: true,
+      qualified: true,
+      shouldMineFor: true,
+      node: "frankfurt-1",
+      priority: 0,
+      effectiveBcScore: 100,
+      updatedAt: new Date(),
     });
 
     const response = await app.request(`${BASE_URL}/v1/public/stats`);

@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, exists, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
@@ -33,7 +33,7 @@ import {
   deterministicIdentityOrder,
   PostgresAssignmentLeaseStore,
 } from "./leases.ts";
-import { providerJobIdentities, providerParentStates } from "./schema.ts";
+import { providerAssignments, providerJobIdentities, providerParentStates } from "./schema.ts";
 import {
   providerHashBytes,
   type StoredGlyphTaskArtifact,
@@ -448,6 +448,8 @@ export class ProviderJobSource implements JobSource {
       return left.identity.localeCompare(right.identity);
     });
 
+    await this.#persistAssignments(context.epoch, assignments.seeds ?? [], now);
+
     let taskData: AntTaskData | null = null;
     if (phaseOf(context) === "mining" && anchor.status === "ok") {
       const anchorTick = anchor.tick;
@@ -493,6 +495,59 @@ export class ProviderJobSource implements JobSource {
     }
 
     return { context, assignments, anchor, taskData, seeds, fetchedAt: now, stale: false };
+  }
+
+  async #persistAssignments(
+    epoch: number,
+    seeds: NonNullable<Assignments["seeds"]>,
+    now: number,
+  ): Promise<void> {
+    const rows = seeds
+      .filter((seed) => seed.identity.length === 60)
+      .map((seed) => ({
+        identity: seed.identity,
+        epoch,
+        live: seed.live,
+        qualified: seed.qualified,
+        shouldMineFor: seed.shouldMineFor,
+        node: seed.node,
+        priority: seed.priority,
+        effectiveBcScore: seed.effectiveBcScore,
+        updatedAt: new Date(now),
+      }));
+    try {
+      if (rows.length > 0) {
+        await this.#database
+          .insert(providerAssignments)
+          .values(rows)
+          .onConflictDoUpdate({
+            target: [providerAssignments.identity, providerAssignments.epoch],
+            set: {
+              live: sql`excluded.live`,
+              qualified: sql`excluded.qualified`,
+              shouldMineFor: sql`excluded.should_mine_for`,
+              node: sql`excluded.node`,
+              priority: sql`excluded.priority`,
+              effectiveBcScore: sql`excluded.effective_bc_score`,
+              updatedAt: sql`excluded.updated_at`,
+            },
+          });
+      }
+      const identities = rows.map((row) => row.identity);
+      await this.#database
+        .delete(providerAssignments)
+        .where(
+          identities.length === 0
+            ? eq(providerAssignments.epoch, epoch)
+            : and(
+                eq(providerAssignments.epoch, epoch),
+                notInArray(providerAssignments.identity, identities),
+              ),
+        );
+    } catch {
+      // Provider truth still drives jobs when the dashboard snapshot cannot be
+      // written; the next refresh retries it.
+    }
   }
 
   #assertEpochFingerprint(context: AntContext): void {

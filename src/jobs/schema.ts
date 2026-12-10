@@ -1,5 +1,6 @@
 import {
   bigint,
+  boolean,
   customType,
   index,
   integer,
@@ -125,6 +126,33 @@ export const providerSubmissions = pgTable(
   ],
 );
 
+/**
+ * Provider assignment snapshot for the current epoch.
+ *
+ * The provider owns identity qualification and assignment counts. Persisting
+ * the snapshot lets the dashboard report provider truth instead of deriving
+ * "qualified" from this pool's accepted shares.
+ */
+export const providerAssignments = pgTable(
+  "provider_assignments",
+  {
+    identity: text("identity").notNull(),
+    epoch: integer("epoch").notNull(),
+    live: boolean("live").notNull(),
+    qualified: boolean("qualified").notNull(),
+    shouldMineFor: boolean("should_mine_for").notNull(),
+    node: text("node"),
+    priority: integer("priority").notNull(),
+    effectiveBcScore: bigint("effective_bc_score", { mode: "number" }).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.identity, table.epoch] }),
+    index("provider_assignments_epoch_qualified_idx").on(table.epoch, table.qualified),
+  ],
+);
+
+export type ProviderAssignmentRow = typeof providerAssignments.$inferSelect;
 export type ProviderIdentityLeaseRow = typeof providerIdentityLeases.$inferSelect;
 export type ProviderJobIdentityRow = typeof providerJobIdentities.$inferSelect;
 export type ProviderSubmissionRow = typeof providerSubmissions.$inferSelect;

@@ -33,11 +33,13 @@ export {
   startProviderRuntime,
 } from "./runtime.ts";
 export {
+  type ProviderAssignmentRow,
   type ProviderEventCursorRow,
   type ProviderIdentityLeaseRow,
   type ProviderJobIdentityRow,
   type ProviderParentStateRow,
   type ProviderSubmissionRow,
+  providerAssignments,
   providerEventCursors,
   providerIdentityLeases,
   providerJobIdentities,

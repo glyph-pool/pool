@@ -71,6 +71,13 @@
       "when": 1796909649028,
       "tag": "0009_drop_unused_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796912878863,
+      "tag": "0010_lonely_callisto",
+      "breakpoints": true
     }
   ]
 }

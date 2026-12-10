@@ -10,6 +10,9 @@ export type AdminMiningIdentity = {
   qualified: number;
   minScore: string | null;
   maxScore: string | null;
+  providerQualified: boolean;
+  live: boolean;
+  node: string | null;
 };
 
 export type AdminMiningCandidate = {
@@ -58,6 +61,9 @@ type IdentityRow = {
   qualified: number;
   min_score: string | null;
   max_score: string | null;
+  provider_qualified: boolean;
+  live: boolean;
+  node: string | null;
 };
 
 type CandidateRow = {
@@ -112,28 +118,13 @@ async function resolveEpoch(requestedEpoch: number | null): Promise<number> {
  * that list under-reports a busy epoch.
  */
 async function countQualifiedIdentities(epoch: number): Promise<number> {
-  // Two semijoins instead of a fan-out join over every share and submission of
-  // the epoch: the count only needs to know whether an identity qualifies. On a
-  // 20k-share epoch this cuts the aggregate from ~26ms to ~2ms.
   const rows = await sql<CountRow[]>`
-    select
-      count(distinct pji.identity)::int as qualified_identities
-    from provider_job_identities pji
-    join jobs j on j.id = pji.job_id
-    where j.epoch = ${epoch}
-      and (
-        exists (
-          select 1 from shares s
-          where s.job_id = pji.job_id and s.status = 'accepted'
-        )
-        or exists (
-          select 1
-          from shares s
-          join provider_submissions ps on ps.share_id = s.id
-          where s.job_id = pji.job_id
-            and ps.state in ('accepted', 'accepted_uncommitted')
-        )
-      )
+    select count(*)::int as qualified_identities
+    from provider_assignments
+    where epoch = ${epoch}
+      and qualified = true
+      and live = true
+      and should_mine_for = true
   `;
   return Number(rows[0]?.qualified_identities ?? 0);
 }
@@ -146,7 +137,7 @@ export async function readMiningMetrics(
   const [progressRows, qualifiedIdentities] = await Promise.all([
     sql<ProgressRow[]>`
       select
-        count(distinct j.id)::int as jobs,
+        count(distinct j.id) filter (where j.cancelled_at is null)::int as jobs,
         count(s.id)::int as shares,
         count(s.id) filter (where s.status = 'accepted')::int as accepted,
         count(s.id) filter (where s.status in ('pending', 'received', 'submitting'))::int as pending,
@@ -181,8 +172,8 @@ export async function readAdminMiningOverview(
   const [identityRows, candidateRows, scoreRows, mining] = await Promise.all([
     sql<IdentityRow[]>`
       select
-        pji.identity,
-        pji.epoch,
+        pa.identity,
+        pa.epoch,
         min(pji.rig_id) as rig_id,
         min(pji.user_id) as user_id,
         count(distinct pji.job_id)::int as jobs,
@@ -192,14 +183,19 @@ export async function readAdminMiningOverview(
              or ps.state in ('accepted', 'accepted_uncommitted')
         )::int as qualified,
         min(s.score)::text as min_score,
-        max(s.score)::text as max_score
-      from provider_job_identities pji
-      join jobs j on j.id = pji.job_id
+        max(s.score)::text as max_score,
+        pa.qualified as provider_qualified,
+        pa.live,
+        pa.node
+      from provider_assignments pa
+      left join provider_job_identities pji
+        on pji.identity = pa.identity and pji.epoch = pa.epoch
+      left join jobs j on j.id = pji.job_id and j.epoch = pa.epoch
       left join shares s on s.job_id = pji.job_id
       left join provider_submissions ps on ps.share_id = s.id
-      where j.epoch = ${epoch}
-      group by pji.identity, pji.epoch
-      order by qualified desc, shares desc, pji.identity
+      where pa.epoch = ${epoch}
+      group by pa.identity, pa.epoch, pa.qualified, pa.live, pa.node
+      order by provider_qualified desc, shares desc, pa.identity
       limit 200
     `,
     sql<CandidateRow[]>`
@@ -244,6 +240,9 @@ export async function readAdminMiningOverview(
     qualified: Number(row.qualified),
     minScore: row.min_score,
     maxScore: row.max_score,
+    providerQualified: Boolean(row.provider_qualified),
+    live: Boolean(row.live),
+    node: row.node,
   }));
 
   const candidates = candidateRows.map((row) => ({

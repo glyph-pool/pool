@@ -2,7 +2,7 @@ import { inArray } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { closeDatabase, db } from "../../src/db/client.ts";
-import { providerJobIdentities } from "../../src/jobs/schema.ts";
+import { providerAssignments, providerJobIdentities } from "../../src/jobs/schema.ts";
 import { readAdminMiningOverview, readMiningMetrics } from "../../src/mining/admin.ts";
 import { jobs, shares } from "../../src/mining/schema.ts";
 import { seedShare, uniqueEpochBase } from "../ledger/support.ts";
@@ -34,9 +34,34 @@ beforeAll(async () => {
     score: 15,
     verdictStatus: "pending",
   });
+  await db.insert(providerAssignments).values([
+    {
+      identity: identities.accepted,
+      epoch,
+      live: true,
+      qualified: true,
+      shouldMineFor: true,
+      node: "frankfurt-1",
+      priority: 0,
+      effectiveBcScore: 100,
+      updatedAt: new Date(),
+    },
+    {
+      identity: identities.pending,
+      epoch,
+      live: true,
+      qualified: false,
+      shouldMineFor: true,
+      node: "frankfurt-2",
+      priority: 1,
+      effectiveBcScore: 200,
+      updatedAt: new Date(),
+    },
+  ]);
 });
 
 afterAll(async () => {
+  await db.delete(providerAssignments).where(inArray(providerAssignments.identity, [identities.accepted, identities.pending]));
   await db.delete(providerJobIdentities).where(inArray(providerJobIdentities.userId, userIds));
   await db.delete(shares).where(inArray(shares.userId, userIds));
   await db.delete(jobs).where(inArray(jobs.userId, userIds));
