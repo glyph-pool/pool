@@ -14,7 +14,10 @@ function isWebSocketUpgrade(request: Request): boolean {
 export function createServerFetch(
   httpFetch: HttpFetch,
   gateway: MiningGateway,
-): (request: Request, server: Server<GppSocketData>) => Response | Promise<Response> | undefined {
+): (
+  request: Request,
+  server: Server<GppSocketData>,
+) => Response | Promise<Response | undefined> | undefined {
   return (request, server) => {
     const url = new URL(request.url);
     if (isMiningPath(url.pathname) && isWebSocketUpgrade(request)) {

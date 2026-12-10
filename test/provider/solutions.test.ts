@@ -84,7 +84,7 @@ afterEach(async () => {
 });
 
 describe("solution submission", () => {
-  it("retries the same payload with the same dedup idempotency key", async () => {
+  it("retries the same payload with the same idempotency key", async () => {
     let calls = 0;
     const mock = await server((request, response) => {
       expect(request.path).toBe("/v1/ant/solutions");
@@ -97,14 +97,16 @@ describe("solution submission", () => {
     });
     const provider = client(mock.baseUrl, 2);
 
-    const result = await provider.submitSolution(submission, { dedupId: "share-0192ab" });
+    const result = await provider.submitSolution(submission, {
+      idempotencyKey: "ant-0192ab",
+    });
 
     expect(result).toEqual(verdict);
     expect(mock.requests).toHaveLength(2);
     const first = requestAt(mock.requests, 0);
     const second = requestAt(mock.requests, 1);
-    expect(header(first, "idempotency-key")).toBe("share-0192ab");
-    expect(header(second, "idempotency-key")).toBe("share-0192ab");
+    expect(header(first, "idempotency-key")).toBe("ant-0192ab");
+    expect(header(second, "idempotency-key")).toBe("ant-0192ab");
     expect(header(first, "authorization")).toBe(`Bearer ${TOKEN}`);
     expect(header(first, "content-type")).toBe("application/json");
     const firstBody = jsonBody<AntSubmit>(first);
@@ -115,18 +117,18 @@ describe("solution submission", () => {
     expect(first.body).toBe(second.body);
   });
 
-  it("keeps the payload stable when the dedup id is reused", async () => {
+  it("keeps the payload and key stable when the same submission is retried", async () => {
     const mock = await server((_request, response) => {
       sendJson(response, 200, verdict);
     });
     const provider = client(mock.baseUrl);
 
-    await provider.submitSolution(submission, { dedupId: "share-0192ab" });
-    await provider.submitSolution(submission, { dedupId: "share-0192ab" });
+    await provider.submitSolution(submission, { idempotencyKey: "ant-0192ab" });
+    await provider.submitSolution(submission, { idempotencyKey: "ant-0192ab" });
 
     expect(mock.requests).toHaveLength(2);
-    expect(header(requestAt(mock.requests, 0), "idempotency-key")).toBe("share-0192ab");
-    expect(header(requestAt(mock.requests, 1), "idempotency-key")).toBe("share-0192ab");
+    expect(header(requestAt(mock.requests, 0), "idempotency-key")).toBe("ant-0192ab");
+    expect(header(requestAt(mock.requests, 1), "idempotency-key")).toBe("ant-0192ab");
     expect(requestAt(mock.requests, 0).body).toBe(requestAt(mock.requests, 1).body);
   });
 
@@ -206,15 +208,58 @@ describe("solution lookup", () => {
     expect(solution.onchain?.tick).toBe(93_225_931);
   });
 
-  it("rejects invalid dedup IDs locally", async () => {
+  it("rejects invalid or unusable idempotency keys locally", async () => {
     const mock = await server((_request, response) => {
       sendProblem(response, 500, "must not be called");
     });
     const provider = client(mock.baseUrl);
 
-    await expect(provider.lookupSolutions(["not-a-dedup-id"])).rejects.toBeInstanceOf(
+    await expect(
+      provider.submitSolution(submission, { idempotencyKey: " " }),
+    ).rejects.toBeInstanceOf(ProviderValidation);
+    await expect(
+      provider.submitSolution(submission, { idempotencyKey: "key\r\nx-injected: 1" }),
+    ).rejects.toBeInstanceOf(ProviderValidation);
+    await expect(
+      provider.submitSolution(submission, { idempotencyKey: "k".repeat(257) }),
+    ).rejects.toBeInstanceOf(ProviderValidation);
+    expect(mock.requests).toHaveLength(0);
+  });
+
+  it("rejects empty or oversized dedup IDs locally", async () => {
+    const mock = await server((_request, response) => {
+      sendProblem(response, 500, "must not be called");
+    });
+    const provider = client(mock.baseUrl);
+
+    await expect(provider.lookupSolutions([""])).rejects.toBeInstanceOf(ProviderValidation);
+    await expect(provider.lookupSolutions([])).rejects.toBeInstanceOf(ProviderValidation);
+    await expect(provider.lookupSolutions(["a".repeat(129)])).rejects.toBeInstanceOf(
       ProviderValidation,
     );
+    await expect(provider.getSolution("")).rejects.toBeInstanceOf(ProviderValidation);
     expect(mock.requests).toHaveLength(0);
+  });
+
+  it("accepts an opaque provider dedup reference for lookup and detail", async () => {
+    const providerReference = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const opaqueReceipt: SolutionReceipt = { ...receipt, dedupId: providerReference };
+    const mock = await server((request, response) => {
+      if (request.method === "POST") {
+        const body = jsonBody<{ dedupIds: string[] }>(request);
+        expect(body.dedupIds).toEqual([providerReference]);
+        sendJson(response, 200, { count: 1, solutions: [opaqueReceipt] });
+        return;
+      }
+      expect(request.path).toBe(`/v1/ant/solutions/${providerReference}`);
+      sendJson(response, 200, opaqueReceipt);
+    });
+    const provider = client(mock.baseUrl);
+
+    const lookup = await provider.lookupSolutions([providerReference]);
+    expect(lookup.solutions?.[0]?.dedupId).toBe(providerReference);
+
+    const detail = await provider.getSolution(providerReference);
+    expect(detail.dedupId).toBe(providerReference);
   });
 });

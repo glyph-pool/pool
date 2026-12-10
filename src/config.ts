@@ -18,6 +18,10 @@ const optionalUrl = optionalValue.pipe(z.url().optional());
 const publicApiOrigin = optionalValue.pipe(z.url().optional()).transform((value, ctx) => {
   if (!value) return undefined;
   const url = new URL(value);
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    ctx.addIssue({ code: "custom", message: "must use http or https" });
+    return z.NEVER;
+  }
   if (
     url.pathname !== "/" ||
     url.search.length > 0 ||
@@ -78,6 +82,8 @@ const envSchema = z.object({
   TURNSTILE_SECRET_KEY: optionalValue,
   TURNSTILE_SITE_KEY: optionalValue,
   TURNSTILE_OPT_OUT: booleanFlag,
+  /** Bearer token for the internal `/metrics` scrape endpoint; empty disables it. */
+  METRICS_TOKEN: optionalValue,
   TRUSTED_PROXY_CIDRS: commaSeparated,
   PROVIDER_BASE_URL: optionalUrl,
   PROVIDER_API_TOKEN: optionalValue,
@@ -87,6 +93,8 @@ const envSchema = z.object({
   SCORER_TIMEOUT_MS: positiveInteger(20_000),
   SCORER_READY_TIMEOUT_MS: positiveInteger(2_000),
   SCORER_READY_CACHE_MS: nonNegativeInteger(5_000),
+  /** Optional read-only Glyph API origin; empty disables network data. */
+  GLYPH_API_URL: publicApiOrigin,
   /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
   MINING_UNCOMMITTED_TIMEOUT_MS: nonNegativeInteger(3_600_000),
   ADMIN_USER_IDS: adminUserIds,
@@ -171,6 +179,32 @@ export function parseEnv(source: NodeJS.ProcessEnv): Env {
       new URL(env.PUBLIC_API_BASE_URL).host === new URL(env.PROVIDER_BASE_URL).host
     ) {
       problems.push("PUBLIC_API_BASE_URL must not point at the provider host");
+    }
+
+    if (env.PROVIDER_BASE_URL) {
+      let providerUrl: URL | null = null;
+      try {
+        providerUrl = new URL(env.PROVIDER_BASE_URL);
+      } catch {
+        problems.push("PROVIDER_BASE_URL must be a valid URL");
+      }
+      if (providerUrl) {
+        if (providerUrl.protocol !== "https:") {
+          problems.push("PROVIDER_BASE_URL must use https in production");
+        }
+        if (providerUrl.username || providerUrl.password) {
+          problems.push("PROVIDER_BASE_URL must not contain credentials");
+        }
+        const host = providerUrl.hostname.toLowerCase();
+        if (
+          host === "provider.example" ||
+          host.endsWith(".example") ||
+          host.endsWith(".invalid") ||
+          host.endsWith(".test")
+        ) {
+          problems.push("PROVIDER_BASE_URL must not use a placeholder host");
+        }
+      }
     }
 
     if (!env.REDIS_URL) {

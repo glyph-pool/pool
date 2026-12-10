@@ -1,4 +1,9 @@
 export {
+  HANDSHAKE_IP_RULE,
+  HANDSHAKE_USER_RULE,
+  type HandshakeAdmission,
+} from "./admission.ts";
+export {
   ArtifactIntegrityError,
   PostgresTaskArtifactStore,
   registerMiningRoutes,
@@ -10,11 +15,14 @@ export {
 export {
   createDefaultMiningGateway,
   createMiningGateway,
+  type GatewayRigIdentity,
   type GppSocketData,
   type HeartbeatConfig,
   isMiningPath,
   type MiningGateway,
   type MiningGatewayOptions,
+  type MiningGatewayStats,
+  type SessionBudgetOptions,
 } from "./gateway.ts";
 export {
   assertServableJob,
@@ -28,5 +36,12 @@ export {
   ratingBeatsParent,
   shareCreditWeight,
 } from "./job.ts";
+export {
+  MAX_RESUME_TOKENS,
+  type ResumeBinding,
+  type ResumeClientBinding,
+  type ResumeRecord,
+  ResumeTokenStore,
+} from "./resume.ts";
 export { type MiningStore, miningStore, PostgresMiningStore } from "./store.ts";
 export * from "./types.ts";

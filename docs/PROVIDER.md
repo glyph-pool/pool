@@ -10,16 +10,18 @@ anywhere in this repository.
 
 ## 1. Configuration
 
-The composition root supplies these values; `src/provider` never reads `process.env`.
+The composition root supplies these values; `src/provider` never reads `process.env`. `src/config.ts`
+reads only the first two:
 
 | Variable | Purpose |
 | --- | --- |
 | `PROVIDER_BASE_URL` | Provider origin, placeholder `https://provider.example` |
 | `PROVIDER_API_TOKEN` | Bearer token, injected from the secret store |
-| `PROVIDER_TENANT_ID` | Tenant binding when the provider requires an explicit value; otherwise the credential is already tenant-scoped |
-| `PROVIDER_REQUEST_TIMEOUT_MS` | Total request timeout, default 10 s |
-| `PROVIDER_ASSIGNMENT_POLL_MS` | Assignment poll interval, default 30 000 ms |
-| `PROVIDER_SSE_RETRY_MS` | SSE reconnect base delay, default 2 000 ms |
+
+`PROVIDER_TENANT_ID`, `PROVIDER_REQUEST_TIMEOUT_MS`, `PROVIDER_ASSIGNMENT_POLL_MS` and
+`PROVIDER_SSE_RETRY_MS` appear in `.env.example`/Compose but are **not read** by the current
+composition root. It uses the provider client defaults below, and the job source refreshes
+snapshots at most every 5 s with a 30 s stale grace. Tenant isolation is per credential.
 
 Client options are explicit and testable:
 
@@ -158,11 +160,12 @@ fixtures of these bodies and a local mock server; they never write to the provid
 
 ## 6. SSE contract
 
-`antEvents({ signal, lastEventId, retryMs, onPhase, onAnchor, onUnknownEvent, onError, onResync })`:
+`antEvents({ signal, lastEventId, retryMs, onConnect, onPhase, onAnchor, onUnknownEvent, onError, onResync })`:
 
 - Sends `Accept: text/event-stream` and the stored cursor as `Last-Event-ID`.
 - Parses `id`, `event`, `data` and `retry` fields, including multi-line data and comment heartbeats.
-- On connect the provider emits one `phase` event and the newest `anchor` event, then pushes changes.
+- On connect the provider emits one `phase` event and the newest `anchor` event, then pushes changes;
+  `onConnect` fires once per accepted stream response, before any event.
 - `phase` data is validated as the context phase object; `anchor` data is `{epoch, tick, digest}`.
 - Handlers are awaited. `lastEventId` advances only after the handler returns, so the caller can
   persist the cursor after applying the event.
@@ -175,6 +178,11 @@ fixtures of these bodies and a local mock server; they never write to the provid
   with `ProviderAuthError`.
 - Aborting the signal ends `antEvents` without throwing; an in-flight stream and its reader are
   cancelled.
+
+The pool process runs one feed (`src/jobs/provider-events.ts`). It writes the cursor to
+`provider_event_cursors` after subscribers applied an event, clears it on resync, and notifies the
+job source and GPP gateway. Subscribers are bounded and awaited in order; a feed failure never stops
+the poll path.
 
 Missed events never stall epoch close: the closer performs a final context and tree read before
 freezing.
@@ -202,19 +210,24 @@ if (result.notModified) {
 
 ## 8. Idempotency and deduplication
 
-- Each share gets a durable client share/dedup ID at intake. Pass it to the client:
+- The submission request carries a deterministic `Idempotency-Key` derived from the immutable submit
+  payload (epoch, identity, parent tick/index, anchor tick, claimed score, and the full 32-byte
+  solution hex). It is not the GPP/1 `shareId`.
 
 ```ts
-await provider.submitSolution(solution, { dedupId: share.dedupId });
+await provider.submitSolution(solution, { idempotencyKey: submissionKey });
 ```
 
-- The same value becomes the `Idempotency-Key` on every attempt, and the serialized body is identical
-  across retries. Without an explicit ID the client derives a deterministic key from canonical JSON.
-- A changed payload with the same key is a caller bug and must be rejected locally by database
-  uniqueness: `(miner_id, client_share_id)` on shares, and `provider_dedup_id` unique across shares.
+- The same key is sent on every attempt, and the serialized body is identical across retries. The
+  provider returns its own `dedupId`, which the pool stores as the receipt reference for
+  `lookupSolutions`/`getSolution`.
+- A changed payload with the same key is a caller bug and must be rejected locally by durable
+  uniqueness: `(miner_id, client_share_id)` on shares, and
+  `(provider_submissions.solution_hash)` plus `(provider_submissions.idempotency_key)` on the
+  submission journal.
 - Before retrying an ambiguous submission (timeout, reset, 502), call `lookupSolutions` (or
-  `getSolution`) for the same dedup ID. If the provider has the solution, adopt its state; do not
-  resubmit with a new ID.
+  `getSolution`) with the returned `dedupId`. If the provider has the solution, adopt its state; do
+  not resubmit with a new key.
 - Alerts, claims, releases and attestations also carry deterministic idempotency keys. Lookups are
   safe to repeat.
 

@@ -286,3 +286,80 @@ describe("admin overview", () => {
     expect(serialized).not.toContain("provider_api_token");
   });
 });
+
+describe("admin mining overview", () => {
+  it("requires a session", async () => {
+    const response = await app.request(`${BASE_URL}/v1/admin/mining/overview`);
+    expect(response.status).toBe(401);
+    expect(((await response.json()) as { code: string }).code).toBe("auth_required");
+  });
+
+  it("rejects a non-admin session with 403", async () => {
+    const cookie = await createUserWithSession();
+    const response = await app.request(`${BASE_URL}/v1/admin/mining/overview`, {
+      headers: { Cookie: cookie },
+    });
+
+    expect(response.status).toBe(403);
+    expect(((await response.json()) as { code: string }).code).toBe("forbidden");
+  });
+
+  it("rejects a malformed epoch query", async () => {
+    const cookie = cookieHeader(await signIn(adminUsername));
+    for (const value of ["-1", "abc", "1.5", "1000000001"]) {
+      const response = await app.request(`${BASE_URL}/v1/admin/mining/overview?epoch=${value}`, {
+        headers: { Cookie: cookie },
+      });
+
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { code: string };
+      expect(body.code).toBe("validation_failed");
+    }
+  });
+
+  it("returns the shape the operations workspace parses", async () => {
+    const cookie = cookieHeader(await signIn(adminUsername));
+    const response = await app.request(`${BASE_URL}/v1/admin/mining/overview`, {
+      headers: { Cookie: cookie },
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const body = (await response.json()) as {
+      epoch: number;
+      identities: unknown[];
+      candidates: unknown[];
+      progress: Record<string, number>;
+      scores: Record<string, unknown>;
+      generatedAt: string;
+    };
+
+    expect(Object.keys(body).sort()).toEqual([
+      "candidates",
+      "epoch",
+      "generatedAt",
+      "identities",
+      "progress",
+      "scores",
+    ]);
+    expect(Number.isInteger(body.epoch)).toBe(true);
+    expect(body.epoch).toBeGreaterThanOrEqual(0);
+    expect(Array.isArray(body.identities)).toBe(true);
+    expect(Array.isArray(body.candidates)).toBe(true);
+    expect(Object.keys(body.progress).sort()).toEqual([
+      "accepted",
+      "blocked",
+      "jobs",
+      "pending",
+      "qualifiedIdentities",
+      "rejected",
+      "shares",
+    ]);
+    for (const value of Object.values(body.progress)) {
+      expect(Number.isInteger(value)).toBe(true);
+      expect(value).toBeGreaterThanOrEqual(0);
+    }
+    expect(Object.keys(body.scores).sort()).toEqual(["average", "max", "min"]);
+    expect(Number.isNaN(Date.parse(body.generatedAt))).toBe(false);
+  });
+});

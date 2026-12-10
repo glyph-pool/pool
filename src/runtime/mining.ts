@@ -19,7 +19,7 @@ import {
 } from "../mining/index.ts";
 import type { RigIdentity } from "../rigs/index.ts";
 import { createHttpShareScorer, ScorerHttpClient } from "../scoring/index.ts";
-import { updateMiningRuntimeStatus } from "./status.ts";
+import { setMiningObservabilitySource, updateMiningRuntimeStatus } from "./status.ts";
 
 function log(event: string, fields: Record<string, unknown>): void {
   console.log(JSON.stringify({ level: "info", event, ...fields }));
@@ -181,6 +181,10 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       now: clock,
       ...(dependencies.authenticate ? { authenticate: dependencies.authenticate } : {}),
     });
+    setMiningObservabilitySource(() => ({
+      providerStateFetchedAt: null,
+      gateway: gateway.stats(),
+    }));
     return {
       gateway,
       provider: null,
@@ -238,6 +242,21 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     onSubmissionError: ({ shareId, message }) => {
       logError("provider_submission_failed", { shareId, message });
     },
+    onEventFeedStatus: (feed) => {
+      if (stopped) return;
+      updateMiningRuntimeStatus({
+        provider: {
+          feed: {
+            state: feed.state,
+            events: feed.events,
+            reconnects: feed.reconnects,
+            resyncs: feed.resyncs,
+            lastEventAt: feed.lastEventAt,
+            lastErrorCode: feed.lastErrorCode,
+          },
+        },
+      });
+    },
   });
 
   const gateway = createMiningGateway({
@@ -253,6 +272,15 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     ...(dependencies.authenticate ? { authenticate: dependencies.authenticate } : {}),
   });
 
+  // SSE phase/anchor changes push the refreshed snapshot to live sessions at
+  // once instead of waiting for the next refresh timer. The feed keeps at most
+  // a handful of subscribers and awaits each, so a slow push is backpressure.
+  provider.events?.subscribe(() => gateway.refreshSessions());
+  setMiningObservabilitySource(() => ({
+    providerStateFetchedAt: provider.jobSource.lastFetchedAt(),
+    gateway: gateway.stats(),
+  }));
+
   return {
     gateway,
     provider,
@@ -266,16 +294,32 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
         provider: { configured: true, running: true },
         scorer: { configured: true },
       });
-      log("mining_runtime_active", { publicApiBaseUrl, providerBaseUrl });
+      // GPP/1 §12 forbids provider hostnames in logs; report only that the
+      // server-side provider client is configured.
+      log("mining_runtime_active", { publicApiBaseUrl, providerConfigured: true });
     },
     stop: () => {
       stopped = true;
+      const feed = provider.events?.status();
       provider.stop();
       gateway.closeAll();
+      setMiningObservabilitySource(null);
       updateMiningRuntimeStatus({
         mode: "stopped",
         reasons: ["runtime_stopped"],
-        provider: { running: false },
+        provider: {
+          running: false,
+          feed: feed
+            ? {
+                state: "stopped",
+                events: feed.events,
+                reconnects: feed.reconnects,
+                resyncs: feed.resyncs,
+                lastEventAt: feed.lastEventAt,
+                lastErrorCode: feed.lastErrorCode,
+              }
+            : null,
+        },
       });
     },
   };

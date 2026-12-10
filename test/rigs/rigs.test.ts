@@ -6,6 +6,8 @@ import { z } from "zod";
 import { app } from "../../src/app.ts";
 import { env } from "../../src/config.ts";
 import { closeDatabase, db } from "../../src/db/client.ts";
+import { user } from "../../src/db/schema.ts";
+import { setMode } from "../../src/ledger/service.ts";
 import { authenticateRigToken } from "../../src/rigs/auth.ts";
 import { consumeRateLimit } from "../../src/rigs/rate-limit.ts";
 import { rigRateLimits, rigs } from "../../src/rigs/schema.ts";
@@ -21,6 +23,7 @@ const rigSchema = z.object({
   lastSeenAt: z.string().nullable(),
   revokedAt: z.string().nullable(),
   rotatedAt: z.string().nullable(),
+  mode: z.enum(["solo", "pplns"]).optional(),
 });
 const createdRigSchema = z.object({ rig: rigSchema, token: z.string() });
 const rigListSchema = z.object({ rigs: z.array(rigSchema) });
@@ -159,6 +162,25 @@ describe("rig credentials", () => {
     expect(JSON.stringify(listBody)).not.toContain(row.tokenHash);
     expect(listBody.rigs[0]).not.toHaveProperty("token");
     expect(listBody.rigs[0]).not.toHaveProperty("tokenHash");
+    expect(listBody.rigs[0]?.mode).toBe("pplns");
+  });
+
+  it("lists each rig's effective accounting mode", async () => {
+    const session = await createUserWithSession();
+    const first = await createRig(session, "mode-first");
+    const second = await createRig(session, "mode-second");
+    const owner: Parameters<typeof setMode>[1] = { type: "user", id: session.userId };
+
+    await setMode({ subjectType: "user", subjectId: session.userId, mode: "solo" }, owner);
+    await setMode({ subjectType: "rig", subjectId: first.body.rig.id, mode: "pplns" }, owner);
+
+    const response = await appRequest("/v1/rigs", authed(session));
+    expect(response.status).toBe(200);
+    const list = rigListSchema.parse(await response.json()).rigs;
+    const byId = new Map(list.map((rig) => [rig.id, rig]));
+
+    expect(byId.get(first.body.rig.id)?.mode).toBe("pplns");
+    expect(byId.get(second.body.rig.id)?.mode).toBe("solo");
   });
 
   it("renames an owned rig without leaking the credential", async () => {
@@ -219,6 +241,15 @@ describe("miner token verification", () => {
 
     const rows = await db.select().from(rigs).where(eq(rigs.id, body.rig.id));
     expect(rows[0]?.lastSeenAt).toBeInstanceOf(Date);
+  });
+
+  it("rejects a rig whose owner is banned", async () => {
+    const session = await createUserWithSession();
+    const { body } = await createRig(session);
+
+    await db.update(user).set({ banned: true }).where(eq(user.id, session.userId));
+
+    expect(await authenticateRigToken(body.token)).toBeNull();
   });
 
   it("rejects malformed, unknown, revoked, and rotated tokens", async () => {

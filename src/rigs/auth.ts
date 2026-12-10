@@ -1,5 +1,6 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, notExists } from "drizzle-orm";
 import { db } from "../db/client.ts";
+import { user } from "../db/schema.ts";
 import { rigs } from "./schema.ts";
 import { hashRigToken, isRigTokenShape, rigTokenHashesEqual } from "./token.ts";
 
@@ -29,13 +30,20 @@ export async function authenticateRigToken(token: string): Promise<RigIdentity |
       userId: rigs.userId,
       tokenHash: rigs.tokenHash,
       revokedAt: rigs.revokedAt,
+      banned: user.banned,
     })
     .from(rigs)
+    .innerJoin(user, eq(user.id, rigs.userId))
     .where(eq(rigs.tokenHash, hash))
     .limit(1);
 
   const row = rows[0];
-  if (!row || !rigTokenHashesEqual(row.tokenHash, hash) || row.revokedAt !== null) {
+  if (
+    !row ||
+    !rigTokenHashesEqual(row.tokenHash, hash) ||
+    row.revokedAt !== null ||
+    row.banned === true
+  ) {
     return null;
   }
 
@@ -44,7 +52,18 @@ export async function authenticateRigToken(token: string): Promise<RigIdentity |
   const updated = await db
     .update(rigs)
     .set({ lastSeenAt: new Date() })
-    .where(and(eq(rigs.id, row.id), isNull(rigs.revokedAt)))
+    .where(
+      and(
+        eq(rigs.id, row.id),
+        isNull(rigs.revokedAt),
+        notExists(
+          db
+            .select({ id: user.id })
+            .from(user)
+            .where(and(eq(user.id, row.userId), eq(user.banned, true))),
+        ),
+      ),
+    )
     .returning({ id: rigs.id });
 
   if (updated.length === 0) {

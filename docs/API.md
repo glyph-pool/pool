@@ -1,9 +1,13 @@
 # HTTP and WebSocket API
 
-Status: partially implemented. Live in the local auth slice: `GET /healthz`,
-`GET /v1/public/status`, `POST|GET /api/auth/*`, `GET /v1/me`, `GET /v1/me/overview` and
-`GET /v1/admin/overview`. Everything else in this document describes later slices and is not
-routed yet.
+Status: implemented for the current single-instance runtime. Live routes: `GET /healthz`,
+`GET /readyz`, `GET /metrics` (internal, bearer-token), `GET /v1/public/status`, `GET /v1/public/stats`, `GET /openapi.json`, `POST|GET /api/auth/*`,
+`GET /v1/me`, `GET /v1/me/overview`, `GET /v1/admin/overview`, `GET /v1/admin/mining/overview`, the
+`/v1/rigs*` rig routes, the `/v1/rig/ledger/*` rig-token routes, the `/v1/me/ledger*`, `/v1/me/payout*`
+and `/v1/me/accounting-mode` accounting routes, the `/v1/admin/accounting*`,
+`/v1/admin/payout*` and `/v1/admin/payout-destinations/*` admin routes,
+`GET|HEAD /v1/tasks/:sha256`, and the `/gpp/v1` (alias `/v1/ws`) WebSocket. Rows below
+marked **target** are contract designs, not live routes.
 
 ## 1. Hosts and versions
 
@@ -16,7 +20,9 @@ routed yet.
 | Local web | `http://localhost:3000` |
 
 - All HTTP routes are under `/v1` except `/api/auth/*` (better-auth), `/gpp/v1` (WebSocket),
-  `/healthz`, `/readyz`, `/metrics` and `/openapi.json`.
+  `/healthz`, `/readyz`, `/metrics` (private scrape endpoint) and `/openapi.json`. The OpenAPI 3.1
+  document describes the pool HTTP surface (better-auth plugin internals are summarized by the
+  routes the web uses); the WebSocket contract is in [PROTOCOL.md](PROTOCOL.md).
 - The canonical GPP/1 upgrade path is `/gpp/v1`, as defined by the protocol version contract. The
   pool also accepts `/v1/ws` as an alias for the same upgrade so the API surface remains stable for
   early clients; it does not select a different protocol version. New clients use `/gpp/v1`.
@@ -33,7 +39,7 @@ routed yet.
 | Credential | Used by | Transport |
 | --- | --- | --- |
 | Session cookie | Browser | `Cookie` (HttpOnly, host-only for the web origin) |
-| Opaque rig token (`gpr_...`) | GPP miners | GPP handshake, issued and validated by the rig service |
+| Opaque rig token (`gpr_...`) | GPP miners; rig ledger reads | GPP handshake and `Authorization: Bearer` on `GET /v1/rig/ledger/*` |
 
 - Auth endpoints live under `/api/auth/*`. Session validation is `GET /api/auth/get-session`.
   Browsers call this on the same origin; the web proxy forwards to the pool.
@@ -88,39 +94,81 @@ Rules:
 
 ## 4. Pagination, filtering, idempotency
 
-- Cursor pagination: `?cursor=<opaque>&limit=<1..100>`; default 25.
-- Response envelope:
-
-  ```json
-  { "data": [], "page": { "nextCursor": "opaque-or-null", "hasMore": false } }
-  ```
-
-- Cursors are opaque base64url values tied to a sort key and filters; invalid cursors return
-  `422`. Changing filters with a cursor is rejected.
-- Sort orders are fixed per endpoint and documented in OpenAPI; clients must not assume stability
-  beyond the cursor.
-- `Idempotency-Key` is required on admin mutations and payout actions, and accepted on `/v1/me`
-  POST/PATCH. Keys are scoped per route and user, retained 24 hours. Replaying the same key with the
-  same request returns the stored response; a different fingerprint returns `idempotency_conflict`.
-- Optimistic concurrency: mutable resources expose `updatedAt`; `PATCH` may send
-  `If-Unmodified-Since` and receives `409` on mismatch.
+- Cursor pagination, a `{data,page}` envelope and OpenAPI-described sort orders are **targets**;
+  they are not implemented.
+- Implemented list routes take bounded, endpoint-specific filters: `GET /v1/me/ledger/credits`
+  accepts `epoch` and `limit`, `GET /v1/me/ledger/allocations` and `GET /v1/me/payouts` return the
+  caller's rows, and admin audit/payout lists accept `action`/`status` and `limit`.
+- `POST /v1/me/payouts` requires an `Idempotency-Key` header. A replay with the same key returns the
+  stored payout; a different request under the same key returns `409 idempotency_conflict`.
+- Admin accounting mutations are individually idempotent through their ledger/service keys (batch
+  keys, settlement references, epoch windows, payout state transitions). They do **not** read a
+  generic `Idempotency-Key` header.
+- Optimistic concurrency (`If-Unmodified-Since` / `updatedAt`) is not implemented.
 
 ## 5. Public routes
 
-No authentication. Cached at Cloudflare and with `Cache-Control`; no user-specific data.
+No authentication and no user-specific data.
 
-| Method | Path | Description | Cache |
+| Method | Path | Status | Description |
 | --- | --- | --- | --- |
-| GET | `/v1/public/pool` | Pool name, fee, payout scheme, supported protocol versions | 60 s |
-| GET | `/v1/public/stats` | Current epoch, hashrate, active miners/workers, pool status | 5 s |
-| GET | `/v1/public/epochs` | Closed/open epoch summaries, newest first | 15 s |
-| GET | `/v1/public/epochs/{epochIndex}` | One epoch summary, aggregate shares, ledger root and receipt hash | 15 s |
-| GET | `/v1/public/leaderboard?epoch=&cursor=&limit=` | Display name, hashrate, accepted score share | 10 s |
-| GET | `/openapi.json` | OpenAPI 3.1 document for `/v1` and auth | 1 h |
+| GET | `/v1/public/status` | implemented | Service name, version, environment and the public mining component projection |
+| GET | `/v1/public/stats` | implemented | Current persisted epoch, jobs/shares, qualified identities, profile/rig totals and mining status |
+| GET | `/openapi.json` | implemented | OpenAPI 3.1 document for every implemented HTTP path |
+| GET | `/v1/public/pool` | target | Pool name, fee, payout scheme, supported protocol versions |
+| GET | `/v1/public/epochs` | target | Closed/open epoch summaries, newest first |
+| GET | `/v1/public/epochs/{epochIndex}` | target | One epoch summary, aggregate shares, ledger root and receipt hash |
+| GET | `/v1/public/leaderboard?epoch=&cursor=&limit=` | target | Display name, hashrate, accepted score share |
 
-Public responses never include identity, payout destination, IP, session or provider data. A miner
-appears under its display name only. `stats` may be served stale during provider degradation with a
-`status: "degraded"` field; it never fabricates values.
+`GET /v1/public/status` returns `Cache-Control: no-store` and never includes provider URLs, reasons,
+tokens or user data:
+
+```json
+{
+  "status": "ok",
+  "service": "glyph-pool",
+  "version": "0.1.0",
+  "environment": "production",
+  "mining": {
+    "mode": "degraded",
+    "provider": "disabled",
+    "scorer": "disabled",
+    "gateway": "mounted"
+  }
+}
+```
+
+`mining.mode` is `active`, `degraded` or `stopped`. Provider/scorer values are `disabled`,
+`running`/`stopped` and `disabled`/`unknown`/`ready`/`unavailable`; they describe configuration and
+the last readiness observation, never fabricated work.
+
+`GET /v1/public/stats` returns persisted aggregates only and is public-cacheable
+(`Cache-Control: public, max-age=5, stale-while-revalidate=30`):
+
+```json
+{
+  "status": "ok",
+  "service": "glyph-pool",
+  "version": "0.1.0",
+  "environment": "production",
+  "mining": { "mode": "active", "provider": "running", "scorer": "ready", "gateway": "mounted" },
+  "epoch": 42,
+  "jobs": 7,
+  "shares": { "total": 120, "accepted": 100, "pending": 10, "rejected": 8, "blocked": 2 },
+  "qualifiedIdentities": 5,
+  "miners": { "profiles": 3, "rigs": 4 },
+  "generatedAt": "2026-01-01T00:00:00.000Z",
+  "network": { "status": "ok", "tick": 123, "epoch": 42, "asOf": "2026-01-01T00:00:00.000Z", "stale": false }
+}
+```
+
+- `epoch` is `null` and counts are zero before the first persisted job; the pool never invents an
+  epoch.
+- `jobs`/`shares`/`qualifiedIdentities` describe exactly that epoch.
+- `miners.profiles` is the persisted profile count and `miners.rigs` the non-revoked rig count.
+- Hashrate and live worker counts are not persisted, so they are omitted rather than estimated.
+- `network` comes from the optional read-only Glyph API ([GLYPH.md](GLYPH.md)) and is omitted when
+  unconfigured or unavailable; `asOf`/`stale` describe cache age.
 
 ## 6. Auth routes
 
@@ -144,32 +192,41 @@ better-auth's envelope; the pool does not wrap them.
 
 ## 7. Authenticated routes
 
-Session cookie. Responses are `Cache-Control: no-store`. In this slice `GET /v1/me` and
-`GET /v1/me/overview` are implemented; the remaining rows describe later slices.
+Session cookie. Responses are `Cache-Control: no-store`. Implemented account routes:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/v1/me` | Session user (`id`, `username`, display name, role, synthetic email) |
-| GET | `/v1/me/overview` | Account summary, linked miner profile, miner count and pool status |
-| PATCH | `/v1/me` | Display name |
-| GET | `/v1/me/miners` | Miners with status and provider claim state |
-| POST | `/v1/me/miners` | Request a miner + provider identity claim |
-| GET | `/v1/me/miners/{id}` | Miner detail, workers, current job |
-| PATCH | `/v1/me/miners/{id}` | Label, pause/resume |
-| DELETE | `/v1/me/miners/{id}` | Revoke miner and release provider identity |
-| GET | `/v1/me/miners/{id}/workers` | Workers and last-seen data |
-| GET | `/v1/me/shares` | Share history, filter by epoch/status |
-| GET | `/v1/me/credits` | Credits by epoch with final/pending state |
-| GET | `/v1/me/payouts` | Payout history and receipt references |
-| GET | `/v1/me/sessions` | Active sessions with IP/UA/timestamps |
-| DELETE | `/v1/me/sessions/{id}` | Revoke a session |
+| GET | `/v1/me` | Session user (`id`, `username`, display name, role, creation time) |
+| GET | `/v1/me/overview` | Account summary, oldest miner profile, miner count and pool status |
+| POST | `/v1/rigs` | Create a rig; returns the `gpr_...` credential once |
+| GET | `/v1/rigs` | List the caller's rigs |
+| PATCH | `/v1/rigs/{id}` | Rename a rig |
+| DELETE | `/v1/rigs/{id}` | Revoke a rig |
+| POST | `/v1/rigs/{id}/rotate` | Replace the credential; returns it once |
+| GET | `/v1/me/accounting-mode` | Effective accounting mode (`solo` or `pplns`) |
+| PUT | `/v1/me/accounting-mode` | Set the mode for the user or one owned rig |
+| GET | `/v1/me/ledger/balance` | Derived available, reserved and paid balances |
+| GET | `/v1/me/ledger/credits` | Confirmed credits, optional `epoch` and `limit` |
+| GET | `/v1/me/ledger/allocations` | Per-epoch revenue allocations |
+| GET | `/v1/me/payout-destination` | Stored payout destination |
+| PUT | `/v1/me/payout-destination` | Set a 60-character Qubic payout identity |
+| GET | `/v1/rig/ledger/balance` | Rig-token (`gpr_...`) read-only balance for the owning user |
+| GET | `/v1/rig/ledger/credits` | Rig-token read-only credits; optional `epoch`, `limit` |
+| GET | `/v1/rig/ledger/payouts` | Rig-token read-only payout history without destination or user id |
+| GET | `/v1/me/payouts` | Payout requests and state |
+| POST | `/v1/me/payouts` | Request a payout; `Idempotency-Key` required |
+| POST | `/v1/me/payouts/{id}/cancel` | Cancel a payout that has not been paid |
 
-Miner creation is asynchronous: the response is `202` with a claim in `pending`; the client polls
-the miner or watches the WS. Deleting a miner is `202` until the provider confirms release.
+Rig payloads, credential format, ownership rules and rate limits are in [RIGS.md](RIGS.md).
+Accounting and payout semantics are in [PAYOUTS.md](PAYOUTS.md).
 
 `GET /v1/me/overview` returns only persisted account state; it never fabricates hashrate, shares,
 credit or payouts. `miner` is the oldest linked profile or `null`, and `miners` is the count of
 profiles for the account.
+
+Target account routes (not implemented): `PATCH /v1/me`, the `/v1/me/miners*` CRUD and workers
+routes, `/v1/me/shares`, `/v1/me/credits` (superseded by `/v1/me/ledger/credits` for the
+implemented slice), and session listing/revocation routes.
 
 ```json
 {
@@ -183,38 +240,42 @@ profiles for the account.
   "miner": { "displayName": "Workshop rig", "createdAt": "2026-01-01T00:05:00.000Z" },
   "miners": 1,
   "session": { "expiresAt": "2026-01-08T00:00:00.000Z" },
-  "pool": { "status": "ok", "version": "0.0.0", "environment": "production" }
+  "pool": { "status": "ok", "version": "0.1.0", "environment": "production" }
 }
 ```
 
 ## 8. Admin routes
 
-Admin role required; every mutation writes an audit event and accepts `Idempotency-Key`. A
-non-admin session receives `403 forbidden`. Admin bootstrap is configuration, not a hardcoded
-account; see [AUTH.md](AUTH.md).
+Admin role required. A non-admin session receives `403 forbidden`. Accounting mutations append a
+`ledger_audit_events` row; payout state transitions are audited. Admin bootstrap is configuration,
+not a hardcoded account; see [AUTH.md](AUTH.md).
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/v1/admin/overview` | User, session and miner counts, system configuration, recent users |
-| GET | `/v1/admin/users` | Search/list users |
-| PATCH | `/v1/admin/users/{id}` | Role, ban/unban, display name correction |
-| GET | `/v1/admin/epochs` | All epochs with reconciliation state |
-| POST | `/v1/admin/epochs/{id}/close` | Trigger guarded epoch close |
-| GET | `/v1/admin/payouts` | Payout batches |
-| POST | `/v1/admin/payouts` | Create draft for a closed epoch |
-| POST | `/v1/admin/payouts/{id}/approve` | Step-up approval |
-| POST | `/v1/admin/payouts/{id}/retry` | Retry signer/broadcast |
-| GET | `/v1/admin/payouts/{id}/receipt` | Signed receipt and Merkle root |
-| GET | `/v1/admin/provider/claims` | Identity claims and reconciliation state |
-| POST | `/v1/admin/provider/claims/{id}/sync` | Force provider reconciliation |
-| GET | `/v1/admin/audit` | Audit events, cursor-paginated |
-| GET | `/v1/admin/provider/status` | Provider health, SSE cursors, assignment age |
+| GET | `/v1/admin/overview` | User, session and miner counts, system flags, mining status, recent users |
+| GET | `/v1/admin/mining/overview?epoch=` | Per-identity jobs/shares, recent candidates, progress and score range |
+| PUT | `/v1/admin/accounting/modes` | Set accounting mode for a user or rig |
+| PUT | `/v1/admin/accounting/identities/{identity}/binding` | Bind an identity to a user (optional rig) |
+| DELETE | `/v1/admin/accounting/identities/{identity}/binding` | Remove an identity binding |
+| POST | `/v1/admin/accounting/credits` | Credit confirmed shares for a work epoch |
+| POST | `/v1/admin/accounting/settlements` | Import an external revenue statement |
+| POST | `/v1/admin/accounting/epochs/{epoch}/distribute` | Distribute a revenue epoch |
+| GET | `/v1/admin/accounting/epochs/{epoch}` | Window, settlements and allocations |
+| GET | `/v1/admin/accounting/integrity` | Recompute transaction totals; `409` on imbalance/duplicates |
+| GET | `/v1/admin/accounting/audit?action=&limit=` | Ledger audit events |
+| GET | `/v1/admin/payouts?status=&limit=` | Payout requests, optionally by state |
+| GET | `/v1/admin/payouts/{id}` | One payout and its state |
+| POST | `/v1/admin/payouts/{id}/approve` | Approve a requested payout |
+| POST | `/v1/admin/payouts/{id}/paid` | Record an external transfer reference and mark paid |
+| POST | `/v1/admin/payouts/{id}/cancel` | Cancel a payout that has not been paid |
+| POST | `/v1/admin/payout-destinations/{userId}/verify` | Verify/record a user's payout destination |
 
-Admin reads never include tokens or raw provider secrets. Payout receipts are downloadable as
-canonical JSON and detached signature.
+Payout approval is role-checked but **not** step-up re-authenticated yet. Marking a payout `paid`
+requires an operator-supplied external transfer reference; the pool cannot transfer funds.
 
-`GET /v1/admin/overview` reports SQL counts at request time and configuration presence flags, never
-the configured values. `recentUsers` is the 10 newest accounts.
+Admin reads never include tokens or raw provider secrets. `GET /v1/admin/overview` reports SQL
+counts at request time, configuration presence flags and the mining runtime status (including
+machine-readable degraded reasons, never URLs or tokens). `recentUsers` is the 10 newest accounts.
 
 ```json
 {
@@ -223,11 +284,18 @@ the configured values. `recentUsers` is the 10 newest accounts.
   "miners": { "profiles": 3 },
   "system": {
     "environment": "production",
-    "version": "0.0.0",
+    "version": "0.1.0",
     "uptimeSeconds": 86400,
     "providerConfigured": true,
     "scorerConfigured": true,
-    "turnstileConfigured": true
+    "turnstileConfigured": true,
+    "mining": {
+      "mode": "active",
+      "reasons": [],
+      "provider": { "configured": true, "running": true },
+      "scorer": { "configured": true, "ready": true },
+      "gateway": { "mounted": true }
+    }
   },
   "recentUsers": [
     { "username": "satoshi", "role": "admin", "createdAt": "2026-01-01T00:00:00.000Z", "banned": false }
@@ -235,16 +303,19 @@ the configured values. `recentUsers` is the 10 newest accounts.
 }
 ```
 
+Target admin routes (not implemented): user search/edit, epoch close, draft payout creation,
+payout retry/receipt, provider claims sync/status, and a separate provider health endpoint.
+
 ## 9. WebSocket
 
 `GET /gpp/v1` (canonical) or `GET /v1/ws` (alias) with `Upgrade: websocket` and optional subprotocol
-`gpp.v1`. The credential is sent inside the `hello` envelope (`auth.bearer`), never in the URL or an
+`gpp.v1`. The credential is sent inside the `hello` envelope (`auth.rigToken`), never in the URL or an
 upgrade header. The wire format is one MessagePack envelope per binary frame; text frames are
 rejected. See [PROTOCOL.md](PROTOCOL.md).
 
 Handshake and session rules:
 
-- The first frame must be `hello` with `auth.bearer`; the pool closes `AUTH_REQUIRED` (4000) if it
+- The first frame must be `hello` with `auth.rigToken`; the pool closes `AUTH_REQUIRED` (4000) if it
   does not arrive within 10 s.
 - Version and capability negotiation happens in `hello`/`welcome`; the pool sends `welcome` before
   any other message.
@@ -264,7 +335,7 @@ Handshake and session rules:
 | --- | --- | --- | --- |
 | GET | `/healthz` | none | Process liveness only; never checks dependencies. Implemented. |
 | GET | `/readyz` | none, internal network | 200 only if Postgres is reachable, the committed Drizzle journal is applied exactly, and Redis (when configured) responds. Implemented. |
-| GET | `/metrics` | `Authorization: Bearer $METRICS_TOKEN` | Prometheus text format; 404 without valid token. Not implemented. |
+| GET | `/metrics` | `Authorization: Bearer $METRICS_TOKEN` | Prometheus text (`text/plain; version=0.0.4; charset=utf-8`). 404 unless `METRICS_TOKEN` is configured and the bearer token matches. |
 
 `/readyz` body:
 
@@ -282,38 +353,59 @@ Handshake and session rules:
 A 503 response uses the same shape with `ready: false`. Startup fails closed when Postgres is
 unreachable; deployment healthchecks probe `/readyz`, not `/healthz`.
 
-The web tier uses `/healthz` for its own liveness and `/v1/public/stats` for display; it never
-proxies `/metrics`.
+`/metrics` returns one text exposition per scrape. Live families:
+
+- process/build: `glyph_pool_up`, `glyph_pool_build_info`, uptime, start time, RSS and heap gauges;
+- HTTP: `glyph_pool_http_requests_total{method,route,status}` and
+  `glyph_pool_http_request_duration_seconds{method,route}`; `route` is the matched Hono template,
+  never the raw path, so `/v1/tasks/{sha256}` stays one series;
+- readiness: `glyph_pool_ready`, `glyph_pool_readiness_check_ok{check}`;
+- mining runtime: `glyph_pool_mining_runtime_info{mode,provider,scorer,gateway}`,
+  `glyph_pool_mining_runtime_reason{reason}`, `glyph_pool_mining_runtime_degraded` and the
+  provider/scorer/gateway configuration gauges;
+- current mining epoch: `glyph_pool_mining_epoch`, `glyph_pool_mining_jobs{epoch}`,
+  `glyph_pool_mining_shares{epoch,status}` and `glyph_pool_mining_qualified_identities{epoch}`.
+  `glyph_pool_mining_metrics_available` is `0` when the database aggregate query fails.
+
+WS, provider-client, scorer-client, ledger, payout and job-loop counters remain instrumentation
+targets; see [OPERATIONS.md](OPERATIONS.md) §5. Labels never carry user, rig, identity, share,
+nonce or provider reference values. The web tier never proxies `/metrics`.
 
 ## 11. Rate limits and CORS
 
-| Group | Limit |
-| --- | --- |
-| Public reads | 300 per minute per IP (target) |
-| Auth | Redis-backed per-IP and per-IP+username rules; see [AUTH.md](AUTH.md) |
-| `/v1/me` reads | 120 per minute per user |
-| `/v1/me` writes | 30 per minute per user |
-| Admin | 120 per minute per admin |
-| WS handshakes | 10 per minute per IP; 30 per minute per user |
+| Group | Limit | Storage |
+| --- | --- | --- |
+| Auth | Per-IP and per-IP+username rules; see [AUTH.md](AUTH.md) | Redis in production |
+| Rig create | 10 per hour per user | Postgres fixed window |
+| Rig rotate | 20 per hour per user | Postgres fixed window |
+| Payout request / destination | 10 per hour per user | Postgres fixed window |
+| Ledger admin routes | 120 per minute per admin | Postgres fixed window |
+| Rig ledger reads | 120 per minute per rig | Postgres fixed window |
+| Public reads, `/v1/me` reads/writes | No application limit yet (target) | — |
+| GPP handshakes | 10/min per IP and 30/min per authenticated user; excess gets `429` + `Retry-After` before upgrade or close `4011` after auth | 60 s windows |
+| GPP session frames | 120 shares/min, 1 hashrate/s, 1 ping/s, 10 unknown types/min; third malformed frame closes `4004`; rate abuse closes `4005` | per session |
 
 Auth 429 responses include `Retry-After`, `RateLimit-Limit`, `RateLimit-Remaining` and
-`RateLimit-Reset`. Rate limits use Redis and are enforced before the auth handler; an unavailable
-Redis fails auth closed. Broader `/v1/*` per-user limits remain target work.
+`RateLimit-Reset`. Rig and payout 429 responses include `Retry-After`; rig responses also include
+the three `RateLimit-*` headers. The rig ledger reads use the same fixed-window limiter. An
+unavailable Redis fails auth closed; an unavailable Postgres fails the fixed-window limit closed.
 
 CORS:
 
-- `Access-Control-Allow-Origin` is echoed only for `https://pool.glyphq.org` and local
-  `http://localhost:3000`.
-- `Access-Control-Allow-Credentials: true` only for those origins.
-- Public GETs additionally allow `*` without credentials.
-- Preflight is cached for 10 minutes. Unknown origins are rejected with `403`.
+- The origin is echoed only when it exactly equals `WEB_ORIGIN`.
+- `Access-Control-Allow-Credentials: true` and the configured allow-headers apply to that origin.
+- Preflight is cached for 10 minutes (`maxAge: 600`).
+- Other origins receive no CORS headers (the browser blocks the response); the API does not return
+  a synthetic `403` for CORS.
 
 ## 12. Response headers and safety
 
-- `X-Request-Id` on every response; propagated to provider calls.
-- `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, HSTS at the edge.
-- `Cache-Control: no-store` on auth, me and admin responses.
+- `X-Request-Id` on every response; trusted incoming values are validated and otherwise replaced.
+- `Cache-Control: no-store` on auth-adjacent account, rig, ledger and admin responses.
 - `Vary: Origin` on CORS responses.
-- Request bodies are capped at 64 KiB for JSON; WS frames at 256 KiB.
-- Unknown JSON fields are rejected on mutating endpoints unless the schema is explicitly open.
+- No explicit JSON body-size cap is implemented yet; the WebSocket frame limit is 256 KiB and
+  request payload limits are enforced by field schemas.
+- Unknown JSON fields are stripped by the Zod schemas rather than rejected.
 - No endpoint accepts a Qubic node URL, provider URL or arbitrary callback URL from a client.
+- Security headers such as `X-Content-Type-Options`, `Referrer-Policy` and HSTS are expected from
+  the edge; the Hono app does not add them.

@@ -83,6 +83,11 @@ interface Candidate {
   parentIndex: number;
   jobParentShift: number;
   identity: string | null;
+  mappingEpoch: number | null;
+  mappingAnchorTick: number | null;
+  mappingParentTick: number | null;
+  mappingParentIndex: number | null;
+  mappingParentShift: number | null;
   poolThreshold: string | null;
   taskShiftLimit: number | null;
 }
@@ -272,7 +277,14 @@ export class ProviderSubmissionWorker {
         parentTick: jobs.parentTick,
         parentIndex: jobs.parentIndex,
         jobParentShift: jobs.parentShift,
+        // Missing mappings still reach the worker so they can be journalled as
+        // blocked instead of silently disappearing from the scan.
         identity: providerJobIdentities.identity,
+        mappingEpoch: providerJobIdentities.epoch,
+        mappingAnchorTick: providerJobIdentities.anchorTick,
+        mappingParentTick: providerJobIdentities.parentTick,
+        mappingParentIndex: providerJobIdentities.parentIndex,
+        mappingParentShift: providerJobIdentities.parentShift,
         poolThreshold: providerJobIdentities.poolThreshold,
         taskShiftLimit: providerJobIdentities.taskShiftLimit,
       })
@@ -286,7 +298,7 @@ export class ProviderSubmissionWorker {
           eq(verdicts.status, "accepted"),
         ),
       )
-      .innerJoin(providerJobIdentities, eq(providerJobIdentities.jobId, shares.jobId))
+      .leftJoin(providerJobIdentities, eq(providerJobIdentities.jobId, shares.jobId))
       .leftJoin(providerSubmissions, eq(providerSubmissions.shareId, shares.id))
       .where(and(eq(shares.final, false), due))
       .orderBy(asc(shares.receivedAt))
@@ -306,16 +318,23 @@ export class ProviderSubmissionWorker {
   ): Promise<"skipped" | "submitted" | "finalized" | "retried" | "blocked"> {
     const duplicate = await this.#findBySolutionHash(candidate.solutionHash);
     if (duplicate && duplicate !== candidate.shareId) {
+      // The solution was already submitted once. A later share with the same
+      // bytes is stale, not a provider rejection, and never earns credit.
       await this.#finalizeWithoutSubmission(candidate, {
-        status: "rejected",
+        status: "stale",
         reasonCode: "SHARE_DUPLICATE",
-        duplicate: true,
+        duplicate: false,
         providerStatus: "local_duplicate",
       });
       return "finalized";
     }
     if (!candidate.identity || candidate.score === null) {
       await this.#block(candidate, "job has no provider identity or verified score", now);
+      return "blocked";
+    }
+    const binding = this.#bindingMismatch(candidate);
+    if (binding) {
+      await this.#block(candidate, binding, now);
       return "blocked";
     }
 
@@ -400,6 +419,39 @@ export class ProviderSubmissionWorker {
     }
   }
 
+  /**
+   * The persisted `jobId -> provider identity` mapping is the submission's
+   * binding. A mapping that disagrees with the job row means the submit payload
+   * cannot be trusted, so the share is blocked rather than submitted.
+   */
+  #bindingMismatch(candidate: Candidate): string | null {
+    if (candidate.mappingEpoch !== candidate.epoch) {
+      return `job identity mapping epoch ${candidate.mappingEpoch ?? "missing"} does not match job epoch ${candidate.epoch}`;
+    }
+    if (candidate.mappingAnchorTick !== candidate.anchorTick) {
+      return `job identity mapping anchor ${candidate.mappingAnchorTick ?? "missing"} does not match job anchor ${candidate.anchorTick}`;
+    }
+    if (
+      candidate.mappingParentTick !== null &&
+      candidate.mappingParentTick !== candidate.parentTick
+    ) {
+      return "job identity mapping parent tick does not match the job";
+    }
+    if (
+      candidate.mappingParentIndex !== null &&
+      candidate.mappingParentIndex !== candidate.parentIndex
+    ) {
+      return "job identity mapping parent index does not match the job";
+    }
+    if (
+      candidate.mappingParentShift !== null &&
+      candidate.mappingParentShift !== candidate.jobParentShift
+    ) {
+      return "job identity mapping parent shift does not match the job";
+    }
+    return null;
+  }
+
   #submitPayload(candidate: Candidate): AntSubmit {
     if (!candidate.identity || candidate.score === null) {
       throw new Error("candidate is missing identity or score");
@@ -451,9 +503,9 @@ export class ProviderSubmissionWorker {
       const constraint = uniqueViolationConstraint(error);
       if (constraint === "provider_submissions_solution_hash_unique") {
         await this.#finalizeWithoutSubmission(candidate, {
-          status: "rejected",
+          status: "stale",
           reasonCode: "SHARE_DUPLICATE",
-          duplicate: true,
+          duplicate: false,
           providerStatus: "local_duplicate",
         });
         return null;
@@ -542,27 +594,12 @@ export class ProviderSubmissionWorker {
       receipt = undefined;
     }
     if (receipt?.onchain) {
-      await this.#finalize(candidate, now, {
-        status: "accepted",
-        providerStatus: "accepted",
-        providerVerdict: "accepted",
-        providerReference: reference,
-        ...(this.#resolveProviderScore && receipt.computedScore !== undefined
-          ? { providerScore: BigInt(receipt.computedScore) }
-          : {}),
-        ...(receipt.computedShift === undefined ? {} : { providerShift: receipt.computedShift }),
-      });
+      await this.#finalize(candidate, now, this.#acceptedOutcome(receipt, reference));
       return;
     }
-    if (receipt && (receipt.status === "rejected" || receipt.status === "expired")) {
-      const stale = receipt.status === "expired";
-      await this.#finalize(candidate, now, {
-        status: stale ? "stale" : "rejected",
-        reasonCode: stale ? "DEADLINE_PASSED" : "PROVIDER_REJECTED",
-        providerStatus: receipt.status,
-        providerVerdict: receipt.rejectReason ?? receipt.status,
-        providerReference: reference,
-      });
+    const rejected = receipt ? this.#receiptRejection(receipt, reference) : null;
+    if (rejected) {
+      await this.#finalize(candidate, now, rejected);
       return;
     }
     await this.#scheduleRetry(candidate.shareId, now, {
@@ -578,6 +615,51 @@ export class ProviderSubmissionWorker {
     return lookup.solutions?.find((entry) => entry.dedupId === dedupId);
   }
 
+  /** Provider acceptance plus an on-chain commit is the only credited outcome. */
+  #acceptedOutcome(receipt: SolutionReceipt, reference: string): FinalizeOutcome {
+    return {
+      status: "accepted",
+      providerStatus: "accepted",
+      providerVerdict: "accepted",
+      providerReference: reference,
+      ...(this.#resolveProviderScore && receipt.computedScore !== undefined
+        ? { providerScore: BigInt(receipt.computedScore) }
+        : {}),
+      ...(receipt.computedShift === undefined ? {} : { providerShift: receipt.computedShift }),
+    };
+  }
+
+  /**
+   * Map a final provider receipt to a share verdict. A receipt retracted for a
+   * stale reason (parent gone, expired, epoch closed) is `stale`; any other
+   * rejection stays `rejected`. Neither earns credit.
+   */
+  #receiptRejection(receipt: SolutionReceipt, reference: string): FinalizeOutcome | null {
+    if (receipt.status !== "rejected" && receipt.status !== "expired") return null;
+    const reason = receipt.rejectReason;
+    const stale =
+      receipt.status === "expired" ||
+      reason === "expired" ||
+      reason === "parent_gone" ||
+      reason === "epoch_not_mining" ||
+      reason === "parent_before_epoch";
+    return {
+      status: stale ? "stale" : "rejected",
+      reasonCode:
+        receipt.status === "expired"
+          ? "DEADLINE_PASSED"
+          : stale
+            ? "PROVIDER_STALE"
+            : "PROVIDER_REJECTED",
+      providerStatus: receipt.status,
+      providerVerdict: reason ?? receipt.status,
+      providerReference: reference,
+      ...(receipt.computedScore === undefined
+        ? {}
+        : { providerScore: BigInt(receipt.computedScore) }),
+    };
+  }
+
   async #resolveVerdict(claimed: ClaimedSubmission, now: number): Promise<void> {
     const reference = claimed.row.providerReference;
     if (!reference) return;
@@ -585,6 +667,18 @@ export class ProviderSubmissionWorker {
     try {
       const receipt = await this.#lookupReceipt(reference);
       if (!receipt) {
+        // A provider that never returns the receipt must not park an accepted
+        // share forever: the onchain window applies to the missing case too.
+        if (wasAccepted && this.#uncommittedTimedOut(claimed.row, now)) {
+          await this.#finalize(claimed.candidate, now, {
+            status: "stale",
+            reasonCode: "PROVIDER_UNCOMMITTED",
+            providerStatus: "lookup_missing",
+            providerVerdict: "uncommitted_timeout",
+            providerReference: reference,
+          });
+          return;
+        }
         await this.#scheduleRetry(claimed.candidate.shareId, now, {
           state: wasAccepted ? ACCEPTED_UNCOMMITTED : "awaiting_verdict",
           providerReference: reference,
@@ -592,30 +686,12 @@ export class ProviderSubmissionWorker {
         return;
       }
       if (receipt.onchain) {
-        await this.#finalize(claimed.candidate, now, {
-          status: "accepted",
-          providerStatus: "accepted",
-          providerVerdict: "accepted",
-          providerReference: reference,
-          ...(this.#resolveProviderScore && receipt.computedScore !== undefined
-            ? { providerScore: BigInt(receipt.computedScore) }
-            : {}),
-          ...(receipt.computedShift === undefined ? {} : { providerShift: receipt.computedShift }),
-        });
+        await this.#finalize(claimed.candidate, now, this.#acceptedOutcome(receipt, reference));
         return;
       }
-      if (receipt.status === "rejected" || receipt.status === "expired") {
-        const outcome: FinalizeOutcome = {
-          status: receipt.status === "expired" ? "stale" : "rejected",
-          reasonCode: receipt.status === "expired" ? "DEADLINE_PASSED" : "PROVIDER_REJECTED",
-          providerStatus: receipt.status,
-          providerVerdict: receipt.rejectReason ?? receipt.status,
-          providerReference: reference,
-        };
-        if (receipt.computedScore !== undefined) {
-          outcome.providerScore = BigInt(receipt.computedScore);
-        }
-        await this.#finalize(claimed.candidate, now, outcome);
+      const rejected = this.#receiptRejection(receipt, reference);
+      if (rejected) {
+        await this.#finalize(claimed.candidate, now, rejected);
         return;
       }
 
@@ -637,6 +713,18 @@ export class ProviderSubmissionWorker {
         providerReference: reference,
       });
     } catch (error) {
+      // A lookup outage does not extend the onchain window of an accepted
+      // solution; the share is finalized stale once the window has passed.
+      if (wasAccepted && this.#uncommittedTimedOut(claimed.row, now)) {
+        await this.#finalize(claimed.candidate, now, {
+          status: "stale",
+          reasonCode: "PROVIDER_UNCOMMITTED",
+          providerStatus: "lookup_failed",
+          providerVerdict: "uncommitted_timeout",
+          providerReference: reference,
+        });
+        return;
+      }
       await this.#handleFailure(claimed.candidate, claimed.row, error, now);
     }
   }
@@ -748,30 +836,33 @@ export class ProviderSubmissionWorker {
       .where(eq(providerSubmissions.shareId, shareId));
   }
 
+  /**
+   * Record a durable blocked journal row without guessing a submission. The
+   * insert covers shares that were never claimed (missing identity, score or
+   * binding); the update moves an already-claimed row back to `blocked`.
+   */
   async #block(candidate: Candidate, message: string, now: number): Promise<void> {
-    if (!candidate.identity) {
-      try {
-        await this.#database
-          .insert(providerSubmissions)
-          .values({
-            shareId: candidate.shareId,
-            jobId: candidate.jobId,
-            identity: "",
-            epoch: candidate.epoch,
-            solutionHash: candidate.solutionHash,
-            idempotencyKey: `blocked-${candidate.shareId}`,
-            state: "blocked",
-            attempts: 0,
-            lastError: truncateDetail(message),
-            updatedAt: new Date(now),
-          })
-          .onConflictDoNothing({ target: providerSubmissions.shareId });
-      } catch (error) {
-        if (uniqueViolationConstraint(error) !== "provider_submissions_solution_hash_unique") {
-          throw error;
-        }
+    const nowDate = new Date(now);
+    try {
+      await this.#database
+        .insert(providerSubmissions)
+        .values({
+          shareId: candidate.shareId,
+          jobId: candidate.jobId,
+          identity: candidate.identity ?? "",
+          epoch: candidate.epoch,
+          solutionHash: candidate.solutionHash,
+          idempotencyKey: `blocked-${candidate.shareId}`,
+          state: "blocked",
+          attempts: 0,
+          lastError: truncateDetail(message),
+          updatedAt: nowDate,
+        })
+        .onConflictDoNothing({ target: providerSubmissions.shareId });
+    } catch (error) {
+      if (uniqueViolationConstraint(error) !== "provider_submissions_solution_hash_unique") {
+        throw error;
       }
-      return;
     }
     await this.#database
       .update(providerSubmissions)
@@ -779,7 +870,7 @@ export class ProviderSubmissionWorker {
         state: "blocked",
         lastError: truncateDetail(message),
         lockedUntil: null,
-        updatedAt: new Date(now),
+        updatedAt: nowDate,
       })
       .where(eq(providerSubmissions.shareId, candidate.shareId));
   }

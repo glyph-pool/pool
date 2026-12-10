@@ -1,6 +1,6 @@
 {
   "name": "@glyphpool/pool",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Glyph Pool API, realtime gateway, ledger and payout service",
@@ -17,6 +17,7 @@
     "lint": "biome lint .",
     "format": "biome format --write .",
     "db:generate": "drizzle-kit generate",
+    "db:check": "bun scripts/check-migrations.ts",
     "db:migrate": "drizzle-kit migrate"
   },
   "dependencies": {

@@ -1,6 +1,6 @@
 # Rig credentials
 
-Status: implemented (slice 4 prerequisite). Miners never log in: a dashboard user creates a
+Status: implemented. Miners never log in: a dashboard user creates a
 **rig**, receives its credential once, and installs that credential in the miner. The pool is the
 only authority for miner credentials.
 
@@ -61,7 +61,7 @@ errors use the service's RFC 9457 `application/problem+json` shape.
 | `POST` | `/v1/rigs` | `{ "name": string }` | `201 { rig, token }` | Credential returned once |
 | `GET` | `/v1/rigs` | — | `200 { rigs: [...] }` | Newest first; never includes hashes or tokens |
 | `PATCH` | `/v1/rigs/:id` | `{ "name": string }` | `200 { rig }` | Rename only |
-| `DELETE` | `/v1/rigs/:id` | — | `204` | Revoke; credential stops working immediately |
+| `DELETE` | `/v1/rigs/:id` | — | `204` | Revoke; the credential stops authenticating on the next handshake (a live session closes only on explicit drain/replace) |
 | `POST` | `/v1/rigs/:id/rotate` | — | `200 { rig, token }` | New credential returned once; old one is invalid |
 
 Rig payloads:
@@ -113,6 +113,7 @@ rather than skipping the limit.
 | --- | --- | --- |
 | Create | `rig:create:<userId>` | 10 per hour |
 | Rotate | `rig:rotate:<userId>` | 20 per hour |
+| Ledger read | `ledger:rig:<rigId>` | 120 per minute |
 
 Responses expose `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`; a `429` also
 includes `Retry-After` in seconds. Expired windows are pruned opportunistically.
@@ -130,7 +131,9 @@ const identity = await authenticateRigToken(token);
 ```
 
 - The token comes from the GPP/1 hello field `hello.payload.auth.rigToken`. No bearer token, cookie,
-  or browser session is involved.
+  or browser session is involved in the handshake. The miner may additionally send the same token as
+  `Authorization: Bearer` to the read-only `GET /v1/rig/ledger/{balance,credits,payouts}` routes;
+  those routes never accept a cookie and have no mutation counterparts.
 - On success the function updates `last_seen_at` and returns the owning user. Callers scope jobs,
   shares, and accounting to that user and rig.
 - `null` means malformed, unknown, or revoked. It must be mapped to the protocol's authentication
@@ -145,12 +148,14 @@ const identity = await authenticateRigToken(token);
 1. Sign in to the dashboard with a browser account.
 2. Create a rig and give it a name.
 3. Copy the `gpr_...` credential immediately; it is shown once.
-4. Store it in the miner's secret store (for example `Bun.secrets`) and configure the miner with
-   it. The miner does not need a username, password, email, or browser session.
+4. Store it in the miner's `0600` credential file (the reference miner uses
+   `~/.config/glyph-pool/credentials`) or an equivalent operator-managed secret store, and configure
+   the miner with it. The miner does not need a username, password, email, or browser session.
 5. The miner connects with that one credential. `last_seen_at` in the dashboard confirms it is
    being used.
 6. If the credential is lost or exposed, rotate it in the dashboard and update the miner; the old
-   credential stops working at once. To retire a miner permanently, revoke the rig.
+   credential stops authenticating immediately (no new handshake succeeds), and the live session
+   ends when it reconnects or is drained. To retire a miner permanently, revoke the rig.
 
 Rig ids are opaque UUIDs. The dashboard may display the token prefix next to the rig name; it must
 never display the full credential after creation.

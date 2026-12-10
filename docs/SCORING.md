@@ -1,9 +1,10 @@
 # Pool share scoring
 
-The pool re-scores every submitted share before it submits anything to the provider.
-Scoring is a call to the internal scorer HTTP service (`SCORER_URL`, default port 4100);
-the pool never loads the native library and never fabricates a score when the service is
-unavailable. The TUI miner keeps using the Bun FFI path described in
+Status: implemented in `src/scoring`. The pool re-scores every submitted share before it submits
+anything to the provider. Scoring is an HTTP call to the internal scorer service at `SCORER_URL`
+(the Compose service listens on port 4100); the pool never loads the native library and never
+fabricates a score when the service is unavailable. If `SCORER_URL` is unset, the mining runtime
+stays degraded and issues no jobs. The TUI miner keeps using the Bun FFI path described in
 [the scorer docs](../../scorer/docs/FFI.md); both paths implement the same
 [scoring contract](../../scorer/docs/INTERFACE.md).
 

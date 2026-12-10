@@ -6,6 +6,15 @@ const hex64 = z.string().regex(/^[0-9a-fA-F]{64}$/);
 const identity = z.string().length(60);
 const timestamp = z.string();
 
+/**
+ * Provider solution reference. The provider assigns it; the format is opaque,
+ * so only bounded length is enforced here. `solutionVerdictSchema.dedupId`,
+ * `solutionReceiptSchema.dedupId` and lookup inputs must agree or the receipt
+ * lookup for a verdict reference could fail locally.
+ */
+export const solutionDedupIdSchema = z.string().min(1).max(128);
+export type SolutionDedupId = z.infer<typeof solutionDedupIdSchema>;
+
 export const serviceStatusSchema = z.object({
   mode: z.enum(["live", "standalone"]),
   epoch: int.optional(),
@@ -437,7 +446,7 @@ export type SolutionPublishing = z.infer<typeof solutionPublishingSchema>;
 
 export const solutionVerdictSchema = z.object({
   mode: z.literal("live"),
-  dedupId: z.string(),
+  dedupId: solutionDedupIdSchema,
   status: z.enum(["accepted", "rejected", "expired", "pending"]),
   verdict: z.enum([
     "accepted",
@@ -469,7 +478,7 @@ export const solutionVerdictSchema = z.object({
 export type SolutionVerdict = z.infer<typeof solutionVerdictSchema>;
 
 export const solutionReceiptSchema = z.object({
-  dedupId: z.string(),
+  dedupId: solutionDedupIdSchema,
   epoch: nonNegativeInt,
   identity,
   source: z.enum(["ant-bus", "ant-direct"]),
@@ -490,10 +499,7 @@ export const solutionReceiptSchema = z.object({
 export type SolutionReceipt = z.infer<typeof solutionReceiptSchema>;
 
 export const solutionLookupInputSchema = z.object({
-  dedupIds: z
-    .array(z.string().regex(/^ant-[0-9a-f]{16}$/))
-    .min(1)
-    .max(256),
+  dedupIds: z.array(solutionDedupIdSchema).min(1).max(256),
   withPostedBy: z.boolean().optional(),
   withPublishing: z.boolean().optional(),
 });

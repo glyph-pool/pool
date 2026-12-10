@@ -100,6 +100,8 @@ export const helloPayloadSchema = z.object({
       (value) => value.bearer !== undefined || value.rigToken !== undefined,
       "auth must carry a rig token",
     ),
+  /** Miner-chosen accounting mode for this rig; absent means keep the current mode. */
+  accountingMode: z.enum(["solo", "pplns"]).optional(),
   resume: z.object({ token: z.string().min(1).max(512) }).optional(),
 });
 

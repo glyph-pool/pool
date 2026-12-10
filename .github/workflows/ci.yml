@@ -9,12 +9,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  workflows:
+    name: workflows
+    uses: glyph-pool/.github/.github/workflows/workflow-lint.yml@main
+
   lint:
     name: lint
     uses: glyph-pool/.github/.github/workflows/ci-bun.yml@main
     with:
       working-directory: .
+      run-typecheck: false
       run-test: false
       run-build: false
 
@@ -76,6 +85,9 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - name: Check migration consistency
+        run: bun run db:check
 
       - name: Typecheck
         run: bun run typecheck

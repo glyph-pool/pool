@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, or } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { db } from "../db/client.ts";
 import { bytesToHex, sha256 } from "./hash.ts";
@@ -84,6 +84,17 @@ export interface CreditSnapshot {
   creditedShift: number;
 }
 
+/** Keyset cursor over `(verdict.created_at, verdict.id)`, both increasing. */
+export interface VerdictCursor {
+  createdAt: Date;
+  id: string;
+}
+
+export interface FinalVerdictRecord {
+  clientShareId: string;
+  verdict: StoredVerdict;
+}
+
 /** Durable access used by the session gateway. Implemented on Postgres here. */
 export interface MiningStore {
   saveJob(job: MiningJob, userId: string, epoch: EpochState): Promise<void>;
@@ -92,6 +103,16 @@ export interface MiningStore {
   findShareBySolution(jobId: string, solutionHash: Uint8Array): Promise<StoredShare | null>;
   recordShare(input: RecordShareInput): Promise<StoredShare>;
   replayVerdicts(userId: string, since: Date, limit: number): Promise<StoredShare[]>;
+  /**
+   * Provider-final verdicts created after `cursor`, oldest first. The gateway
+   * polls this to push final outcomes to live sessions without an in-process
+   * registry, so a verdict written by another worker is never missed.
+   */
+  finalVerdictsSince(
+    userId: string,
+    cursor: VerdictCursor,
+    limit: number,
+  ): Promise<FinalVerdictRecord[]>;
   creditSnapshot(userId: string, epoch: number): Promise<CreditSnapshot>;
 }
 
@@ -323,14 +344,18 @@ export class PostgresMiningStore implements MiningStore {
   }
 
   async replayVerdicts(userId: string, since: Date, limit: number): Promise<StoredShare[]> {
-    const recent = or(gte(shares.receivedAt, since), eq(shares.final, false));
+    // The cap keeps the newest verdicts, then they are delivered oldest first so
+    // a miner observes the same order in which the shares were decided.
     const rows = await db
       .select()
       .from(shares)
-      .where(recent ? and(eq(shares.userId, userId), recent) : eq(shares.userId, userId))
-      .orderBy(asc(shares.receivedAt))
+      .where(
+        and(eq(shares.userId, userId), or(gte(shares.receivedAt, since), eq(shares.final, false))),
+      )
+      .orderBy(desc(shares.receivedAt))
       .limit(limit);
     if (rows.length === 0) return [];
+    rows.reverse();
 
     const allVerdicts = await loadVerdictsFor(rows.map((row) => row.id));
     const byShare = new Map<string, VerdictRow[]>();
@@ -342,25 +367,67 @@ export class PostgresMiningStore implements MiningStore {
     return rows.map((row) => mapShare(row, byShare.get(row.id) ?? []));
   }
 
+  async finalVerdictsSince(
+    userId: string,
+    cursor: VerdictCursor,
+    limit: number,
+  ): Promise<FinalVerdictRecord[]> {
+    const rows = await db
+      .select({ clientShareId: shares.clientShareId, verdict: verdicts })
+      .from(verdicts)
+      .innerJoin(shares, eq(shares.id, verdicts.shareId))
+      .where(
+        and(
+          eq(shares.userId, userId),
+          eq(verdicts.stage, "provider"),
+          eq(verdicts.final, true),
+          or(
+            gt(verdicts.createdAt, cursor.createdAt),
+            and(eq(verdicts.createdAt, cursor.createdAt), gt(verdicts.id, cursor.id)),
+          ),
+        ),
+      )
+      .orderBy(asc(verdicts.createdAt), asc(verdicts.id))
+      .limit(limit);
+
+    return rows.map((row) => ({
+      clientShareId: row.clientShareId,
+      verdict: mapVerdict(row.verdict),
+    }));
+  }
+
   async creditSnapshot(userId: string, epoch: number): Promise<CreditSnapshot> {
     const rows = await db
       .select({
+        shareId: verdicts.shareId,
         stage: verdicts.stage,
         status: verdicts.status,
         final: verdicts.final,
         credit: verdicts.credit,
         shift: verdicts.shift,
+        revision: verdicts.revision,
       })
       .from(verdicts)
       .innerJoin(shares, eq(verdicts.shareId, shares.id))
       .innerJoin(jobs, eq(shares.jobId, jobs.id))
       .where(and(eq(shares.userId, userId), eq(jobs.epoch, epoch)));
 
+    // Revisions are append-only; only the newest verdict per share and stage is
+    // authoritative, so a corrected verdict is never double-counted.
+    const latest = new Map<string, (typeof rows)[number]>();
+    for (const row of rows) {
+      const key = `${row.shareId}:${row.stage}`;
+      const current = latest.get(key);
+      if (current === undefined || row.revision > current.revision) {
+        latest.set(key, row);
+      }
+    }
+
     let acceptedShares = 0;
     let creditedScore = 0n;
     let creditedShift = 0;
     const pendingScore = 0n;
-    for (const row of rows) {
+    for (const row of latest.values()) {
       if (row.final && row.stage === "provider" && row.status === "accepted") {
         acceptedShares += 1;
         creditedScore += BigInt(row.credit ?? "0");

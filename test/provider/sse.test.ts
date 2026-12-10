@@ -80,6 +80,21 @@ describe("SSE parser", () => {
       { id: "2", event: "anchor", data: "line1\nline2", retry: 500 },
     ]);
   });
+  it("emits a control event for a retry-only block", async () => {
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("retry: 1500\n\n"));
+        controller.close();
+      },
+    });
+    const events: RawSseEvent[] = [];
+    for await (const event of parseSseStream(stream)) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([{ id: null, event: null, data: "", retry: 1500 }]);
+  });
 });
 
 describe("ant event stream", () => {
@@ -167,6 +182,68 @@ describe("ant event stream", () => {
     });
 
     expect(unknown).toEqual([{ name: "tick", data: '{"tick":93225925}' }]);
+  });
+
+  it("applies a standalone retry field to the reconnect delay", async () => {
+    let connections = 0;
+    const mock = await server((_request, response) => {
+      connections += 1;
+      startSse(response);
+      if (connections === 1) {
+        response.write("retry: 4000\n\n");
+        response.end();
+        return;
+      }
+      response.write(`id: 2\nevent: phase\ndata: ${JSON.stringify(phase)}\n\n`);
+    });
+    const sleeps: number[] = [];
+    const provider = createProviderClient({
+      baseUrl: mock.baseUrl,
+      token: TOKEN,
+      sseRetryMs: 0,
+      random: () => 0.5,
+      sleep: async (milliseconds) => {
+        sleeps.push(milliseconds);
+      },
+      timeoutMs: 500,
+    });
+    const controller = new AbortController();
+
+    await provider.antEvents({
+      signal: controller.signal,
+      onPhase: () => controller.abort(),
+    });
+
+    expect(connections).toBe(2);
+    expect(sleeps).toEqual([2_000]);
+  });
+
+  it("resets the cursor and resyncs when the provider rejects it with 404", async () => {
+    let connections = 0;
+    const mock = await server((request, response) => {
+      connections += 1;
+      if (connections === 1) {
+        expect(header(request, "last-event-id")).toBe("41");
+        sendProblem(response, 404, "unknown cursor");
+        return;
+      }
+      expect(header(request, "last-event-id")).toBeUndefined();
+      startSse(response);
+      response.write(`id: 1\nevent: phase\ndata: ${JSON.stringify(phase)}\n\n`);
+    });
+    const provider = client(mock.baseUrl);
+    const controller = new AbortController();
+    const resyncs: string[] = [];
+
+    await provider.antEvents({
+      signal: controller.signal,
+      lastEventId: "41",
+      onResync: (reason) => resyncs.push(reason),
+      onPhase: () => controller.abort(),
+    });
+
+    expect(connections).toBe(2);
+    expect(resyncs).toEqual(["Provider rejected the event cursor with HTTP 404"]);
   });
 
   it("resets the cursor and resyncs when the provider rejects it with 410", async () => {

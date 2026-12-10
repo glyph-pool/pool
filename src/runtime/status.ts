@@ -1,5 +1,15 @@
 export type MiningRuntimeMode = "active" | "degraded" | "stopped";
 
+export interface MiningRuntimeProviderFeedStatus {
+  state: "starting" | "live" | "degraded" | "stopped";
+  events: number;
+  reconnects: number;
+  resyncs: number;
+  lastEventAt: number | null;
+  /** Provider error code only; never a message that could carry a URL or token. */
+  lastErrorCode: string | null;
+}
+
 export interface MiningRuntimeStatus {
   mode: MiningRuntimeMode;
   /** Machine-readable reasons for a degraded or stopped mode; never secrets. */
@@ -7,6 +17,8 @@ export interface MiningRuntimeStatus {
   provider: {
     configured: boolean;
     running: boolean;
+    /** SSE feed state; null when the runtime polls without an event feed. */
+    feed: MiningRuntimeProviderFeedStatus | null;
   };
   scorer: {
     configured: boolean;
@@ -21,7 +33,7 @@ export interface MiningRuntimeStatus {
 const initialStatus: MiningRuntimeStatus = {
   mode: "degraded",
   reasons: ["runtime_not_started"],
-  provider: { configured: false, running: false },
+  provider: { configured: false, running: false, feed: null },
   scorer: { configured: false, ready: null },
   gateway: { mounted: true },
 };
@@ -32,7 +44,10 @@ function cloneStatus(status: MiningRuntimeStatus): MiningRuntimeStatus {
   return {
     ...status,
     reasons: [...status.reasons],
-    provider: { ...status.provider },
+    provider: {
+      ...status.provider,
+      feed: status.provider.feed === null ? null : { ...status.provider.feed },
+    },
     scorer: { ...status.scorer },
     gateway: { ...status.gateway },
   };
@@ -65,9 +80,45 @@ export function updateMiningRuntimeStatus(patch: MiningRuntimeStatusPatch): void
   };
 }
 
+/**
+ * Point-in-time values that only the live runtime objects can answer: the
+ * last provider snapshot fetch and the gateway's session counters. Keeping a
+ * getter (not a snapshot) avoids a polling timer and never renders stale or
+ * invented values.
+ */
+export interface MiningGatewayObservability {
+  sessions: number;
+  sharesReceived: number;
+  pendingShares: number;
+  backpressureEvents: number;
+}
+
+export interface MiningObservabilitySnapshot {
+  providerStateFetchedAt: number | null;
+  gateway: MiningGatewayObservability | null;
+}
+
+let observabilitySource: (() => MiningObservabilitySnapshot) | null = null;
+
+export function setMiningObservabilitySource(
+  source: (() => MiningObservabilitySnapshot) | null,
+): void {
+  observabilitySource = source;
+}
+
+export function readMiningObservability(): MiningObservabilitySnapshot {
+  if (!observabilitySource) return { providerStateFetchedAt: null, gateway: null };
+  try {
+    return observabilitySource();
+  } catch {
+    return { providerStateFetchedAt: null, gateway: null };
+  }
+}
+
 /** Reset the process-wide registry; used by the server before startup and by tests. */
 export function resetMiningRuntimeStatus(): void {
   currentStatus = cloneStatus(initialStatus);
+  observabilitySource = null;
 }
 
 /** Public projection: component states only, with no reasons or configured URLs. */

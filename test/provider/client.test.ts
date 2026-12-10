@@ -256,6 +256,66 @@ describe("provider HTTP client", () => {
     expect(retryDelays).toEqual([1_000]);
   });
 
+  it("honours an HTTP-date Retry-After", async () => {
+    const tenantFixture: Tenant = { tenant: "glyphpool", float: 3_000_000, source: "tenant" };
+    const retryDelays: number[] = [];
+    const fixedNow = 1_700_000_000_000;
+    let calls = 0;
+    const mock = await server((_request, response) => {
+      calls += 1;
+      if (calls === 1) {
+        sendProblem(response, 429, "slow down", {
+          "Retry-After": new Date(fixedNow + 3_000).toUTCString(),
+        });
+        return;
+      }
+      sendJson(response, 200, tenantFixture);
+    });
+    const provider = client(mock.baseUrl, {
+      maxAttempts: 2,
+      now: () => fixedNow,
+      sleep: async (milliseconds) => {
+        retryDelays.push(milliseconds);
+      },
+    });
+
+    const tenant = await provider.tenant();
+
+    expect(tenant.tenant).toBe("glyphpool");
+    expect(calls).toBe(2);
+    expect(retryDelays).toEqual([3_000]);
+  });
+
+  it("retries a 425 Too Early response", async () => {
+    const tenantFixture: Tenant = { tenant: "glyphpool", float: 3_000_000, source: "tenant" };
+    let calls = 0;
+    const mock = await server((_request, response) => {
+      calls += 1;
+      if (calls === 1) {
+        sendProblem(response, 425, "too early");
+        return;
+      }
+      sendJson(response, 200, tenantFixture);
+    });
+    const provider = client(mock.baseUrl, { maxAttempts: 2 });
+
+    const tenant = await provider.tenant();
+
+    expect(tenant.tenant).toBe("glyphpool");
+    expect(calls).toBe(2);
+  });
+
+  it("forwards the supplied correlation request id", async () => {
+    const status: ServiceStatus = { mode: "live" };
+    const mock = await server((request, response) => {
+      expect(header(request, "x-request-id")).toBe("req-abc");
+      sendJson(response, 200, status);
+    });
+    const provider = client(mock.baseUrl);
+
+    await expect(provider.status({ requestId: "req-abc" })).resolves.toEqual(status);
+  });
+
   it("uses full-jitter exponential backoff for 503", async () => {
     const tenantFixture: Tenant = { tenant: "glyphpool", float: 3_000_000, source: "tenant" };
     const retryDelays: number[] = [];

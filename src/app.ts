@@ -1,8 +1,12 @@
 import { asc, count, desc, eq, gt } from "drizzle-orm";
 import { type Context, Hono } from "hono";
 import { cors } from "hono/cors";
+import { routePath } from "hono/route";
 import { uuidv7 } from "uuidv7";
 import packageJson from "../package.json" with { type: "json" };
+import { openApiDocument } from "./api/openapi.ts";
+import { readPublicNetwork } from "./api/public-network.ts";
+import { readPublicStats } from "./api/public-stats.ts";
 import { auth } from "./auth/index.ts";
 import {
   authRateLimitChecks,
@@ -13,9 +17,18 @@ import { configurationStatus, env, isProduction } from "./config.ts";
 import { db } from "./db/client.ts";
 import { miners, session as sessionTable, user } from "./db/schema.ts";
 import { ledgerRoutes } from "./ledger/routes.ts";
+import { readAdminMiningOverview, readMiningMetrics } from "./mining/admin.ts";
 import { registerMiningRoutes } from "./mining/artifacts.ts";
+import {
+  isMetricsAuthorized,
+  METRICS_CONTENT_TYPE,
+  metrics,
+  recordHttpRequest,
+  renderMetrics,
+} from "./observability/metrics.ts";
 import { checkReadiness } from "./readiness.ts";
 import { rigRoutes } from "./rigs/routes.ts";
+import { readAccountingMetrics } from "./runtime/accounting.ts";
 import { getMiningRuntimeStatus, publicMiningStatus } from "./runtime/status.ts";
 
 const SERVICE_NAME = "glyph-pool";
@@ -63,6 +76,19 @@ function problem(
 function requestIdFor(c: Context<AppEnv>): string {
   const incoming = c.req.header("X-Request-Id")?.trim();
   return incoming && REQUEST_ID_PATTERN.test(incoming) ? incoming : uuidv7();
+}
+
+/**
+ * Matched route template for metric labels, never the raw path: `/v1/tasks/…`
+ * must stay one series instead of one per content hash.
+ */
+function routeTemplate(c: Context<AppEnv>): string {
+  try {
+    const path = routePath(c, -1);
+    return path.length > 0 && path !== "*" && path !== "/*" ? path : "unmatched";
+  } catch {
+    return "unmatched";
+  }
 }
 
 function authRequired(c: Context<AppEnv>): Response {
@@ -147,6 +173,22 @@ export function createApp(): Hono<AppEnv> {
     await next();
   });
 
+  app.use("*", async (c, next) => {
+    const startedAt = performance.now();
+    let status = 500;
+    try {
+      await next();
+      status = c.res.status;
+    } finally {
+      recordHttpRequest(
+        c.req.method,
+        routeTemplate(c),
+        status,
+        Math.max(0, (performance.now() - startedAt) / 1000),
+      );
+    }
+  });
+
   app.use(
     "*",
     cors({
@@ -164,6 +206,61 @@ export function createApp(): Hono<AppEnv> {
   app.get("/readyz", async (c) => {
     const report = await checkReadiness();
     return c.json(report, report.ready ? 200 : 503, { "Cache-Control": "no-store" });
+  });
+
+  // Internal scrape endpoint. An unset token, a missing header and a bad token
+  // are indistinguishable from an unknown route so the endpoint is never
+  // advertised or usable without configuration.
+  app.get("/metrics", async (c) => {
+    if (!isMetricsAuthorized(c.req.header("Authorization"), env.METRICS_TOKEN)) {
+      return problem(c, 404, "not_found", "Not found", "The requested resource does not exist.");
+    }
+
+    const [readiness, mining, accounting] = await Promise.all([
+      checkReadiness(),
+      readMiningMetrics().catch(() => null),
+      readAccountingMetrics().catch(() => null),
+    ]);
+    const memory = process.memoryUsage();
+    const uptimeSeconds = process.uptime();
+    const body = renderMetrics(metrics, {
+      runtime: getMiningRuntimeStatus(),
+      readiness,
+      mining,
+      accounting,
+      now: Date.now(),
+      uptimeSeconds,
+      memory: { rss: memory.rss, heapUsed: memory.heapUsed, heapTotal: memory.heapTotal },
+      version: SERVICE_VERSION,
+      environment: env.NODE_ENV,
+    });
+
+    return c.body(body, 200, {
+      "Content-Type": METRICS_CONTENT_TYPE,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+  });
+
+  app.get("/openapi.json", (c) =>
+    c.json(openApiDocument, 200, { "Cache-Control": "public, max-age=300" }),
+  );
+
+  app.get("/v1/public/stats", async (c) => {
+    const [stats, network] = await Promise.all([readPublicStats(), readPublicNetwork()]);
+    return c.json(
+      {
+        status: "ok",
+        service: SERVICE_NAME,
+        version: SERVICE_VERSION,
+        environment: env.NODE_ENV,
+        mining: publicMiningStatus(),
+        ...stats,
+        ...(network === null ? {} : { network }),
+      },
+      200,
+      { "Cache-Control": "public, max-age=5, stale-while-revalidate=30" },
+    );
   });
 
   app.get("/v1/public/status", (c) =>
@@ -311,6 +408,33 @@ export function createApp(): Hono<AppEnv> {
       200,
       { "Cache-Control": "no-store" },
     );
+  });
+
+  app.get("/v1/admin/mining/overview", async (c) => {
+    const session = await resolveSession(c);
+    if (!session) return authRequired(c);
+    if (session.user.role !== "admin") {
+      return problem(
+        c,
+        403,
+        "forbidden",
+        "Forbidden",
+        "An admin role is required for this resource.",
+      );
+    }
+    const rawEpoch = c.req.query("epoch");
+    const epoch = rawEpoch === undefined ? null : Number(rawEpoch);
+    if (epoch !== null && (!Number.isInteger(epoch) || epoch < 0 || epoch > 1_000_000_000)) {
+      return problem(
+        c,
+        400,
+        "validation_failed",
+        "Invalid epoch",
+        "epoch must be a non-negative integer.",
+      );
+    }
+    const overview = await readAdminMiningOverview(epoch);
+    return c.json(overview, 200, { "Cache-Control": "no-store" });
   });
 
   app.notFound((c) =>

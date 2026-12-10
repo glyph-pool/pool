@@ -1,9 +1,8 @@
 # Cloudflare runtime
 
-Status: target architecture. The current production API is the Bun/Hono service
-on the origin VPS behind Cloudflare Tunnel; the web Worker proxies browser
-`/api/*` calls to it. The Worker + Durable Objects layout below is the migration
-target. Local development and Docker Compose run the same Hono app on Bun. The
+Status: target architecture. The production target is the Bun/Hono service on the origin VPS
+behind Cloudflare Tunnel; the web Worker proxies browser `/api/*` calls to it. Nothing described
+here is deployed yet. The Worker + Durable Objects layout below is the migration target. Local development and Docker Compose run the same Hono app on Bun. The
 C++ scorer, payout signer, and any long-running provider ingest worker stay on
 the origin VPS; they do not run in a Worker.
 
@@ -82,7 +81,8 @@ Set with `wrangler secret put` or the deployment environment, never in
 - `BETTER_AUTH_SECRET`
 - `PROVIDER_API_TOKEN`
 - `TURNSTILE_SECRET_KEY`
-- `SCORER_SHARED_SECRET` (if the Tunnel is additionally authenticated)
+- a scorer endpoint (`SCORER_URL`) is not required to be secret; the internal scorer is not
+  authenticated with a shared secret today
 - `PAYOUT_SIGNER_TOKEN` is **not** a Worker secret; the signer is a separate
   origin process with its own key and is not reachable from the Worker.
 

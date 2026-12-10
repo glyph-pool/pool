@@ -189,6 +189,15 @@ User (session auth):
 - `GET|PUT /v1/me/payout-destination`
 - `GET /v1/me/payouts`, `POST /v1/me/payouts`, `POST /v1/me/payouts/{id}/cancel`
 
+Rig (read-only, `Authorization: Bearer gpr_...`):
+
+- `GET /v1/rig/ledger/balance` — derived available/reserved/paid balance for the owning user
+- `GET /v1/rig/ledger/credits?epoch=&limit=` — confirmed credits; no user id or identity
+- `GET /v1/rig/ledger/payouts` — the owner's payout history without destination address or user id
+
+These are the only HTTP routes that accept the GPP/1 rig token, and they are GET-only. They expose
+no destination address, no user id and no mutations; all writes remain session-authenticated.
+
 Admin:
 
 - `PUT /v1/admin/accounting/modes`

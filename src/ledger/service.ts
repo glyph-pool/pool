@@ -261,6 +261,54 @@ export async function setMode(
   return { subjectType: input.subjectType, subjectId: input.subjectId, mode: input.mode };
 }
 
+/**
+ * Resolve the effective mode of several rigs owned by one user.
+ *
+ * One query reads the owner's default and every requested rig override, so a
+ * rig listing does not issue a statement per row. Missing rig rows inherit the
+ * owner mode; a missing owner row inherits the protocol default (`pplns`).
+ */
+export async function resolveRigModes(
+  userId: string,
+  rigIds: readonly string[],
+  executor: Executor = db,
+): Promise<Map<string, AccountingMode>> {
+  const uniqueRigIds = [...new Set(rigIds)];
+  const modes = new Map<string, AccountingMode>();
+  if (uniqueRigIds.length === 0) {
+    return modes;
+  }
+
+  const rows = await executor
+    .select({
+      subjectType: accountModes.subjectType,
+      subjectId: accountModes.subjectId,
+      mode: accountModes.mode,
+    })
+    .from(accountModes)
+    .where(
+      or(
+        and(eq(accountModes.subjectType, "user"), eq(accountModes.subjectId, userId)),
+        and(eq(accountModes.subjectType, "rig"), inArray(accountModes.subjectId, uniqueRigIds)),
+      ),
+    );
+
+  let defaultMode: AccountingMode = "pplns";
+  const rigModes = new Map<string, AccountingMode>();
+  for (const row of rows) {
+    if (row.mode !== "solo" && row.mode !== "pplns") continue;
+    if (row.subjectType === "user" && row.subjectId === userId) {
+      defaultMode = row.mode;
+    } else if (row.subjectType === "rig") {
+      rigModes.set(row.subjectId, row.mode);
+    }
+  }
+  for (const rigId of uniqueRigIds) {
+    modes.set(rigId, rigModes.get(rigId) ?? defaultMode);
+  }
+  return modes;
+}
+
 export async function getMode(
   subjectType: ModeSubjectType,
   subjectId: string,

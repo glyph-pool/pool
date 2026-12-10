@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ANN_BYTES } from "../protocol/constants.ts";
+import { ANN_BYTES, MAX_UINT64 } from "../protocol/constants.ts";
 import {
   assertServableJob,
   clearsRatingFloor,
@@ -166,6 +166,34 @@ describe("job payload shift compatibility", () => {
     };
     delete legacy.parent.shift;
     expect(miningJobFromPayload(legacy as never).parent.shift).toBe(0);
+  });
+
+  it("rejects a job whose scalar bounds cannot be served", () => {
+    expect(() => assertServableJob(makeJob({ jobId: "not-a-ulid" }))).toThrow(/ULID/);
+    expect(() => assertServableJob(makeJob({ epoch: -1 }))).toThrow(/epoch/);
+    expect(() =>
+      assertServableJob(makeJob({ anchor: { tick: -1, digest: new Uint8Array(32) } })),
+    ).toThrow(/anchor tick/);
+    expect(() => assertServableJob(makeJob({ task: { ...makeJob().task, sizeBytes: 0 } }))).toThrow(
+      /artifact size/,
+    );
+    expect(() =>
+      assertServableJob(
+        makeJob({ task: { ...makeJob().task, artifactUrl: "http://insecure.example/task" } }),
+      ),
+    ).toThrow(/HTTPS/);
+    expect(() => assertServableJob(makeJob({ nonce: { min: -1n, max: 255n } }))).toThrow(
+      /nonce range/,
+    );
+    expect(() => assertServableJob(makeJob({ nonce: { min: 0n, max: MAX_UINT64 + 1n } }))).toThrow(
+      /nonce range/,
+    );
+    expect(() =>
+      assertServableJob(makeJob({ parent: { ...makeJob().parent, index: ROOT_PARENT_INDEX + 1 } })),
+    ).toThrow(/parent index/);
+    expect(() =>
+      assertServableJob(makeJob({ parent: { ...makeJob().parent, score: -1n } })),
+    ).toThrow(/parent score/);
   });
 
   it("requires the root sentinel and a bounded parent shift", () => {

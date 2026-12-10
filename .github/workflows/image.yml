@@ -1,0 +1,34 @@
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "package.json"
+      - "bun.lock"
+      - "src/**"
+      - "drizzle/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: image
+    uses: glyph-pool/.github/.github/workflows/docker-publish.yml@main
+    with:
+      image: pool
+      context: .
+      dockerfile: Dockerfile
+      platforms: linux/amd64

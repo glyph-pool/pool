@@ -449,15 +449,18 @@ describe("ProviderSubmissionWorker", () => {
     expect((await shareRow(firstShare))?.status).toBe("accepted");
     const duplicate = await shareRow(secondShare);
     expect(duplicate?.final).toBe(true);
-    expect(duplicate?.status).toBe("rejected");
+    expect(duplicate?.status).toBe("stale");
     const duplicateVerdict = (await shareVerdicts(secondShare)).find(
       (verdict) => verdict.stage === "provider",
     );
     expect(duplicateVerdict).toMatchObject({
+      status: "stale",
       reasonCode: "SHARE_DUPLICATE",
-      duplicate: true,
+      duplicate: false,
       credit: null,
     });
+    // The duplicate share never gets its own submission journal row.
+    expect(await submissionRow(secondShare)).toBeUndefined();
   });
 
   it("keeps a pending provider verdict pending and resolves it by lookup without resubmitting", async () => {
@@ -568,7 +571,7 @@ describe("ProviderSubmissionWorker", () => {
     expect(provider.submissions).toHaveLength(1);
   });
 
-  it("turns a retraction before onchain into a final rejection with no credit", async () => {
+  it("turns a parent-gone retraction before onchain into a final stale verdict", async () => {
     clock = 19_000_000;
     const { provider, userId, job, worker } = await setup();
     provider.submitReply = defaultAcceptedReply;
@@ -600,12 +603,18 @@ describe("ProviderSubmissionWorker", () => {
     await worker.runOnce();
     const share = await shareRow(shareId);
     expect(share?.final).toBe(true);
-    expect(share?.status).toBe("rejected");
+    expect(share?.status).toBe("stale");
     const providerVerdict = (await shareVerdicts(shareId)).find(
       (verdict) => verdict.stage === "provider",
     );
-    expect(providerVerdict).toMatchObject({ status: "rejected", credit: null });
-    expect((await submissionRow(shareId))?.state).toBe("rejected");
+    expect(providerVerdict).toMatchObject({
+      status: "stale",
+      reasonCode: "PROVIDER_STALE",
+      credit: null,
+    });
+    const journal = await submissionRow(shareId);
+    expect(journal?.state).toBe("stale");
+    expect(journal?.providerVerdict).toBe("parent_gone");
   });
 
   it("submits a shifted share above the frame-0 threshold and credits by weight", async () => {
@@ -629,5 +638,81 @@ describe("ProviderSubmissionWorker", () => {
       (verdict) => verdict.stage === "provider",
     );
     expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3).toString());
+  });
+
+  it("blocks a share whose job has no provider identity mapping", async () => {
+    clock = 21_000_000;
+    const { provider, userId, job, worker } = await setup();
+    await db.delete(providerJobIdentities).where(eq(providerJobIdentities.jobId, job.jobId));
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 12n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    const summary = await worker.runOnce();
+    expect(summary.blocked).toBe(1);
+    expect(provider.submissions).toHaveLength(0);
+    expect((await shareRow(shareId))?.final).toBe(false);
+    const row = await submissionRow(shareId);
+    expect(row?.state).toBe("blocked");
+    expect(row?.identity).toBe("");
+    expect(row?.lastError).toContain("provider identity");
+  });
+
+  it("blocks a share whose identity mapping disagrees with the job", async () => {
+    clock = 22_000_000;
+    const { provider, userId, job, worker } = await setup();
+    await db
+      .update(providerJobIdentities)
+      .set({ epoch: job.epoch + 1 })
+      .where(eq(providerJobIdentities.jobId, job.jobId));
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 13n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    const summary = await worker.runOnce();
+    expect(summary.blocked).toBe(1);
+    expect(provider.submissions).toHaveLength(0);
+    expect((await shareRow(shareId))?.final).toBe(false);
+    const row = await submissionRow(shareId);
+    expect(row?.state).toBe("blocked");
+    expect(row?.lastError).toContain("mapping epoch");
+  });
+
+  it("finalizes an accepted share stale when the onchain receipt never appears within the window", async () => {
+    clock = 23_000_000;
+    const { provider, userId, job, worker } = await setup();
+    provider.lookupReply = () => ({ status: 200, body: { count: 0, solutions: null } });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 14n,
+      score: 4_000n,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    expect((await submissionRow(shareId))?.state).toBe("accepted_uncommitted");
+    expect((await shareRow(shareId))?.final).toBe(false);
+    expect(provider.submissions).toHaveLength(1);
+
+    clock += 3_700_000;
+    await worker.runOnce();
+    const share = await shareRow(shareId);
+    expect(share?.final).toBe(true);
+    expect(share?.status).toBe("stale");
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict).toMatchObject({
+      status: "stale",
+      reasonCode: "PROVIDER_UNCOMMITTED",
+      credit: null,
+    });
+    expect(provider.submissions).toHaveLength(1);
   });
 });

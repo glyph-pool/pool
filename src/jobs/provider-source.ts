@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
@@ -112,6 +112,8 @@ interface ProviderState {
   taskData: AntTaskData | null;
   seeds: PoolAssignmentSeed[];
   fetchedAt: number;
+  /** True only when a failed refresh served this cached state inside the grace. */
+  stale: boolean;
 }
 
 interface EpochFingerprint {
@@ -145,6 +147,8 @@ interface TreeScanState {
   /** Cursor of the last page read, used to probe for newly committed nodes. */
   lastPageCursor: number | undefined;
   atEnd: boolean;
+  /** Whether the provider returned any node for this identity/epoch. */
+  observedNodes: boolean;
   nodes: Map<string, AntTreeNode>;
 }
 
@@ -220,12 +224,18 @@ export class ProviderJobSource implements JobSource {
 
   #state: ProviderState | null = null;
   #refreshPromise: Promise<ProviderState> | null = null;
+  /**
+   * Set by a provider SSE phase/anchor event. The next refresh bypasses the
+   * poll interval; an in-flight refresh consumes the flag for the next call so
+   * the stale-grace state is never dropped mid-fetch.
+   */
+  #refreshRequested = false;
   readonly #rootAnn = new Map<string, Uint8Array>();
   readonly #parentAnn = new Map<string, Uint8Array>();
   readonly #lastJobAt = new Map<string, number>();
   readonly #treeScans = new Map<string, TreeScanState>();
   readonly #artifacts = new Map<string, StoredGlyphTaskArtifact>();
-  readonly #jobCache = new Map<string, MiningJob>();
+  readonly #jobCache = new Map<string, { job: MiningJob; userId: string }>();
   readonly #epochFingerprints = new Map<number, EpochFingerprint>();
   readonly #taskFingerprints = new Map<string, string>();
   readonly #pendingSnapshots = new Map<string, Promise<JobSnapshot>>();
@@ -302,7 +312,16 @@ export class ProviderJobSource implements JobSource {
     const artifact = await this.#taskArtifact(state);
     const shiftLimit = state.taskData.shiftLimit;
     if (shiftLimit === undefined) return empty;
-    const job = await this.#jobFor(state, epoch, seed, artifact, identity, shiftLimit, now);
+    const job = await this.#jobFor(
+      state,
+      epoch,
+      seed,
+      artifact,
+      identity,
+      shiftLimit,
+      now,
+      state.stale,
+    );
     return {
       epoch,
       job,
@@ -342,11 +361,23 @@ export class ProviderJobSource implements JobSource {
     return { pool, network, effectiveFrom: state.fetchedAt };
   }
 
+  /** Ask the next snapshot to refresh instead of waiting for the poll interval. */
+  requestRefresh(): void {
+    this.#refreshRequested = true;
+  }
+
+  /** Provider state fetch time; null until the first successful refresh. */
+  lastFetchedAt(): number | null {
+    return this.#state?.fetchedAt ?? null;
+  }
+
   async #refresh(now: number): Promise<ProviderState> {
-    if (this.#state && now - this.#state.fetchedAt < this.#refreshIntervalMs) {
+    const forced = this.#refreshRequested;
+    if (!forced && this.#state && now - this.#state.fetchedAt < this.#refreshIntervalMs) {
       return this.#state;
     }
     if (this.#refreshPromise) return await this.#refreshPromise;
+    this.#refreshRequested = false;
 
     const promise = this.#fetchState(now);
     this.#refreshPromise = promise;
@@ -358,7 +389,7 @@ export class ProviderJobSource implements JobSource {
       return state;
     } catch (error) {
       if (this.#state && now - this.#state.fetchedAt <= this.#staleGraceMs) {
-        return this.#state;
+        return { ...this.#state, stale: true };
       }
       if (error instanceof JobSourceUnavailableError) throw error;
       throw new JobSourceUnavailableError(
@@ -461,7 +492,7 @@ export class ProviderJobSource implements JobSource {
       this.#taskFingerprints.set(taskKey, fingerprint);
     }
 
-    return { context, assignments, anchor, taskData, seeds, fetchedAt: now };
+    return { context, assignments, anchor, taskData, seeds, fetchedAt: now, stale: false };
   }
 
   #assertEpochFingerprint(context: AntContext): void {
@@ -497,6 +528,14 @@ export class ProviderJobSource implements JobSource {
     const managed = () =>
       this.#database.select({ id: providerJobIdentities.jobId }).from(providerJobIdentities);
 
+    // A job from an older epoch is stale whatever the provider is doing now.
+    await this.#database
+      .update(jobs)
+      .set({ cancelledAt: at, cancelReason: "replaced" })
+      .where(
+        and(isNull(jobs.cancelledAt), lt(jobs.epoch, currentEpoch), inArray(jobs.id, managed())),
+      );
+
     if (phaseOf(state.context) !== "mining") {
       await this.#database
         .update(jobs)
@@ -506,20 +545,19 @@ export class ProviderJobSource implements JobSource {
         );
     } else if (state.anchor.status === "ok") {
       const anchorTick = state.anchor.tick;
-      if (anchorTick === undefined) return;
-      await this.#database
-        .update(jobs)
-        .set({ cancelledAt: at, cancelReason: "replaced" })
-        .where(
-          and(
-            isNull(jobs.cancelledAt),
-            or(
-              lt(jobs.epoch, currentEpoch),
-              and(eq(jobs.epoch, currentEpoch), lt(jobs.anchorTick, anchorTick)),
+      if (anchorTick !== undefined) {
+        await this.#database
+          .update(jobs)
+          .set({ cancelledAt: at, cancelReason: "replaced" })
+          .where(
+            and(
+              isNull(jobs.cancelledAt),
+              eq(jobs.epoch, currentEpoch),
+              lt(jobs.anchorTick, anchorTick),
+              inArray(jobs.id, managed()),
             ),
-            inArray(jobs.id, managed()),
-          ),
-        );
+          );
+      }
     }
 
     await this.#database
@@ -654,12 +692,21 @@ export class ProviderJobSource implements JobSource {
     identity: RigIdentity,
     shiftLimit: number,
     now: number,
+    staleState: boolean,
   ): Promise<MiningJob | null> {
     const taskData = state.taskData;
     if (!taskData) throw new JobSourceUnavailableError("provider task data is unavailable");
     const cacheKey = `${state.context.epoch}:${state.anchor.tick}:${seed.identity}`;
     const cached = this.#jobCache.get(cacheKey);
-    if (cached && cached.deadline > now) return cached;
+    // The identity lease can be taken over by another rig after it expires; a
+    // job persisted for the previous user must not be served to a new one.
+    if (cached && cached.userId === identity.userId && cached.job.deadline > now) {
+      return cached.job;
+    }
+    // A cached snapshot inside the stale grace may only serve its existing job.
+    // Issuing new work from provider state the pool cannot re-verify would
+    // risk the deposit on a rotated anchor.
+    if (staleState) return null;
 
     // One identity can effectively land one solution per tick; spacing job
     // issuance keeps the pool from churning parent ANNs and depositing work on
@@ -717,14 +764,30 @@ export class ProviderJobSource implements JobSource {
     };
     assertServableJob(job);
 
-    if (cached) {
-      await this.#database
-        .update(jobs)
-        .set({ cancelledAt: new Date(now), cancelReason: "replaced" })
-        .where(and(eq(jobs.id, cached.jobId), isNull(jobs.cancelledAt)));
-    }
-
     await this.#miningStore.saveJob(job, identity.userId, epoch);
+    // Retire any previous job for this identity at the same anchor, including
+    // jobs issued before a process restart (the in-memory cache is then empty).
+    await this.#database
+      .update(jobs)
+      .set({ cancelledAt: new Date(now), cancelReason: "replaced" })
+      .where(
+        and(
+          isNull(jobs.cancelledAt),
+          inArray(
+            jobs.id,
+            this.#database
+              .select({ id: providerJobIdentities.jobId })
+              .from(providerJobIdentities)
+              .where(
+                and(
+                  eq(providerJobIdentities.identity, seed.identity),
+                  eq(providerJobIdentities.epoch, job.epoch),
+                  eq(providerJobIdentities.anchorTick, anchorTick),
+                ),
+              ),
+          ),
+        ),
+      );
     await this.#database
       .insert(providerJobIdentities)
       .values({
@@ -747,6 +810,8 @@ export class ProviderJobSource implements JobSource {
     const mapped = await this.#database
       .select({
         identity: providerJobIdentities.identity,
+        epoch: providerJobIdentities.epoch,
+        anchorTick: providerJobIdentities.anchorTick,
         pooledScore: providerJobIdentities.poolThreshold,
         taskShiftLimit: providerJobIdentities.taskShiftLimit,
         parentTick: providerJobIdentities.parentTick,
@@ -760,6 +825,8 @@ export class ProviderJobSource implements JobSource {
     if (
       !row ||
       row.identity !== seed.identity ||
+      row.epoch !== job.epoch ||
+      row.anchorTick !== job.anchor.tick ||
       BigInt(row.pooledScore) !== job.thresholds.pool ||
       row.taskShiftLimit !== shiftLimit ||
       row.parentTick !== job.parent.tick ||
@@ -773,7 +840,7 @@ export class ProviderJobSource implements JobSource {
 
     await this.#recordParentUse(seed, state.context.epoch, parent, now);
     this.#lastJobAt.set(identityKey, now);
-    this.#jobCache.set(cacheKey, job);
+    this.#jobCache.set(cacheKey, { job, userId: identity.userId });
     return job;
   }
 
@@ -879,6 +946,7 @@ export class ProviderJobSource implements JobSource {
         cursor: undefined,
         lastPageCursor: undefined,
         atEnd: false,
+        observedNodes: false,
         nodes: new Map(),
       };
       this.#treeScans.set(key, scan);
@@ -905,7 +973,9 @@ export class ProviderJobSource implements JobSource {
       if (!Number.isSafeInteger(tree.tick) || tree.tick < anchorTick) {
         throw new JobSourceUnavailableError("provider tree predates the anchor");
       }
-      for (const node of tree.nodes ?? []) {
+      const pageNodes = tree.nodes ?? [];
+      if (pageNodes.length > 0) scan.observedNodes = true;
+      for (const node of pageNodes) {
         if (!isUsableTreeNode(node)) continue;
         scan.nodes.set(`${node.selfTick}:${node.selfIndex}`, node);
       }
@@ -927,6 +997,9 @@ export class ProviderJobSource implements JobSource {
     if (!reachedEnd) scan.cursor = cursor;
     this.#pruneTreeNodes(scan);
     if (!scan.atEnd) return null;
+    // A non-empty tree with no usable node must fail closed, never fall back
+    // to the virtual root: that would discard inherited shift.
+    if (scan.observedNodes && scan.nodes.size === 0) return null;
     return [...scan.nodes.values()];
   }
 

@@ -1,10 +1,11 @@
 # GPP/1 in the pool
 
-Status: implemented through the gateway slice. The codec lives in `src/protocol`, the session
-gateway and persistence in `src/mining`, and the HTTP artifact surface is registered from
-`src/mining/artifacts.ts`. Provider job projection and native scorer wiring are injected
-boundaries (`JobSource`, `ShareScorer`); until those are wired the pool serves no jobs and all
-shares receive a typed retryable error instead of credit.
+Status: implemented through the gateway, provider job source and provider submission worker. The
+codec lives in `src/protocol`, the session gateway and persistence in `src/mining`, the HTTP
+artifact surface in `src/mining/artifacts.ts`, and job projection/submission in `src/jobs`. The
+provider job source and scorer are injected boundaries (`JobSource`, `ShareScorer`); when either is
+not configured or ready, the pool serves no jobs and returns a typed retryable error instead of
+credit.
 
 ## 1. Source of truth
 
@@ -14,7 +15,7 @@ The canonical protocol is the separate [`protocol`](https://github.com/glyph-poo
 | --- | --- |
 | `spec/00-overview.md` | Goals, actors, trust boundaries, provider/pool split |
 | `spec/01-transport.md` | WSS, binary frames, MessagePack profile, limits, close codes |
-| `spec/02-handshake.md` | `hello`/`welcome`, auth, version/capability negotiation, resume (the pool substitutes a rig token for the fixture bearer) |
+| `spec/02-handshake.md` | `hello`/`welcome`, rig-token auth, version/capability negotiation, resume |
 | `spec/03-messages.md` | Envelope and message registry |
 | `spec/04-jobs-shares.md` | Jobs, tasks, shares, dedup, verdicts, credit |
 | `spec/05-errors.md` | Error and close codes, retry semantics |
@@ -71,14 +72,17 @@ sequenceDiagram
   There is no better-auth session, cookie, bearer-header, or username/password fallback on GPP/1.
   The credential is never in the URL or an HTTP header for GPP/1, and it is never logged.
 - The pool closes with `AUTH_REQUIRED` (4000) if `hello` does not arrive within 10 s, and with the
-  matching error/close code for invalid or expired tokens.
+  matching error/close code for invalid or revoked tokens.
 - The pool sends `welcome` before any other message, then `epoch`, `job` (if active) and
-  `difficulty`. `welcome.rigId` and `welcome.userId` are additive identification fields; the
-  protocol fixture schema does not know them, so strict fixture validators ignore them.
+  `difficulty`. The runtime adds `welcome.rigId` and `welcome.userId` as runtime-only
+  identification fields; they are outside the canonical `welcome.schema.json` and fixtures, so a
+  strict fixture-based validator only sees them on live traffic. Miners ignore unknown `welcome`
+  fields.
 - A second `hello` on the same connection is a protocol violation (4004); renegotiation requires a
   reconnect.
-- Session auth is rechecked against better-auth expiry during the connection; expiry closes with
-  `AUTH_EXPIRED` (4002).
+- Session auth is the rig token validated at handshake; revocation takes effect on the next
+  handshake, and there is no in-session credential expiry. A pool-imposed session lifetime closes
+  with `AUTH_EXPIRED` (4002).
 
 Pool-side session state is in-process for the current single-instance runtime: user/rig binding,
 negotiated capabilities, current job, in-flight share IDs, liveness timestamps, and resume tokens
@@ -142,9 +146,10 @@ working without it. The pool never grants a capability mid-session.
    `SHIFT_ABOVE_LIMIT`, or `PARENT_NOT_BEATEN` respectively.
 5. Send the provisional `stage: "pool"`, `final: false`, `accepted` verdict only when
    `gpp/two-stage-verdict-1` was granted. Without it no provisional verdict is fabricated.
-6. The provider submission path is not part of this slice. Accepted shares remain pending with no
-   `credit`; the gateway sends a retryable `PROVIDER_UNAVAILABLE` for clients without two-stage.
-   No final verdict and no credit are invented while `ShareScorer`/provider wiring is absent.
+6. The provider submission worker submits accepted, non-final shares with a durable idempotency
+   key and polls the provider until the verdict and on-chain commit resolve. Until a provider
+   accept is confirmed on-chain (or reconciled at epoch close), the share stays non-final with no
+   `credit`. No final verdict and no credit are invented while the provider is unavailable.
 
 `job` thresholds are immutable for the life of the job. A `difficulty` update applies to the next
 job, never retroactively.
@@ -270,5 +275,5 @@ provider states is defined in [PROVIDER.md](PROVIDER.md).
 - No task bytes inlined per job beyond the ANN bytes the spec places in `job.parent.ann`.
 - No credit based on hashrate reports, self-reported scores or unverified shares.
 - No browser GPP/1 session; web uses cookie HTTP APIs and rig creation only.
-- No provider submission or final provider verdict is fabricated while the `ShareScorer` and
-  provider job source remain unwired; the default scorer returns `SCORER_UNAVAILABLE`.
+- No provider submission, final verdict, or credit is fabricated when the scorer or provider is
+  unavailable; the share stays pending and the miner gets a typed retryable error.

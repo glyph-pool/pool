@@ -1,9 +1,11 @@
 import type { Server } from "bun";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { closeDatabase, db } from "../db/client.ts";
 import { user } from "../db/schema.ts";
+import { accountModes, ledgerAuditEvents } from "../ledger/schema.ts";
+import { getMode } from "../ledger/service.ts";
 import {
   decodeMessage,
   type Envelope,
@@ -14,7 +16,8 @@ import {
   POOL_CAPABILITIES,
   ulid,
 } from "../protocol/index.ts";
-import { createRig } from "../rigs/index.ts";
+import { createRig, type RigIdentity } from "../rigs/index.ts";
+import type { HandshakeAdmission } from "./admission.ts";
 import {
   createMiningGateway,
   type GppSocketData,
@@ -22,12 +25,15 @@ import {
   type MiningGatewayOptions,
 } from "./gateway.ts";
 import { sha256 } from "./hash.ts";
-import { jobs, shares } from "./schema.ts";
+import { jobs, shares, verdicts } from "./schema.ts";
 import { miningStore } from "./store.ts";
 import {
+  type EpochState,
+  type JobSnapshot,
   type JobSource,
   type MiningJob,
   ScorerUnavailableError,
+  type ShareScore,
   type ShareScorer,
   type ShareScoringInput,
 } from "./types.ts";
@@ -120,6 +126,68 @@ class UnavailableScorer implements ShareScorer {
   }
 }
 
+class MutableJobSource implements JobSource {
+  snapshot: JobSnapshot;
+  calls = 0;
+  constructor(snapshot: JobSnapshot) {
+    this.snapshot = snapshot;
+  }
+  async snapshotFor(): Promise<JobSnapshot> {
+    this.calls += 1;
+    return this.snapshot;
+  }
+}
+
+class GatedScorer implements ShareScorer {
+  readonly entered = Promise.withResolvers<void>();
+  readonly release = Promise.withResolvers<void>();
+  calls = 0;
+  async scoreShare(): Promise<ShareScore> {
+    this.calls += 1;
+    this.entered.resolve();
+    await this.release.promise;
+    return { score: DEFAULT_SCORE, shift: 0, parent: { score: 5_000n, shift: 0 } };
+  }
+}
+
+class MalformedScorer implements ShareScorer {
+  async scoreShare(): Promise<ShareScore> {
+    return { score: 4_350 as unknown as bigint, shift: 0 };
+  }
+}
+
+function makeSnapshot(job: MiningJob | null, overrides: Partial<JobSnapshot> = {}): JobSnapshot {
+  const now = Date.now();
+  return {
+    epoch: {
+      epoch: job?.epoch ?? 243,
+      phase: "mining",
+      startsAt: now - 1_000,
+      endsAt: now + 3_600_000,
+    },
+    job,
+    difficulty: {
+      pool: DEFAULT_POOL_THRESHOLD,
+      network: 1_000_000n,
+      effectiveFrom: now - 1_000,
+    },
+    epochMiningSeed: new Uint8Array(32).fill(0x5c),
+    shiftLimit: 6,
+    ...overrides,
+  };
+}
+
+function makeEpoch(overrides: Partial<EpochState> = {}): EpochState {
+  const now = Date.now();
+  return {
+    epoch: 243,
+    phase: "mining",
+    startsAt: now - 1_000,
+    endsAt: now + 3_600_000,
+    ...overrides,
+  };
+}
+
 interface Waiter {
   type: MessageType;
   resolve: (envelope: Envelope) => void;
@@ -206,6 +274,7 @@ class TestClient {
 const clients: WebSocket[] = [];
 const servers: Server<GppSocketData>[] = [];
 const userIds: string[] = [];
+const rigIds: string[] = [];
 
 async function startHarness(options: MiningGatewayOptions) {
   const gateway = createMiningGateway(options);
@@ -235,6 +304,7 @@ async function createIdentity(): Promise<{ userId: string; rigId: string; token:
   });
   const issued = await createRig(userId, "test-rig");
   userIds.push(userId);
+  rigIds.push(issued.rig.id);
   return { userId, rigId: issued.rig.id, token: issued.token };
 }
 
@@ -279,7 +349,14 @@ afterEach(async () => {
   for (const server of servers.splice(0)) {
     await server.stop(true);
   }
-  for (const userId of userIds.splice(0)) {
+  const cleanedUserIds = userIds.splice(0);
+  const cleanedRigIds = rigIds.splice(0);
+  const subjectIds = [...cleanedUserIds, ...cleanedRigIds];
+  if (subjectIds.length > 0) {
+    await db.delete(accountModes).where(inArray(accountModes.subjectId, subjectIds));
+    await db.delete(ledgerAuditEvents).where(inArray(ledgerAuditEvents.targetId, subjectIds));
+  }
+  for (const userId of cleanedUserIds) {
     await db.delete(shares).where(eq(shares.userId, userId));
     await db.delete(jobs).where(eq(jobs.userId, userId));
     await db.delete(user).where(eq(user.id, userId));
@@ -368,6 +445,58 @@ describeWithBun("GPP/1 gateway authentication", () => {
     expect(error.payload).toMatchObject({ code: "VERSION_UNSUPPORTED" });
     const close = await client.nextType("close");
     expect(close.payload).toMatchObject({ code: 4003 });
+  });
+});
+
+describeWithBun("GPP/1 accounting mode", () => {
+  it("records the chosen mode for the authenticated rig before welcome", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", { ...helloPayload(identity.token), accountingMode: "solo" });
+
+    const welcome = await client.nextType("welcome");
+    expect(welcome.payload).toMatchObject({ rigId: identity.rigId, userId: identity.userId });
+    await expect(getMode("rig", identity.rigId)).resolves.toBe("solo");
+
+    const audits = await db
+      .select()
+      .from(ledgerAuditEvents)
+      .where(eq(ledgerAuditEvents.targetId, identity.rigId));
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
+      actorType: "user",
+      actorId: identity.userId,
+      action: "accounting.mode.set",
+      targetType: "rig",
+      targetId: identity.rigId,
+      metadata: { mode: "solo" },
+    });
+  });
+
+  it("rejects an unknown mode without creating a mode row", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+    });
+    const client = await TestClient.connect(harness.port);
+    client.sendRaw(
+      client.rawEnvelope("hello", {
+        ...helloPayload(identity.token),
+        accountingMode: "mixed",
+      }),
+    );
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "INVALID_PAYLOAD" });
+    await expect(getMode("rig", identity.rigId)).resolves.toBeNull();
+
+    client.send("hello", helloPayload(identity.token));
+    await expect(client.nextType("welcome")).resolves.toBeDefined();
   });
 });
 
@@ -761,5 +890,804 @@ describeWithBun("GPP/1 resume", () => {
     expect(error.payload).toMatchObject({ code: "RESUME_UNKNOWN" });
     const close = await thirdClient.nextType("close");
     expect(close.payload).toMatchObject({ code: 4008 });
+  });
+});
+
+describeWithBun("GPP/1 job lifecycle", () => {
+  it("retires a superseded job with job_cancel and serves the replacement", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const epoch = makeEpoch({ startsAt: clock.value - 1_000, endsAt: clock.value + 3_600_000 });
+    const first = makeJob({ issuedAt: clock.value - 1_000, deadline: clock.value + 60_000 });
+    const source = new MutableJobSource(makeSnapshot(first, { epoch }));
+    const harness = await startHarness({
+      jobSource: source,
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    expect(jobId).toBe(first.jobId);
+
+    const second = makeJob({ issuedAt: clock.value, deadline: clock.value + 60_000 });
+    source.snapshot = makeSnapshot(second, { epoch });
+    await harness.gateway.refreshSessions();
+
+    const cancel = await client.nextType("job_cancel");
+    expect(cancel.payload).toMatchObject({
+      jobId: first.jobId,
+      reason: "replaced",
+      replacementJobId: second.jobId,
+    });
+    const replacement = await client.nextType("job");
+    expect((replacement.payload as { jobId: string }).jobId).toBe(second.jobId);
+    await expect(client.nextType("epoch", 250)).rejects.toThrow(/timed out/);
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: first.jobId,
+      nonce: "1",
+      solution: solution(20),
+    });
+    const stale = await client.nextType("verdict");
+    expect(stale.payload).toMatchObject({ status: "stale", final: true, reasonCode: "JOB_STALE" });
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: second.jobId,
+      nonce: "2",
+      solution: solution(21),
+    });
+    const accepted = await client.nextType("verdict");
+    expect(accepted.payload).toMatchObject({ status: "accepted", stage: "pool", final: false });
+  });
+
+  it("retires the current job when the epoch stops mining", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const epoch = makeEpoch({ startsAt: clock.value - 1_000, endsAt: clock.value + 3_600_000 });
+    const first = makeJob({ issuedAt: clock.value - 1_000, deadline: clock.value + 60_000 });
+    const source = new MutableJobSource(makeSnapshot(first, { epoch }));
+    const harness = await startHarness({
+      jobSource: source,
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    source.snapshot = makeSnapshot(null, { epoch: { ...epoch, phase: "closing" } });
+    await harness.gateway.refreshSessions();
+
+    const cancel = await client.nextType("job_cancel");
+    expect(cancel.payload).toMatchObject({ jobId: first.jobId, reason: "epoch_closed" });
+    const closing = await client.nextType("epoch");
+    expect(closing.payload).toMatchObject({ epoch: 243, phase: "closing" });
+    await expect(client.nextType("job", 250)).rejects.toThrow(/timed out/);
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: first.jobId,
+      nonce: "3",
+      solution: solution(22),
+    });
+    const stale = await client.nextType("verdict");
+    expect(stale.payload).toMatchObject({ status: "stale", final: true, reasonCode: "JOB_STALE" });
+  });
+
+  it("keeps a still-valid job across a transient provider withdrawal", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const epoch = makeEpoch({ startsAt: clock.value - 1_000, endsAt: clock.value + 3_600_000 });
+    const first = makeJob({ issuedAt: clock.value - 1_000, deadline: clock.value + 60_000 });
+    const source = new MutableJobSource(makeSnapshot(first, { epoch }));
+    const harness = await startHarness({
+      jobSource: source,
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    source.snapshot = makeSnapshot(null, { epoch });
+    await harness.gateway.refreshSessions();
+    await expect(client.nextType("job_cancel", 250)).rejects.toThrow(/timed out/);
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: first.jobId,
+      nonce: "4",
+      solution: solution(23),
+    });
+    const accepted = await client.nextType("verdict");
+    expect(accepted.payload).toMatchObject({ status: "accepted", stage: "pool", final: false });
+
+    clock.value = first.deadline + 1;
+    await harness.gateway.refreshSessions();
+
+    const cancel = await client.nextType("job_cancel");
+    expect(cancel.payload).toMatchObject({ jobId: first.jobId, reason: "expired" });
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: first.jobId,
+      nonce: "5",
+      solution: solution(24),
+    });
+    const stale = await client.nextType("verdict");
+    expect(stale.payload).toMatchObject({ status: "stale", final: true, reasonCode: "JOB_STALE" });
+  });
+
+  it("keeps serving the current job when a refresh payload is invalid", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const epoch = makeEpoch({ startsAt: clock.value - 1_000, endsAt: clock.value + 3_600_000 });
+    const first = makeJob({ issuedAt: clock.value - 1_000, deadline: clock.value + 60_000 });
+    const source = new MutableJobSource(makeSnapshot(first, { epoch }));
+    const harness = await startHarness({
+      jobSource: source,
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    source.snapshot = makeSnapshot(first, { epoch, shiftLimit: 500 });
+    await harness.gateway.refreshSessions();
+    const shiftError = await client.nextType("error");
+    expect(shiftError.payload).toMatchObject({ code: "PROVIDER_UNAVAILABLE", retryable: true });
+
+    source.snapshot = makeSnapshot(first, { epoch, epochMiningSeed: new Uint8Array(31) });
+    await harness.gateway.refreshSessions();
+    const seedError = await client.nextType("error");
+    expect(seedError.payload).toMatchObject({ code: "PROVIDER_UNAVAILABLE", retryable: true });
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: first.jobId,
+      nonce: "6",
+      solution: solution(25),
+    });
+    const accepted = await client.nextType("verdict");
+    expect(accepted.payload).toMatchObject({ status: "accepted", stage: "pool", final: false });
+  });
+
+  it("cancels the served job when the pool drains", async () => {
+    const identity = await createIdentity();
+    const job = makeJob();
+    const harness = await startHarness({
+      jobSource: makeJobSource(job),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    const closed = client.closed;
+    harness.gateway.closeAll();
+
+    const cancel = await client.nextType("job_cancel");
+    expect(cancel.payload).toMatchObject({ jobId: job.jobId, reason: "draining" });
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({
+      code: "SERVER_DRAINING",
+      retryable: true,
+      retryAfterMs: 5_000,
+    });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4009, reconnectAfterMs: 5_000 });
+    await expect(closed).resolves.toMatchObject({ code: 4009 });
+    expect(harness.gateway.stats().sessions).toBe(0);
+  });
+
+  it("uses a schema-valid heartbeat even when the option is out of range", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      heartbeat: { intervalMs: 1, timeoutMs: 1 },
+      refreshIntervalMs: 0,
+    });
+    const { client, welcome } = await openReady(harness.port, identity.token);
+    expect(welcome.payload).toMatchObject({
+      heartbeat: { intervalMs: 5_000, timeoutMs: 10_000 },
+    });
+    await client.close();
+  });
+});
+
+describeWithBun("GPP/1 capability negotiation", () => {
+  it("grants each supported capability exactly once", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", {
+      ...helloPayload(identity.token),
+      capabilities: [
+        "gpp/credit-1",
+        "gpp/credit-1",
+        "gpp/resume-1",
+        "gpp/unknown-1",
+        "gpp/resume-1",
+      ],
+    });
+
+    const welcome = await client.nextType("welcome");
+    expect((welcome.payload as { capabilities: string[] }).capabilities).toEqual([
+      "gpp/credit-1",
+      "gpp/resume-1",
+    ]);
+    await client.nextType("epoch");
+    await client.nextType("job");
+    await client.nextType("difficulty");
+    await client.nextType("credit");
+  });
+});
+
+describeWithBun("GPP/1 resume binding", () => {
+  it("rejects a token presented by a different client", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client, welcome } = await openReady(harness.port, identity.token);
+    const resumeToken = (welcome.payload as { resumeToken?: string }).resumeToken;
+    if (!resumeToken) throw new Error("welcome did not include a resume token");
+    await client.close();
+
+    const resumed = await TestClient.connect(harness.port);
+    const hello = helloPayload(identity.token);
+    resumed.send("hello", {
+      ...hello,
+      client: { ...hello.client, platform: "windows" },
+      resume: { token: resumeToken },
+    });
+    const error = await resumed.nextType("error");
+    expect(error.payload).toMatchObject({ code: "RESUME_UNKNOWN" });
+    const close = await resumed.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4008 });
+  });
+});
+
+describeWithBun("GPP/1 share backpressure and scorer faults", () => {
+  it("rejects a share beyond the advertised in-flight window", async () => {
+    const identity = await createIdentity();
+    const scorer = new GatedScorer();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer,
+      maxInflightShares: 1,
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    expect(harness.gateway.stats()).toEqual({
+      sessions: 1,
+      sharesReceived: 0,
+      pendingShares: 0,
+      backpressureEvents: 0,
+    });
+    const firstShareId = uuidv7();
+
+    client.send("share", {
+      shareId: firstShareId,
+      jobId,
+      nonce: "7",
+      solution: solution(26),
+    });
+    await scorer.entered.promise;
+    expect(harness.gateway.stats()).toMatchObject({
+      sessions: 1,
+      sharesReceived: 1,
+      pendingShares: 1,
+      backpressureEvents: 0,
+    });
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId,
+      nonce: "8",
+      solution: solution(27),
+    });
+    const windowError = await client.nextType("error");
+    expect(windowError.payload).toMatchObject({ code: "BACKPRESSURE", retryable: true });
+
+    client.send("share", {
+      shareId: firstShareId,
+      jobId,
+      nonce: "7",
+      solution: solution(26),
+    });
+    const duplicateError = await client.nextType("error");
+    expect(duplicateError.payload).toMatchObject({ code: "BACKPRESSURE", retryable: true });
+    expect(harness.gateway.stats()).toMatchObject({
+      sharesReceived: 1,
+      backpressureEvents: 2,
+    });
+
+    scorer.release.resolve();
+    const verdict = await client.nextType("verdict");
+    expect(verdict.payload).toMatchObject({ shareId: firstShareId, status: "accepted" });
+    await client.nextType("credit");
+    expect(scorer.calls).toBe(1);
+    expect(harness.gateway.stats()).toMatchObject({ pendingShares: 0, sharesReceived: 1 });
+  });
+
+  it("turns a malformed scorer result into a recorded SHARE_INVALID rejection", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new MalformedScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    const shareId = uuidv7();
+    client.send("share", { shareId, jobId, nonce: "9", solution: solution(28) });
+
+    const verdict = await client.nextType("verdict");
+    expect(verdict.payload).toMatchObject({
+      shareId,
+      status: "rejected",
+      stage: "pool",
+      final: true,
+      reasonCode: "SHARE_INVALID",
+    });
+    const stored = await miningStore.findShareByClientId(identity.userId, shareId);
+    expect(stored?.verdicts[0]?.reasonCode).toBe("SHARE_INVALID");
+  });
+});
+
+describeWithBun("GPP/1 handshake races", () => {
+  it("rejects a pipelined second hello", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", helloPayload(identity.token));
+    client.send("hello", helloPayload(identity.token));
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "PROTOCOL_VIOLATION" });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4004 });
+  });
+
+  it("rejects data frames that arrive while the hello is authenticating", async () => {
+    const awaiting = Promise.withResolvers<RigIdentity | null>();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      authenticate: async () => awaiting.promise,
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", helloPayload("gpr_pending_authentication"));
+    client.send("ping", { nonce: 1 });
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "PROTOCOL_VIOLATION" });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4004 });
+
+    awaiting.resolve(null);
+  });
+});
+
+describeWithBun("GPP/1 handshake admission", () => {
+  it("requires auth before rejecting an unsupported version", async () => {
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.sendRaw(
+      client.rawEnvelope("hello", {
+        protocolVersion: "2.0.0",
+        client: { name: "glyph-tui", version: "0.1.0", platform: "linux" },
+        capabilities: [],
+      }),
+    );
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "AUTH_REQUIRED", retryable: false });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4000 });
+  });
+
+  it("rejects an over-budget IP before the upgrade allocates state", async () => {
+    let calls = 0;
+    const admission: HandshakeAdmission = {
+      async consume(_scope, _key) {
+        calls += 1;
+        return calls === 1
+          ? { allowed: true, retryAfterMs: 0 }
+          : { allowed: false, retryAfterMs: 30_000 };
+      },
+    };
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      admission,
+      refreshIntervalMs: 0,
+    });
+    const url = `http://127.0.0.1:${harness.port}/gpp/v1`;
+    const first = await fetch(url, { headers: { "cf-connecting-ip": "203.0.113.7" } });
+    expect(first.status).toBe(400);
+    const second = await fetch(url, { headers: { "cf-connecting-ip": "203.0.113.7" } });
+    expect(second.status).toBe(429);
+    expect(second.headers.get("retry-after")).toBe("30");
+    expect(calls).toBe(2);
+  });
+
+  it("fails closed with 503 when admission storage is unavailable", async () => {
+    const admission: HandshakeAdmission = {
+      async consume() {
+        return { allowed: false, retryAfterMs: 1_000, unavailable: true };
+      },
+    };
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      admission,
+      refreshIntervalMs: 0,
+    });
+    const response = await fetch(`http://127.0.0.1:${harness.port}/gpp/v1`);
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("1");
+  });
+
+  it("fails closed when the admission limiter throws", async () => {
+    const admission: HandshakeAdmission = {
+      async consume() {
+        throw new Error("limiter crashed");
+      },
+    };
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      admission,
+      refreshIntervalMs: 0,
+    });
+    const response = await fetch(`http://127.0.0.1:${harness.port}/gpp/v1`);
+    expect(response.status).toBe(503);
+  });
+
+  it("closes a per-user over-budget handshake with SERVER_OVERLOADED", async () => {
+    const admission: HandshakeAdmission = {
+      async consume(scope) {
+        return scope === "ip"
+          ? { allowed: true, retryAfterMs: 0 }
+          : { allowed: false, retryAfterMs: 30_000 };
+      },
+    };
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      admission,
+      authenticate: async () => ({ rigId: "rig-1", userId: "user-1" }),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", helloPayload("gpp_any_token"));
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "SERVER_OVERLOADED", retryable: true });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4011 });
+    await expect(client.closed).resolves.toMatchObject({ code: 4011 });
+    expect(harness.gateway.stats().sessions).toBe(0);
+  });
+});
+
+describeWithBun("GPP/1 banned accounts", () => {
+  it("rejects a forbidden rig owner with AUTH_FORBIDDEN and 4001", async () => {
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      authenticate: async () => ({ rigId: "rig-banned", userId: "user-banned", forbidden: true }),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", helloPayload("gpp_any_token"));
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "AUTH_FORBIDDEN", retryable: false });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4001 });
+    await expect(client.closed).resolves.toMatchObject({ code: 4001 });
+    expect(harness.gateway.stats().sessions).toBe(0);
+  });
+
+  it("rejects a banned owner's still-valid rig token with AUTH_FORBIDDEN", async () => {
+    const identity = await createIdentity();
+    await db.update(user).set({ banned: true }).where(eq(user.id, identity.userId));
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", helloPayload(identity.token));
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "AUTH_FORBIDDEN", retryable: false });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4001 });
+    await expect(client.closed).resolves.toMatchObject({ code: 4001 });
+  });
+
+  it("closes a live session when the account is banned", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    expect(harness.gateway.closeUser("another-user")).toBe(0);
+    expect(harness.gateway.closeUser(identity.userId)).toBe(1);
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({ code: "AUTH_FORBIDDEN" });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4001 });
+    await expect(client.closed).resolves.toMatchObject({ code: 4001 });
+    expect(harness.gateway.stats().sessions).toBe(0);
+  });
+});
+
+describeWithBun("GPP/1 session budgets", () => {
+  it("answers only an admitted ping and recovers on the next window", async () => {
+    const identity = await createIdentity();
+    const clock = { value: Date.now() };
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      now: () => clock.value,
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    client.send("hello", helloPayload(identity.token, []));
+    await client.nextType("welcome");
+    await client.nextType("epoch");
+    await client.nextType("job");
+    await client.nextType("difficulty");
+
+    client.send("ping", { nonce: 1 });
+    await expect(client.nextType("pong")).resolves.toMatchObject({
+      payload: { nonce: 1 },
+    });
+
+    client.send("ping", { nonce: 2 });
+    const limited = await client.nextType("error");
+    expect(limited.payload).toMatchObject({ code: "RATE_LIMITED", retryable: true });
+    await expect(client.nextType("pong", 250)).rejects.toThrow(/timed out/);
+
+    clock.value += 1_001;
+    client.send("ping", { nonce: 3 });
+    await expect(client.nextType("pong")).resolves.toMatchObject({
+      payload: { nonce: 3 },
+    });
+  });
+
+  it("rate-limits hashrate telemetry to one per second", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token, ["gpp/hashrate-1"]);
+    const hashrate = {
+      sampledAt: Date.now(),
+      windowMs: 1_000,
+      hashesPerSecond: "1000",
+    };
+    client.send("hashrate", hashrate);
+    client.send("hashrate", hashrate);
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({
+      code: "RATE_LIMITED",
+      retryable: true,
+      retryAfterMs: expect.any(Number),
+    });
+  });
+
+  it("closes a persistent share flood with RATE_LIMITED and 4005", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      sessionBudgets: { sharePerMinute: 1, shareAbuseStrikes: 2 },
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    client.send("share", { shareId: uuidv7(), jobId, nonce: "1", solution: solution(30) });
+    await client.nextType("verdict");
+
+    client.send("share", { shareId: uuidv7(), jobId, nonce: "2", solution: solution(31) });
+    const firstLimit = await client.nextType("error");
+    expect(firstLimit.payload).toMatchObject({ code: "RATE_LIMITED", retryable: true });
+
+    client.send("share", { shareId: uuidv7(), jobId, nonce: "3", solution: solution(32) });
+    const persistent = await client.nextType("error");
+    expect(persistent.payload).toMatchObject({ code: "RATE_LIMITED" });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4005 });
+    await expect(client.closed).resolves.toMatchObject({ code: 4005 });
+  });
+
+  it("counts malformed frames and closes the third with 4004", async () => {
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const client = await TestClient.connect(harness.port);
+    const malformed = new Uint8Array([0xc1]);
+    client.sendRaw(malformed);
+    expect((await client.nextType("error")).payload).toMatchObject({
+      code: "PROTOCOL_VIOLATION",
+    });
+    client.sendRaw(malformed);
+    expect((await client.nextType("error")).payload).toMatchObject({
+      code: "PROTOCOL_VIOLATION",
+    });
+    client.sendRaw(malformed);
+    expect((await client.nextType("error")).payload).toMatchObject({
+      code: "PROTOCOL_VIOLATION",
+    });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4004 });
+    await expect(client.closed).resolves.toMatchObject({ code: 4004 });
+  });
+
+  it("caps unknown message types and then closes with 4004", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      sessionBudgets: { unknownTypesPerMinute: 2 },
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+    client.sendRaw(client.rawEnvelope("mystery", {}));
+    expect((await client.nextType("error")).payload).toMatchObject({ code: "UNKNOWN_TYPE" });
+    client.sendRaw(client.rawEnvelope("mystery", {}));
+    expect((await client.nextType("error")).payload).toMatchObject({ code: "UNKNOWN_TYPE" });
+    client.sendRaw(client.rawEnvelope("mystery", {}));
+    expect((await client.nextType("error")).payload).toMatchObject({
+      code: "PROTOCOL_VIOLATION",
+    });
+    const close = await client.nextType("close");
+    expect(close.payload).toMatchObject({ code: 4004 });
+  });
+});
+
+describeWithBun("GPP/1 provider-final verdicts", () => {
+  it("pushes a durable provider verdict once and polls it out of band", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    const shareId = uuidv7();
+    client.send("share", { shareId, jobId, nonce: "1", solution: solution(40) });
+    await client.nextType("verdict");
+    await client.nextType("credit");
+
+    const stored = await miningStore.findShareByClientId(identity.userId, shareId);
+    if (!stored) throw new Error("share was not recorded");
+    await db.insert(verdicts).values({
+      id: uuidv7(),
+      shareId: stored.id,
+      stage: "provider",
+      status: "accepted",
+      final: true,
+      score: DEFAULT_SCORE.toString(),
+      shift: 0,
+      credit: "123",
+      providerStatus: "accepted",
+      providerReference: "provider-ref-1",
+      duplicate: false,
+      revision: 1,
+    });
+    await db
+      .update(shares)
+      .set({ status: "accepted", final: true })
+      .where(eq(shares.id, stored.id));
+
+    await harness.gateway.refreshSessions();
+    const final = await client.nextType("verdict");
+    expect(final.payload).toMatchObject({
+      shareId,
+      status: "accepted",
+      stage: "provider",
+      final: true,
+      duplicate: false,
+      score: DEFAULT_SCORE.toString(),
+      shift: 0,
+      credit: "123",
+      provider: { status: "accepted", reference: "provider-ref-1" },
+    });
+
+    await harness.gateway.refreshSessions();
+    await expect(client.nextType("verdict", 250)).rejects.toThrow(/timed out/);
+  });
+
+  it("catches a final that lands while the miner is offline beyond replay", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client, welcome, jobId } = await openReady(harness.port, identity.token);
+    const welcomePayload = welcome.payload;
+    const resumeToken =
+      "resumeToken" in welcomePayload && typeof welcomePayload.resumeToken === "string"
+        ? welcomePayload.resumeToken
+        : undefined;
+    if (!resumeToken) throw new Error("welcome did not include a resume token");
+
+    const shareId = uuidv7();
+    client.send("share", { shareId, jobId, nonce: "1", solution: solution(41) });
+    await client.nextType("verdict");
+    await client.nextType("credit");
+
+    const stored = await miningStore.findShareByClientId(identity.userId, shareId);
+    if (!stored) throw new Error("share was not recorded");
+    // Outside the five-minute resume replay window, so only the durable
+    // verdict cursor can deliver the final.
+    await db
+      .update(shares)
+      .set({
+        status: "accepted",
+        final: true,
+        receivedAt: new Date(Date.now() - 10 * 60_000),
+      })
+      .where(eq(shares.id, stored.id));
+    await db.insert(verdicts).values({
+      id: uuidv7(),
+      shareId: stored.id,
+      stage: "provider",
+      status: "accepted",
+      final: true,
+      score: DEFAULT_SCORE.toString(),
+      shift: 0,
+      credit: "123",
+      providerStatus: "accepted",
+      providerReference: "provider-ref-2",
+      duplicate: false,
+      revision: 1,
+    });
+    await client.close();
+
+    const resumed = await TestClient.connect(harness.port);
+    resumed.send("hello", {
+      ...helloPayload(identity.token),
+      resume: { token: resumeToken },
+    });
+    await resumed.nextType("welcome");
+    const final = await resumed.nextType("verdict");
+    expect(final.payload).toMatchObject({
+      shareId,
+      status: "accepted",
+      stage: "provider",
+      final: true,
+      duplicate: false,
+      credit: "123",
+    });
   });
 });

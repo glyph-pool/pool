@@ -1,6 +1,9 @@
 import { RESUME_TOKEN_TTL_MS } from "../protocol/constants.ts";
 import { resumeToken } from "../protocol/ids.ts";
 
+/** Bound on live tokens so a reconnecting client cannot grow memory forever. */
+export const MAX_RESUME_TOKENS = 10_000;
+
 export interface ResumeClientBinding {
   userId: string;
   rigId: string;
@@ -30,6 +33,14 @@ export class ResumeTokenStore {
   constructor(private readonly now: () => number = Date.now) {}
 
   issue(binding: ResumeBinding): ResumeRecord {
+    if (this.tokens.size >= MAX_RESUME_TOKENS) {
+      this.prune();
+      while (this.tokens.size >= MAX_RESUME_TOKENS) {
+        const oldest = this.tokens.keys().next();
+        if (oldest.done) break;
+        this.tokens.delete(oldest.value);
+      }
+    }
     const token = resumeToken();
     const record: ResumeRecord = {
       ...binding,

@@ -29,7 +29,7 @@ ProviderJobSource ──► glyph-task-v1 artifact (TaskArtifactStore)
 ProviderSubmissionWorker ──► POST /v1/ant/solutions (idempotent)
         │
         ▼
- provider verdict ──► final share verdict + credit only when accepted
+ provider verdict + onchain ──► final share verdict + credit
 ```
 
 Runtime API (`src/jobs/index.ts`):
@@ -37,9 +37,10 @@ Runtime API (`src/jobs/index.ts`):
 - `createProviderJobSource(options)` — inject into the GPP gateway as the
   `JobSource`.
 - `createProviderRuntime(options)` / `startProviderRuntime(options)` — build the
-  provider client, job source and submission worker from explicit values and
-  start only the submission loop. The caller owns configuration, shutdown and
-  HTTP wiring.
+  instrumented provider client, job source, submission worker and SSE feed from
+  explicit values. The caller owns configuration, shutdown and HTTP wiring.
+  `events` is the feed (null when disabled); its phase/anchor events call
+  `ProviderJobSource.requestRefresh()` and let the gateway push sessions.
 
 The Bun entrypoint (`src/server.ts` → `src/runtime`) is that caller. It:
 
@@ -52,7 +53,7 @@ The Bun entrypoint (`src/server.ts` → `src/runtime`) is that caller. It:
    and `WEB_ORIGIN`/`BETTER_AUTH_URL` as the only browser origins;
 4. mounts `registerMiningRoutes(app)` for `/v1/tasks/:sha256`, `/gpp/v1`, and
    `/v1/ws`, then upgrades WebSocket requests in `Bun.serve.fetch` before Hono;
-5. stops the submission worker and closes GPP sessions on SIGTERM/SIGINT.
+5. stops the SSE feed and submission worker and closes GPP sessions on SIGTERM/SIGINT.
 
 Runtime activation requires `PROVIDER_BASE_URL`, `PROVIDER_API_TOKEN`,
 `SCORER_URL`, and `PUBLIC_API_BASE_URL`. If any is missing the HTTP API and GPP
@@ -67,7 +68,11 @@ No node is contacted and no score or credit is invented locally.
 ## 2. Provider reads and validation
 
 `snapshotFor({ userId, rigId })` refreshes at most once per
-`refreshIntervalMs` and shares a single in-flight refresh:
+`refreshIntervalMs` (default 5 s) and shares a single in-flight refresh. A
+provider SSE phase/anchor event calls `requestRefresh()`, so the next snapshot
+bypasses that interval; an in-flight refresh keeps the flag for the next call.
+A failed refresh may serve the last valid snapshot for `staleGraceMs`
+(default 30 s):
 
 - `GET /v1/ant/context`
 - `GET /v1/pool/assignments`
@@ -269,8 +274,8 @@ network call and survives restarts.
   the nonce.
 - **Dedup**: by SHA-256 of the solution. `provider_submissions.solution_hash` is
   unique in addition to the gateway's `(jobId, solution_hash)` share dedup. A
-  second share with the same solution is finalized `rejected` with
-  `SHARE_DUPLICATE`/`duplicate: true` and receives no credit.
+  second share with the same solution receives a final `stale` verdict with
+  `SHARE_DUPLICATE`/`duplicate: false` and no credit.
 - **Idempotency**: the key is derived deterministically from the immutable
   submit payload (`epoch`, `identity`, `parent`, `anchor`, `claimedScore`,
   `nonce`) and stored on the row. Every retry after a network failure or process

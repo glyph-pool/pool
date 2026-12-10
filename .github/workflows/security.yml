@@ -1,0 +1,17 @@
+name: security
+
+on:
+  branch_protection_rule:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions: read-all
+
+jobs:
+  scorecard:
+    name: scorecard
+    permissions:
+      contents: read
+      actions: read
+    uses: glyph-pool/.github/.github/workflows/scorecard.yml@main

@@ -1,5 +1,6 @@
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
-import { env } from "../config.ts";
+import { env, isProduction } from "../config.ts";
+import { type AccountingMode, setMode } from "../ledger/service.ts";
 import {
   type DecodedMessage,
   decodeMessage,
@@ -38,6 +39,11 @@ import type {
   VerdictPayload,
 } from "../protocol/messages.ts";
 import { authenticateRigToken, type RigIdentity } from "../rigs/index.ts";
+import {
+  type AdmissionDecision,
+  createHandshakeAdmission,
+  type HandshakeAdmission,
+} from "./admission.ts";
 import { bytesToHex, sha256, sha256Hex } from "./hash.ts";
 import {
   assertServableJob,
@@ -47,12 +53,15 @@ import {
   miningJobToPayload,
 } from "./job.ts";
 import { type ResumeClientBinding, ResumeTokenStore } from "./resume.ts";
+import { resolveBannedRigOwner } from "./rig-access.ts";
 import {
+  type FinalVerdictRecord,
   type MiningStore,
   miningStore,
   type RecordShareVerdict,
   type StoredShare,
   type StoredVerdict,
+  type VerdictCursor,
 } from "./store.ts";
 import {
   EmptyJobSource,
@@ -71,23 +80,76 @@ export interface HeartbeatConfig {
   timeoutMs: number;
 }
 
+/** Per-session message budgets from spec/06-security.md §8. */
+export interface SessionBudgetOptions {
+  /** Shares admitted per 60 s before RATE_LIMITED. */
+  sharePerMinute?: number;
+  /** Over-limit share messages tolerated in the window before close 4005. */
+  shareAbuseStrikes?: number;
+  /** Hashrate telemetry messages admitted per second. */
+  hashratePerSecond?: number;
+  /** Application pings admitted per second. Only admitted pings get a pong. */
+  pingPerSecond?: number;
+  /** Unknown envelope types tolerated per 60 s before close 4004. */
+  unknownTypesPerMinute?: number;
+  /** Decode-level malformed frames tolerated per connection before close 4004. */
+  malformedFrames?: number;
+}
+
+/**
+ * Rig identity resolved by the credential verifier. `forbidden` marks a valid
+ * credential whose owner may not mine (banned or otherwise disabled), which is
+ * `AUTH_FORBIDDEN`/4001 rather than an indistinguishable invalid token.
+ */
+export interface GatewayRigIdentity extends RigIdentity {
+  forbidden?: boolean;
+}
+
+export interface AccountingModeUpdate {
+  userId: string;
+  rigId: string;
+  mode: AccountingMode;
+  requestId: string;
+}
+
+/**
+ * Persist a miner-chosen mode for the authenticated rig.
+ *
+ * The rig identity comes from the credential, so the write is never able to
+ * target another user's rig. `setMode` appends the ledger audit event.
+ */
+async function recordRigAccountingMode(input: AccountingModeUpdate): Promise<void> {
+  await setMode(
+    { subjectType: "rig", subjectId: input.rigId, mode: input.mode },
+    { type: "user", id: input.userId, requestId: input.requestId },
+  );
+}
+
 export interface MiningGatewayOptions {
   jobSource: JobSource;
   scorer?: ShareScorer;
   store?: MiningStore;
-  authenticate?: (token: string) => Promise<RigIdentity | null>;
+  authenticate?: (token: string) => Promise<GatewayRigIdentity | null>;
+  /** Overrides durable mode recording; defaults to the ledger service. */
+  recordAccountingMode?: (input: AccountingModeUpdate) => Promise<void>;
   resumeTokens?: ResumeTokenStore;
   heartbeat?: HeartbeatConfig;
   handshakeTimeoutMs?: number;
   allowedOrigins?: string[];
   maxInflightShares?: number;
   shareDeadlineGraceMs?: number;
+  /** Pre-upgrade shared admission control; defaults to Redis or a local window. */
+  admission?: HandshakeAdmission;
+  /** Per-session message budgets; defaults follow protocol/06-security.md §8. */
+  sessionBudgets?: SessionBudgetOptions;
+  /** Cadence for pushing provider snapshot changes to live sessions; 0 disables it. */
+  refreshIntervalMs?: number;
   now?: () => number;
 }
 
 interface SessionState {
   ws: ServerWebSocket<GppSocketData> | null;
-  phase: "awaiting_hello" | "ready" | "closed";
+  phase: "awaiting_hello" | "authenticating" | "ready" | "closed";
   userId: string | null;
   rigId: string | null;
   sessionId: string | null;
@@ -105,9 +167,24 @@ interface SessionState {
   /** Provider task-data shift limit for the current snapshot. */
   shiftLimit: number | null;
   currentJobId: string | null;
+  /** Deadline and epoch of the job currently served to this session. */
+  currentJobDeadline: number | null;
+  currentJobEpoch: number | null;
+  /** Set while a snapshot push owns this session's provider state. */
+  snapshotInFlight: boolean;
   pendingShares: Set<string>;
+  /** Fixed-window counters for share, hashrate, ping and unknown-type budgets. */
+  shareWindow: { startedAt: number; count: number };
+  hashrateWindow: { startedAt: number; count: number };
+  pingWindow: { startedAt: number; count: number };
+  unknownTypeWindow: { startedAt: number; count: number };
+  shareRateStrikes: number;
+  malformedFrames: number;
+  /** Keyset position for provider-final verdicts already pushed to this socket. */
+  finalVerdictCursor: VerdictCursor;
+  finalVerdictKeys: Set<string>;
+  finalVerdictInFlight: boolean;
   lastSeenAt: number;
-  lastAppPingAt: number;
   pingNonce: number;
   handshakeTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
@@ -118,14 +195,50 @@ export interface GppSocketData {
   state: SessionState;
 }
 
+/** In-memory gateway counters for runtime metrics; never includes identities or bytes. */
+export interface MiningGatewayStats {
+  /** Authenticated sessions that completed the handshake. */
+  sessions: number;
+  /** Share messages admitted to processing since this gateway was created. */
+  sharesReceived: number;
+  /** Share requests currently in flight across sessions. */
+  pendingShares: number;
+  /** Shares rejected with BACKPRESSURE since this gateway was created. */
+  backpressureEvents: number;
+}
+
 export interface MiningGateway {
   websocket: WebSocketHandler<GppSocketData>;
-  handleUpgrade(request: Request, server: Server<GppSocketData>): Response | undefined;
+  handleUpgrade(request: Request, server: Server<GppSocketData>): Promise<Response | undefined>;
+  /** Pushes current provider state to every ready session (the refresh timer calls this). */
+  refreshSessions(): Promise<void>;
+  /** Bounded durable poll for provider-final verdicts not yet pushed. */
+  pollFinalVerdicts(): Promise<void>;
+  /**
+   * Terminates live sessions for a now-banned/disabled account with
+   * `AUTH_FORBIDDEN`/4001. Hook the ban action (better-auth admin ban or its
+   * database update) to this method; it returns the number of closed sockets.
+   * The in-process registry is authoritative for the shipped single instance.
+   */
+  closeUser(userId: string): number;
+  /** Read-only in-memory counters; no database or provider I/O. */
+  stats(): MiningGatewayStats;
   closeAll(): void;
 }
 
 export function isMiningPath(pathname: string): boolean {
   return pathname === "/gpp/v1" || pathname === "/v1/ws";
+}
+
+/**
+ * Client address for admission. Cloudflare overwrites `cf-connecting-ip` at
+ * the edge; without a trusted address, production shares one fail-closed
+ * bucket instead of trusting a spoofable header (matching app.ts).
+ */
+function admissionIp(request: Request): string {
+  const cloudflare = request.headers.get("cf-connecting-ip")?.trim();
+  if (cloudflare) return cloudflare;
+  return isProduction ? "unknown" : "local";
 }
 
 function log(event: string, fields: Record<string, string | number | boolean>): void {
@@ -139,6 +252,56 @@ function logError(event: string, fields: Record<string, unknown>): void {
 function closeReason(message: string): string {
   const trimmed = message.trim();
   return (trimmed.length > 0 ? trimmed : "protocol error").slice(0, 123);
+}
+
+/** Push provider changes to live sessions well inside the provider job TTL. */
+const DEFAULT_SESSION_REFRESH_MS = 15_000;
+const MIN_SESSION_REFRESH_MS = 1_000;
+const MAX_SESSION_REFRESH_MS = 300_000;
+
+/** Provider-final verdict poll bounds: a slow poll never becomes a backlog. */
+const FINAL_VERDICT_POLL_LIMIT = 100;
+const FINAL_VERDICT_KEY_LIMIT = 4_096;
+/** Smallest UUIDv7-shaped value; keyset cursor baseline for `verdict.id`. */
+const FINAL_VERDICT_ZERO_ID = "00000000-0000-0000-0000-000000000000";
+/** Overlap past the handshake boundary so app/DB clock skew cannot drop a final. */
+const FINAL_VERDICT_CURSOR_OVERLAP_MS = 1_000;
+
+interface SessionBudgets {
+  share: AdmissionRule;
+  shareAbuseStrikes: number;
+  hashrate: AdmissionRule;
+  ping: AdmissionRule;
+  unknownType: AdmissionRule;
+  malformedFrames: number;
+}
+
+interface AdmissionRule {
+  limit: number;
+  windowMs: number;
+}
+
+function normalizeBudgets(options: SessionBudgetOptions | undefined): SessionBudgets {
+  return {
+    share: {
+      limit: boundedInteger(options?.sharePerMinute, 120, 1, 100_000),
+      windowMs: 60_000,
+    },
+    shareAbuseStrikes: boundedInteger(options?.shareAbuseStrikes, 3, 1, 100),
+    hashrate: {
+      limit: boundedInteger(options?.hashratePerSecond, 1, 1, 1_000),
+      windowMs: 1_000,
+    },
+    ping: {
+      limit: boundedInteger(options?.pingPerSecond, 1, 1, 1_000),
+      windowMs: 1_000,
+    },
+    unknownType: {
+      limit: boundedInteger(options?.unknownTypesPerMinute, 10, 0, 100_000),
+      windowMs: 60_000,
+    },
+    malformedFrames: boundedInteger(options?.malformedFrames, 3, 1, 100),
+  };
 }
 
 function createState(now: () => number): SessionState {
@@ -157,14 +320,82 @@ function createState(now: () => number): SessionState {
     epochMiningSeed: null,
     shiftLimit: null,
     currentJobId: null,
+    currentJobDeadline: null,
+    currentJobEpoch: null,
+    snapshotInFlight: false,
     pendingShares: new Set<string>(),
+    shareWindow: { startedAt: now(), count: 0 },
+    hashrateWindow: { startedAt: now(), count: 0 },
+    pingWindow: { startedAt: now(), count: 0 },
+    unknownTypeWindow: { startedAt: now(), count: 0 },
+    shareRateStrikes: 0,
+    malformedFrames: 0,
+    finalVerdictCursor: { createdAt: new Date(now()), id: FINAL_VERDICT_ZERO_ID },
+    finalVerdictKeys: new Set<string>(),
+    finalVerdictInFlight: false,
     lastSeenAt: now(),
-    lastAppPingAt: 0,
     pingNonce: 0,
     handshakeTimer: null,
     heartbeatTimer: null,
     timeoutTimer: null,
   };
+}
+
+function boundedInteger(
+  value: number | undefined,
+  fallback: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const resolved =
+    typeof value === "number" && Number.isFinite(value) ? Math.round(value) : fallback;
+  return Math.min(maximum, Math.max(minimum, resolved));
+}
+
+/** Keeps `welcome.heartbeat` inside the schema bounds even with a bad option. */
+function normalizeHeartbeat(config: HeartbeatConfig | undefined): HeartbeatConfig {
+  const intervalMs = boundedInteger(
+    config?.intervalMs,
+    DEFAULT_HEARTBEAT_INTERVAL_MS,
+    5_000,
+    60_000,
+  );
+  const timeoutMs = boundedInteger(
+    config?.timeoutMs,
+    DEFAULT_HEARTBEAT_TIMEOUT_MS,
+    10_000,
+    180_000,
+  );
+  return { intervalMs, timeoutMs: Math.max(timeoutMs, intervalMs * 2) };
+}
+
+/** 0 disables the provider refresh timer; other values are kept in a safe range. */
+function normalizeRefreshInterval(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_SESSION_REFRESH_MS;
+  if (!Number.isFinite(value)) {
+    throw new TypeError("refreshIntervalMs must be a finite number");
+  }
+  if (value <= 0) return 0;
+  return Math.min(MAX_SESSION_REFRESH_MS, Math.max(MIN_SESSION_REFRESH_MS, Math.round(value)));
+}
+
+/** Scorer contract: an unsigned error count, never a float, string, or negative. */
+function requireScore(value: unknown, label: string): bigint {
+  if (typeof value !== "bigint") {
+    throw new ShareInvalidError(`scorer returned a non-integer ${label}`);
+  }
+  if (value < 0n) {
+    throw new ShareInvalidError(`scorer returned a negative ${label}`);
+  }
+  return value;
+}
+
+/** Default verifier: admit valid credentials, attribute a banned owner for 4001. */
+async function resolveGatewayIdentity(token: string): Promise<GatewayRigIdentity | null> {
+  const identity = await authenticateRigToken(token);
+  if (identity !== null) return identity;
+  const banned = await resolveBannedRigOwner(token);
+  return banned === null ? null : { ...banned, forbidden: true };
 }
 
 /** Gateway with no provider/scorer wiring: sessions work, but no job or share is fabricated. */
@@ -181,25 +412,38 @@ export function createDefaultMiningGateway(
 export function createMiningGateway(options: MiningGatewayOptions): MiningGateway {
   const store = options.store ?? miningStore;
   const scorer = options.scorer ?? new UnavailableShareScorer();
-  const authenticate = options.authenticate ?? authenticateRigToken;
+  const authenticate = options.authenticate ?? resolveGatewayIdentity;
+  const recordAccountingMode = options.recordAccountingMode ?? recordRigAccountingMode;
   const resumeTokens = options.resumeTokens ?? new ResumeTokenStore(options.now);
   const now = options.now ?? Date.now;
-  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
-  const maxInflightShares = Math.min(
+  const handshakeTimeoutMs = boundedInteger(
+    options.handshakeTimeoutMs,
+    HANDSHAKE_TIMEOUT_MS,
+    1_000,
+    120_000,
+  );
+  const maxInflightShares = boundedInteger(
+    options.maxInflightShares,
+    DEFAULT_MAX_INFLIGHT_SHARES,
+    1,
     64,
-    Math.max(1, options.maxInflightShares ?? DEFAULT_MAX_INFLIGHT_SHARES),
   );
-  const shareDeadlineGraceMs = Math.min(
+  const shareDeadlineGraceMs = boundedInteger(
+    options.shareDeadlineGraceMs,
+    DEFAULT_SHARE_DEADLINE_GRACE_MS,
+    0,
     30_000,
-    Math.max(0, options.shareDeadlineGraceMs ?? DEFAULT_SHARE_DEADLINE_GRACE_MS),
   );
-  const heartbeat: HeartbeatConfig = options.heartbeat ?? {
-    intervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
-    timeoutMs: DEFAULT_HEARTBEAT_TIMEOUT_MS,
-  };
+  const heartbeat: HeartbeatConfig = normalizeHeartbeat(options.heartbeat);
+  const refreshIntervalMs = normalizeRefreshInterval(options.refreshIntervalMs);
+  const admission = options.admission ?? createHandshakeAdmission();
+  const budgets = normalizeBudgets(options.sessionBudgets);
   const allowedOrigins = options.allowedOrigins ?? [env.WEB_ORIGIN, env.BETTER_AUTH_URL];
   const liveByUser = new Map<string, SessionState>();
   const connections = new Set<SessionState>();
+  let refreshing = false;
+  let sharesReceived = 0;
+  let backpressureEvents = 0;
 
   function sendEnvelope<T extends MessageType>(
     state: SessionState,
@@ -332,6 +576,37 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     return state.capabilities.has(capability);
   }
 
+  /** Fixed-window session budget; a rejection reports when the window resets. */
+  function consumeBudget(
+    window: { startedAt: number; count: number },
+    rule: AdmissionRule,
+  ): { allowed: boolean; retryAfterMs: number } {
+    const current = now();
+    if (current - window.startedAt >= rule.windowMs) {
+      window.startedAt = current;
+      window.count = 0;
+    }
+    window.count += 1;
+    if (window.count <= rule.limit) return { allowed: true, retryAfterMs: 0 };
+    return {
+      allowed: false,
+      retryAfterMs: Math.max(1, window.startedAt + rule.windowMs - current),
+    };
+  }
+
+  /** Any limiter failure is an unavailable admission, never an open door. */
+  async function admit(scope: "ip" | "user", key: string): Promise<AdmissionDecision> {
+    try {
+      return await admission.consume(scope, key);
+    } catch (error) {
+      logError("gpp_admission_failed", {
+        scope,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { allowed: false, retryAfterMs: 1_000, unavailable: true };
+    }
+  }
+
   function sendVerdictPayload(state: SessionState, payload: VerdictPayload): void {
     sendEnvelope(state, "verdict", payload);
   }
@@ -372,14 +647,30 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       sendError(state, "INTERNAL", "stored share has no verdict");
       return false;
     }
+    // Revisions are append-only; only the newest verdict per stage describes
+    // the share's current outcome.
+    const latest = new Map<string, StoredVerdict>();
     for (const stored of share.verdicts) {
+      latest.set(stored.stage, stored);
+    }
+    for (const stored of latest.values()) {
+      if (stored.stage === "provider" && stored.final) {
+        state.finalVerdictKeys.add(`${share.clientShareId}:${stored.revision}`);
+      }
       sendVerdictPayload(state, verdictPayloadFrom(stored, share.clientShareId, true));
     }
     return true;
   }
 
   async function sendCreditSnapshot(state: SessionState): Promise<void> {
-    if (!state.userId || !state.epoch || !capabilityGranted(state, "gpp/credit-1")) return;
+    if (
+      state.phase !== "ready" ||
+      !state.userId ||
+      !state.epoch ||
+      !capabilityGranted(state, "gpp/credit-1")
+    ) {
+      return;
+    }
     try {
       const credit = await store.creditSnapshot(state.userId, state.epoch.epoch);
       sendEnvelope(state, "credit", {
@@ -398,109 +689,296 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
   }
 
-  async function pushSnapshot(state: SessionState): Promise<void> {
-    if (!state.userId || !state.rigId) return;
-    let snapshot: JobSnapshot;
+  async function pushSnapshot(state: SessionState, initial: boolean): Promise<void> {
+    if (!state.userId || !state.rigId || state.snapshotInFlight) return;
+    state.snapshotInFlight = true;
     try {
-      snapshot = await options.jobSource.snapshotFor({
-        rigId: state.rigId,
-        userId: state.userId,
-      });
+      let snapshot: JobSnapshot;
+      try {
+        snapshot = await options.jobSource.snapshotFor({
+          rigId: state.rigId,
+          userId: state.userId,
+        });
+      } catch (error) {
+        logError("gpp_job_source_failed", {
+          sessionId: state.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        sendError(state, "PROVIDER_UNAVAILABLE", "provider state is unavailable", {
+          retryAfterMs: 5_000,
+        });
+        return;
+      }
+      if (state.phase !== "ready") return;
+
+      if (snapshot.epochMiningSeed !== undefined && snapshot.epochMiningSeed.byteLength !== 32) {
+        logError("gpp_epoch_seed_invalid", {
+          sessionId: state.sessionId,
+          bytes: snapshot.epochMiningSeed.byteLength,
+        });
+        sendError(state, "PROVIDER_UNAVAILABLE", "provider scorer seed is malformed", {
+          retryAfterMs: 5_000,
+        });
+        return;
+      }
+      let nextShiftLimit = state.shiftLimit;
+      if (snapshot.shiftLimit !== undefined) {
+        if (
+          !Number.isInteger(snapshot.shiftLimit) ||
+          snapshot.shiftLimit < 0 ||
+          snapshot.shiftLimit > MAX_SHIFT
+        ) {
+          logError("gpp_shift_limit_invalid", {
+            sessionId: state.sessionId,
+            shiftLimit: snapshot.shiftLimit,
+          });
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider shift limit is malformed", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+        nextShiftLimit = snapshot.shiftLimit;
+      }
+
+      const job = snapshot.job;
+      if (job) {
+        const newJob = job.jobId !== state.currentJobId;
+        if (newJob && snapshot.shiftLimit === undefined) {
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider task shift limit is unavailable", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+        if (newJob && snapshot.epochMiningSeed === undefined) {
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider scorer seed is unavailable", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+        if (nextShiftLimit === null) {
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider task shift limit is unavailable", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+        if (!snapshot.epoch || job.epoch !== snapshot.epoch.epoch) {
+          logError("gpp_job_epoch_mismatch", {
+            sessionId: state.sessionId,
+            jobId: job.jobId,
+            jobEpoch: job.epoch,
+            epoch: snapshot.epoch?.epoch ?? -1,
+          });
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider job state is inconsistent", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+        if (snapshot.epoch.phase !== "mining") {
+          logError("gpp_job_phase_invalid", {
+            sessionId: state.sessionId,
+            jobId: job.jobId,
+            phase: snapshot.epoch.phase,
+          });
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider job is not in the mining phase", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+        try {
+          assertServableJob(job);
+        } catch (error) {
+          logError("gpp_job_invalid", {
+            sessionId: state.sessionId,
+            jobId: job.jobId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider job could not be served", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+      }
+
+      const previousJobId = state.currentJobId;
+      const previousJobDeadline = state.currentJobDeadline;
+      const previousJobEpoch = state.currentJobEpoch;
+      const previousEpoch = state.epoch;
+      const previousDifficulty = state.difficulty;
+      const nowMs = now();
+      const jobChanged = job !== null && job.jobId !== previousJobId;
+
+      // A snapshot without a job does not invalidate work that is still valid:
+      // while the same epoch is mining and the deadline holds, a transient
+      // provider outage must not waste shares the pool already issued.
+      const keepPreviousJob =
+        previousJobId !== null &&
+        job === null &&
+        previousJobDeadline !== null &&
+        nowMs <= previousJobDeadline &&
+        (snapshot.epoch === null ||
+          (snapshot.epoch.epoch === previousJobEpoch && snapshot.epoch.phase === "mining"));
+
+      let cancelReason: "replaced" | "expired" | "epoch_closed" | null = null;
+      let replacementJobId: string | undefined;
+      if (previousJobId !== null && job?.jobId !== previousJobId && !keepPreviousJob) {
+        const phase = snapshot.epoch?.phase ?? state.epoch?.phase ?? null;
+        const sameEpoch = snapshot.epoch === null || snapshot.epoch.epoch === previousJobEpoch;
+        if (job !== null && sameEpoch && phase === "mining") {
+          cancelReason = "replaced";
+          replacementJobId = job.jobId;
+        } else if (!sameEpoch || phase === "closing" || phase === "closed") {
+          cancelReason = "epoch_closed";
+        } else {
+          cancelReason = "expired";
+        }
+      }
+
+      // Persist a new job before it is announced; a persistence failure leaves
+      // the session on its previous valid job.
+      if (jobChanged && job !== null && snapshot.epoch !== null) {
+        try {
+          await store.saveJob(job, state.userId, snapshot.epoch);
+        } catch (error) {
+          logError("gpp_job_persist_failed", {
+            sessionId: state.sessionId,
+            jobId: job.jobId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          sendError(state, "PROVIDER_UNAVAILABLE", "provider job could not be served", {
+            retryAfterMs: 5_000,
+          });
+          return;
+        }
+        if (state.phase !== "ready") return;
+      }
+
+      if (cancelReason !== null && previousJobId !== null) {
+        sendEnvelope(state, "job_cancel", {
+          jobId: previousJobId,
+          reason: cancelReason,
+          ...(replacementJobId === undefined ? {} : { replacementJobId }),
+        });
+      }
+
+      if (snapshot.epoch) state.epoch = snapshot.epoch;
+      if (snapshot.difficulty) state.difficulty = snapshot.difficulty;
+      if (snapshot.epochMiningSeed !== undefined) state.epochMiningSeed = snapshot.epochMiningSeed;
+      state.shiftLimit = nextShiftLimit;
+
+      if (job !== null) {
+        state.currentJobId = job.jobId;
+        state.currentJobDeadline = job.deadline;
+        state.currentJobEpoch = job.epoch;
+      } else if (!keepPreviousJob) {
+        state.currentJobId = null;
+        state.currentJobDeadline = null;
+        state.currentJobEpoch = null;
+      }
+
+      const epochChanged =
+        snapshot.epoch !== null &&
+        (previousEpoch === null ||
+          previousEpoch.epoch !== snapshot.epoch.epoch ||
+          previousEpoch.phase !== snapshot.epoch.phase);
+      const difficultyChanged =
+        snapshot.difficulty !== null &&
+        (previousDifficulty === null ||
+          previousDifficulty.pool !== snapshot.difficulty.pool ||
+          previousDifficulty.network !== snapshot.difficulty.network);
+
+      if (snapshot.epoch !== null && (initial || epochChanged)) {
+        sendEnvelope(state, "epoch", snapshot.epoch);
+      }
+      if (jobChanged && job !== null) {
+        sendEnvelope(state, "job", miningJobToPayload(job));
+      }
+      if (snapshot.difficulty !== null && (initial || difficultyChanged)) {
+        sendEnvelope(state, "difficulty", {
+          pool: snapshot.difficulty.pool.toString(),
+          network: snapshot.difficulty.network.toString(),
+          effectiveFrom: snapshot.difficulty.effectiveFrom,
+        });
+      }
+      // The provider worker finalizes verdicts out of band, so credit-capable
+      // sessions also refresh their totals on the periodic snapshot.
+      if (initial || jobChanged || epochChanged || capabilityGranted(state, "gpp/credit-1")) {
+        await sendCreditSnapshot(state);
+      }
+    } finally {
+      state.snapshotInFlight = false;
+    }
+  }
+
+  /** Pushes provider changes to every ready session without overlapping runs. */
+  async function refreshSessions(): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const ready = [...connections].filter((state) => state.phase === "ready");
+      await Promise.all(
+        ready.map(async (state) => {
+          if (state.snapshotInFlight) return;
+          try {
+            await pushSnapshot(state, false);
+          } catch (error) {
+            logError("gpp_snapshot_refresh_failed", {
+              sessionId: state.sessionId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }),
+      );
+      await pollFinalVerdicts();
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  /**
+   * Push provider-final verdicts written by the submission worker to this live
+   * session. The cursor is durable state (`verdict.created_at`, `verdict.id`),
+   * so a final written between two polls is never missed and a keyset boundary
+   * never repeats a frame on the same socket.
+   */
+  async function pollFinalVerdictsFor(state: SessionState): Promise<void> {
+    if (state.phase !== "ready" || state.userId === null || state.finalVerdictInFlight) return;
+    state.finalVerdictInFlight = true;
+    try {
+      const records: FinalVerdictRecord[] = await store.finalVerdictsSince(
+        state.userId,
+        state.finalVerdictCursor,
+        FINAL_VERDICT_POLL_LIMIT,
+      );
+      let cursor = state.finalVerdictCursor;
+      let pushed = 0;
+      for (const record of records) {
+        if (state.phase !== "ready") return;
+        cursor = { createdAt: record.verdict.createdAt, id: record.verdict.id };
+        const key = `${record.clientShareId}:${record.verdict.revision}`;
+        if (state.finalVerdictKeys.has(key)) continue;
+        state.finalVerdictKeys.add(key);
+        if (state.finalVerdictKeys.size > FINAL_VERDICT_KEY_LIMIT) {
+          const oldest = state.finalVerdictKeys.values().next().value;
+          if (oldest !== undefined) state.finalVerdictKeys.delete(oldest);
+        }
+        sendVerdictPayload(state, verdictPayloadFrom(record.verdict, record.clientShareId, false));
+        pushed += 1;
+      }
+      state.finalVerdictCursor = cursor;
+      if (pushed > 0) await sendCreditSnapshot(state);
     } catch (error) {
-      logError("gpp_job_source_failed", {
+      logError("gpp_final_verdict_poll_failed", {
         sessionId: state.sessionId,
         error: error instanceof Error ? error.message : String(error),
       });
-      sendError(state, "PROVIDER_UNAVAILABLE", "provider state is unavailable", {
-        retryAfterMs: 5_000,
-      });
-      return;
+    } finally {
+      state.finalVerdictInFlight = false;
     }
-    if (state.phase !== "ready") return;
+  }
 
-    state.epoch = snapshot.epoch;
-    state.difficulty = snapshot.difficulty;
-    if (snapshot.epochMiningSeed !== undefined && snapshot.epochMiningSeed.byteLength !== 32) {
-      logError("gpp_epoch_seed_invalid", {
-        sessionId: state.sessionId,
-        bytes: snapshot.epochMiningSeed.byteLength,
-      });
-      sendError(state, "PROVIDER_UNAVAILABLE", "provider scorer seed is malformed", {
-        retryAfterMs: 5_000,
-      });
-      return;
-    }
-    state.epochMiningSeed = snapshot.epochMiningSeed ?? null;
-    if (snapshot.shiftLimit !== undefined) {
-      if (
-        !Number.isInteger(snapshot.shiftLimit) ||
-        snapshot.shiftLimit < 0 ||
-        snapshot.shiftLimit > MAX_SHIFT
-      ) {
-        logError("gpp_shift_limit_invalid", {
-          sessionId: state.sessionId,
-          shiftLimit: snapshot.shiftLimit,
-        });
-        sendError(state, "PROVIDER_UNAVAILABLE", "provider shift limit is malformed", {
-          retryAfterMs: 5_000,
-        });
-        return;
-      }
-      state.shiftLimit = snapshot.shiftLimit;
-    } else {
-      state.shiftLimit = null;
-    }
-
-    if (snapshot.job) {
-      const job = snapshot.job;
-      if (state.shiftLimit === null) {
-        sendError(state, "PROVIDER_UNAVAILABLE", "provider task shift limit is unavailable", {
-          retryAfterMs: 5_000,
-        });
-        return;
-      }
-      if (!snapshot.epoch || job.epoch !== snapshot.epoch.epoch) {
-        logError("gpp_job_epoch_mismatch", {
-          sessionId: state.sessionId,
-          jobId: job.jobId,
-          jobEpoch: job.epoch,
-          epoch: snapshot.epoch?.epoch ?? -1,
-        });
-        sendError(state, "PROVIDER_UNAVAILABLE", "provider job state is inconsistent", {
-          retryAfterMs: 5_000,
-        });
-        return;
-      }
-      try {
-        assertServableJob(job);
-        await store.saveJob(job, state.userId, snapshot.epoch);
-      } catch (error) {
-        logError("gpp_job_persist_failed", {
-          sessionId: state.sessionId,
-          jobId: job.jobId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        sendError(state, "PROVIDER_UNAVAILABLE", "provider job could not be served", {
-          retryAfterMs: 5_000,
-        });
-        return;
-      }
-      state.currentJobId = job.jobId;
-    } else {
-      state.currentJobId = null;
-    }
-
-    if (state.phase !== "ready") return;
-    if (snapshot.epoch) sendEnvelope(state, "epoch", snapshot.epoch);
-    if (snapshot.job) sendEnvelope(state, "job", miningJobToPayload(snapshot.job));
-    if (snapshot.difficulty) {
-      sendEnvelope(state, "difficulty", {
-        pool: snapshot.difficulty.pool.toString(),
-        network: snapshot.difficulty.network.toString(),
-        effectiveFrom: snapshot.difficulty.effectiveFrom,
-      });
-    }
-    await sendCreditSnapshot(state);
+  async function pollFinalVerdicts(): Promise<void> {
+    const ready = [...connections].filter((state) => state.phase === "ready");
+    await Promise.all(ready.map((state) => pollFinalVerdictsFor(state)));
   }
 
   async function pushResumeReplay(state: SessionState): Promise<void> {
@@ -555,7 +1033,72 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       fail(state, new GppError("PROTOCOL_VIOLATION", "a connection accepts exactly one hello"));
       return;
     }
+    // Claim the handshake synchronously so a pipelined second hello or share
+    // cannot race the asynchronous credential lookup.
+    state.phase = "authenticating";
     const payload = envelope.payload;
+
+    // Authentication precedes version/capability checks (spec/05-errors.md §8).
+    // Decode already rejected a hello without any auth token as AUTH_REQUIRED.
+    const rigToken = payload.auth.rigToken;
+    if (rigToken === undefined) {
+      fail(
+        state,
+        new GppError("AUTH_REQUIRED", "hello.auth.rigToken is required", {
+          ref: envelope.id,
+        }),
+      );
+      return;
+    }
+
+    let identity: GatewayRigIdentity | null;
+    try {
+      identity = await authenticate(rigToken);
+    } catch (error) {
+      logError("gpp_rig_auth_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      fail(
+        state,
+        new GppError("INTERNAL", "rig authentication is unavailable", {
+          closeCode: 1013,
+          ref: envelope.id,
+        }),
+      );
+      return;
+    }
+    if (!identity) {
+      fail(
+        state,
+        new GppError("AUTH_INVALID", "rig token is unknown, revoked, or malformed", {
+          ref: envelope.id,
+        }),
+      );
+      return;
+    }
+    if (identity.forbidden === true) {
+      fail(
+        state,
+        new GppError("AUTH_FORBIDDEN", "this account is not permitted to mine", {
+          ref: envelope.id,
+        }),
+      );
+      return;
+    }
+    if (state.phase !== "authenticating") return;
+
+    const admitted = await admit("user", identity.userId);
+    if (!admitted.allowed) {
+      fail(
+        state,
+        new GppError("SERVER_OVERLOADED", "too many handshakes for this account", {
+          retryAfterMs: admitted.retryAfterMs,
+          ref: envelope.id,
+        }),
+      );
+      return;
+    }
+    if (state.phase !== "authenticating") return;
 
     const versionMatch = SEMVER_PATTERN.exec(payload.protocolVersion);
     if (!versionMatch || versionMatch[4] !== undefined) {
@@ -582,45 +1125,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     const clientMinor = Number(versionMatch[2]);
     const negotiatedVersion = `1.${Math.min(clientMinor, GPP_MINOR)}.0`;
 
-    const rigToken = payload.auth.rigToken;
-    if (rigToken === undefined) {
-      fail(
-        state,
-        new GppError("AUTH_REQUIRED", "hello.auth.rigToken is required", {
-          ref: envelope.id,
-        }),
-      );
-      return;
-    }
-
-    let identity: RigIdentity | null;
-    try {
-      identity = await authenticate(rigToken);
-    } catch (error) {
-      logError("gpp_rig_auth_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      fail(
-        state,
-        new GppError("INTERNAL", "rig authentication is unavailable", {
-          closeCode: 1013,
-          ref: envelope.id,
-        }),
-      );
-      return;
-    }
-    if (!identity) {
-      fail(
-        state,
-        new GppError("AUTH_INVALID", "rig token is unknown, revoked, or malformed", {
-          ref: envelope.id,
-        }),
-      );
-      return;
-    }
-    if (state.phase !== "awaiting_hello") return;
-
-    const requested = payload.capabilities;
+    const requested = [...new Set(payload.capabilities)];
     let granted: string[];
     let sessionId: string;
     let resumed = false;
@@ -661,6 +1166,31 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       sessionId = ulid(now());
     }
 
+    if (payload.accountingMode !== undefined) {
+      try {
+        await recordAccountingMode({
+          userId: identity.userId,
+          rigId: identity.rigId,
+          mode: payload.accountingMode,
+          requestId: envelope.id,
+        });
+      } catch (error) {
+        logError("gpp_accounting_mode_failed", {
+          rigId: identity.rigId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        fail(
+          state,
+          new GppError("INTERNAL", "accounting mode could not be recorded", {
+            closeCode: 1013,
+            ref: envelope.id,
+          }),
+        );
+        return;
+      }
+      if (state.phase !== "authenticating") return;
+    }
+
     installSession(state, identity, identity.userId);
     state.sessionId = sessionId;
     state.negotiatedVersion = negotiatedVersion;
@@ -672,6 +1202,14 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     };
     state.phase = "ready";
     state.lastSeenAt = now();
+    // Resume replay covers an earlier verdict backlog; a fresh session starts
+    // just before the handshake boundary so a clock-skewed final cannot slip
+    // between the welcome and the first durable poll.
+    state.finalVerdictCursor = {
+      createdAt: new Date(state.lastSeenAt - FINAL_VERDICT_CURSOR_OVERLAP_MS),
+      id: FINAL_VERDICT_ZERO_ID,
+    };
+    state.finalVerdictKeys.clear();
     if (state.handshakeTimer !== null) {
       clearTimeout(state.handshakeTimer);
       state.handshakeTimer = null;
@@ -708,8 +1246,18 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
 
     startHeartbeat(state);
-    if (resumed) await pushResumeReplay(state);
-    await pushSnapshot(state);
+    if (resumed) {
+      await pushResumeReplay(state);
+      // A share received before the replay window can still be finalized
+      // while the miner is offline. Start the durable poll at the replay
+      // horizon; verdicts just replayed are already in `finalVerdictKeys`.
+      state.finalVerdictCursor = {
+        createdAt: new Date(now() - RESUME_REPLAY_WINDOW_MS),
+        id: FINAL_VERDICT_ZERO_ID,
+      };
+    }
+    await pushSnapshot(state, true);
+    await pollFinalVerdictsFor(state);
 
     log("gpp_session_ready", {
       sessionId,
@@ -900,16 +1448,20 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         ...(state.epochMiningSeed === null ? {} : { epochMiningSeed: state.epochMiningSeed }),
         ...(state.shiftLimit === null ? {} : { shiftLimit: state.shiftLimit }),
       });
-      if (result.score < 0n) {
-        throw new ShareInvalidError("scorer returned a negative score");
+      if (result.shift !== undefined && (!Number.isInteger(result.shift) || result.shift < 0)) {
+        throw new ShareInvalidError("scorer returned a malformed shift");
       }
-      score = result.score;
+      score = requireScore(result.score, "score");
       shift = result.shift;
       if (result.parent !== undefined) {
-        if (result.parent.score < 0n) {
-          throw new ShareInvalidError("scorer returned a negative parent score");
+        if (typeof result.parent !== "object" || result.parent === null) {
+          throw new ShareInvalidError("scorer returned a malformed parent rating");
         }
-        parentRating = result.parent;
+        const parentScore = requireScore(result.parent.score, "parent score");
+        if (!Number.isInteger(result.parent.shift) || result.parent.shift < 0) {
+          throw new ShareInvalidError("scorer returned a malformed parent shift");
+        }
+        parentRating = { score: parentScore, shift: result.parent.shift };
       }
     } catch (error) {
       if (error instanceof ScorerUnavailableError) {
@@ -925,6 +1477,11 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         return;
       }
       if (error instanceof ShareInvalidError) {
+        log("gpp_share_invalid", {
+          sessionId: state.sessionId ?? "",
+          shareId: payload.shareId,
+          reason: error.message,
+        });
         await recordAndSendVerdict(state, payload, nonce, {
           status: "rejected",
           final: true,
@@ -1024,7 +1581,28 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     state: SessionState,
     envelope: Extract<Envelope, { type: "share" }>,
   ): Promise<void> {
+    const shareBudget = consumeBudget(state.shareWindow, budgets.share);
+    if (!shareBudget.allowed) {
+      state.shareRateStrikes += 1;
+      if (state.shareRateStrikes >= budgets.shareAbuseStrikes) {
+        fail(
+          state,
+          new GppError("RATE_LIMITED", "share rate limit exceeded persistently", {
+            retryAfterMs: shareBudget.retryAfterMs,
+            ref: envelope.id,
+          }),
+        );
+        return;
+      }
+      sendError(state, "RATE_LIMITED", "share rate limit exceeded", {
+        ref: envelope.id,
+        retryAfterMs: shareBudget.retryAfterMs,
+      });
+      return;
+    }
+    if (state.shareWindow.count === 1) state.shareRateStrikes = 0;
     if (state.pendingShares.size >= maxInflightShares) {
+      backpressureEvents += 1;
       sendError(state, "BACKPRESSURE", "in-flight share window is full", {
         ref: envelope.id,
         retryAfterMs: 250,
@@ -1033,12 +1611,14 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
     const shareId = envelope.payload.shareId;
     if (state.pendingShares.has(shareId)) {
+      backpressureEvents += 1;
       sendError(state, "BACKPRESSURE", "share is already in flight", {
         ref: envelope.id,
         retryAfterMs: 100,
       });
       return;
     }
+    sharesReceived += 1;
     state.pendingShares.add(shareId);
     try {
       await processShare(state, envelope);
@@ -1057,6 +1637,14 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       });
       return;
     }
+    const budget = consumeBudget(state.hashrateWindow, budgets.hashrate);
+    if (!budget.allowed) {
+      sendError(state, "RATE_LIMITED", "hashrate telemetry is limited to one per second", {
+        ref: envelope.id,
+        retryAfterMs: budget.retryAfterMs,
+      });
+      return;
+    }
     state.lastHashrate = {
       sampledAt: envelope.payload.sampledAt,
       windowMs: envelope.payload.windowMs,
@@ -1065,16 +1653,17 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   }
 
   function handlePing(state: SessionState, envelope: Extract<Envelope, { type: "ping" }>): void {
-    const current = now();
-    if (current - state.lastAppPingAt < 1_000) {
+    const budget = consumeBudget(state.pingWindow, budgets.ping);
+    if (!budget.allowed) {
+      // Rejected pings get an error only; echoing a pong would double the
+      // outbound work of a ping flood (spec/05-errors.md §7, 06 §9).
       sendError(state, "RATE_LIMITED", "application pings are limited to one per second", {
         ref: envelope.id,
-        retryAfterMs: 1_000,
+        retryAfterMs: budget.retryAfterMs,
       });
-    } else {
-      state.lastAppPingAt = current;
+      return;
     }
-    const pong: PongPayload = { nonce: envelope.payload.nonce, serverTime: current };
+    const pong: PongPayload = { nonce: envelope.payload.nonce, serverTime: now() };
     sendEnvelope(state, "pong", pong);
   }
 
@@ -1103,6 +1692,34 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       decoded = decodeMessage(message);
     } catch (error) {
       if (isGppError(error)) {
+        if (error.code === "PROTOCOL_VIOLATION") {
+          state.malformedFrames += 1;
+          if (state.malformedFrames >= budgets.malformedFrames) {
+            fail(
+              state,
+              new GppError("PROTOCOL_VIOLATION", "too many malformed frames", {
+                ...(error.ref === undefined ? {} : { ref: error.ref }),
+              }),
+            );
+            return;
+          }
+          sendGppError(state, error);
+          return;
+        }
+        if (error.code === "UNKNOWN_TYPE") {
+          const budget = consumeBudget(state.unknownTypeWindow, budgets.unknownType);
+          if (!budget.allowed) {
+            fail(
+              state,
+              new GppError("PROTOCOL_VIOLATION", "too many unknown message types", {
+                ...(error.ref === undefined ? {} : { ref: error.ref }),
+              }),
+            );
+            return;
+          }
+          sendGppError(state, error);
+          return;
+        }
         const closeCode = ERROR_META[error.code].closeCode;
         if (closeCode === undefined) {
           sendGppError(state, error);
@@ -1121,7 +1738,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     const envelope = decoded.envelope;
 
     try {
-      if (state.phase === "awaiting_hello") {
+      if (state.phase === "awaiting_hello" || state.phase === "authenticating") {
         if (envelope.type !== "hello") {
           fail(
             state,
@@ -1199,7 +1816,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       state.lastSeenAt = now();
       connections.add(state);
       state.handshakeTimer = setTimeout(() => {
-        if (state.phase === "awaiting_hello") {
+        if (state.phase === "awaiting_hello" || state.phase === "authenticating") {
           fail(state, new GppError("AUTH_REQUIRED", "no hello within the handshake timeout"));
         }
       }, handshakeTimeoutMs);
@@ -1233,7 +1850,25 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     },
   };
 
-  function handleUpgrade(request: Request, server: Server<GppSocketData>): Response | undefined {
+  async function handleUpgrade(
+    request: Request,
+    server: Server<GppSocketData>,
+  ): Promise<Response | undefined> {
+    // Admission runs before any session state allocation or origin work.
+    const admitted = await admit("ip", admissionIp(request));
+    if (!admitted.allowed) {
+      const retryAfter = Math.max(1, Math.ceil(admitted.retryAfterMs / 1_000));
+      return new Response(
+        admitted.unavailable
+          ? "Handshake admission storage is unavailable"
+          : "Handshake rate limit exceeded",
+        {
+          status: admitted.unavailable ? 503 : 429,
+          headers: { "Retry-After": String(retryAfter) },
+        },
+      );
+    }
+
     const origin = request.headers.get("origin");
     if (origin !== null && !allowedOrigins.includes(origin)) {
       return new Response("Origin is not allowed for GPP/1", { status: 403 });
@@ -1263,11 +1898,62 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
   }
 
+  function closeUser(userId: string): number {
+    let closed = 0;
+    for (const state of [...connections]) {
+      if (state.userId !== userId || state.phase === "closed") continue;
+      fail(
+        state,
+        new GppError("AUTH_FORBIDDEN", "this account is not permitted to mine", {
+          closeCode: 4001,
+        }),
+      );
+      closed += 1;
+    }
+    return closed;
+  }
+
+  function stats(): MiningGatewayStats {
+    let sessions = 0;
+    let pendingShares = 0;
+    for (const state of connections) {
+      if (state.phase === "ready") sessions += 1;
+      pendingShares += state.pendingShares.size;
+    }
+    return { sessions, sharesReceived, pendingShares, backpressureEvents };
+  }
+
   function closeAll(): void {
     for (const state of [...connections]) {
-      fail(state, new GppError("SERVER_DRAINING", "pool is draining"));
+      if (state.phase === "ready" && state.currentJobId !== null) {
+        sendEnvelope(state, "job_cancel", {
+          jobId: state.currentJobId,
+          reason: "draining",
+        });
+        state.currentJobId = null;
+        state.currentJobDeadline = null;
+        state.currentJobEpoch = null;
+      }
+      fail(state, new GppError("SERVER_DRAINING", "pool is draining", { retryAfterMs: 5_000 }));
     }
   }
 
-  return { websocket, handleUpgrade, closeAll };
+  if (refreshIntervalMs > 0) {
+    // A drained gateway stays reusable: the timer is independent of sessions
+    // and does no work when none are ready.
+    const timer = setInterval(() => {
+      void refreshSessions();
+    }, refreshIntervalMs);
+    timer.unref();
+  }
+
+  return {
+    websocket,
+    handleUpgrade,
+    refreshSessions,
+    pollFinalVerdicts,
+    closeUser,
+    stats,
+    closeAll,
+  };
 }

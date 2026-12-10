@@ -183,6 +183,24 @@ describe("GPP/1 codec conformance", () => {
     expect(() => parsePayload("hello", { ...base, auth: { rigToken: "gpr_test" } })).not.toThrow();
   });
 
+  it("validates the optional hello accounting mode", () => {
+    const base = {
+      protocolVersion: "1.0.0",
+      client: { name: "glyph-tui", version: "0.1.0", platform: "linux" },
+      capabilities: [],
+      auth: { rigToken: "gpr_test" },
+    };
+    expect(parsePayload("hello", { ...base, accountingMode: "solo" })).toMatchObject({
+      accountingMode: "solo",
+    });
+    expect(parsePayload("hello", { ...base, accountingMode: "pplns" })).toMatchObject({
+      accountingMode: "pplns",
+    });
+    expect(() => parsePayload("hello", { ...base, accountingMode: "mixed" })).toThrow(
+      /accountingMode/,
+    );
+  });
+
   it("rejects a non-canonical uint64 decimal", () => {
     try {
       parsePayload("share", {

@@ -3,9 +3,22 @@ export {
   deterministicIdentityOrder,
   InMemoryAssignmentLeaseStore,
   type LeaseRequest,
-  LeaseUnavailableError,
   PostgresAssignmentLeaseStore,
 } from "./leases.ts";
+export {
+  createProviderEventFeed,
+  MemoryProviderEventCursorStore,
+  PostgresProviderEventCursorStore,
+  PROVIDER_EVENT_FEED,
+  type ProviderEvent,
+  type ProviderEventClient,
+  type ProviderEventCursorStore,
+  ProviderEventFeed,
+  type ProviderEventFeedOptions,
+  type ProviderEventFeedState,
+  type ProviderEventFeedStatus,
+  type ProviderEventListener,
+} from "./provider-events.ts";
 export {
   createProviderJobSource,
   type ProviderJobReader,
@@ -20,10 +33,12 @@ export {
   startProviderRuntime,
 } from "./runtime.ts";
 export {
+  type ProviderEventCursorRow,
   type ProviderIdentityLeaseRow,
   type ProviderJobIdentityRow,
   type ProviderParentStateRow,
   type ProviderSubmissionRow,
+  providerEventCursors,
   providerIdentityLeases,
   providerJobIdentities,
   providerParentStates,

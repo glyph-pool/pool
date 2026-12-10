@@ -1,10 +1,10 @@
 # Data model
 
-Status: target schema. The local auth slice checks in better-auth's tables (`user`, `session`,
-`account`, `verification`) and the minimal `miners` profile table. Every other section describes a
-later slice; the auth table names follow better-auth's singular defaults. `bun run db:generate`
-emits reviewed SQL into `drizzle/`, and `bun run db:migrate` applies it as a separate deployment
-step.
+Status: mixed. Implemented migrations cover better-auth (`user`, `session`, `account`,
+`verification`), `miners`, `rigs`, the mining/job tables (`jobs`, `shares`, `verdicts`,
+`task_artifacts`, `provider_*`), and the ledger/payout tables. Sections still marked target
+(`workers`, `epochs`, provider claims) are not migrated. Where this document and a runtime
+`src/*/schema.ts` disagree, the runtime schema and its migration win.
 
 ## 1. Conventions
 
@@ -24,8 +24,10 @@ step.
   CASCADE` on financial tables; FKs are `RESTRICT`.
 - Every table that external clients can query has an explicit index for its access path. Partial
   indexes are preferred for hot unresolved states.
-- No table stores plaintext tokens, provider secrets, password hashes outside `account`, or full
-  solutions. Solution bytes, when retained for disputes, live in R2 keyed by SHA-256.
+- No table stores plaintext tokens, provider secrets, or password hashes outside `account`. The
+  current implementation stores the 32-byte `solution` (full Qubic nonce) in `shares.solution` for
+  the share's lifetime so retries and audits use the exact bytes; R2 archival by SHA-256 is a
+  target, not current behavior.
 
 ## 2. Auth tables (better-auth)
 
@@ -184,7 +186,7 @@ Indexes: `(status, opened_at)`; unique `epoch_index` supports lookup and close l
 | `anchor_digest` | bytea not null | 32 bytes |
 | `seed` | bytea not null | 32-byte computor identity public key (bpp9000 ant); not a random seed |
 | `parent_tick` | bigint not null | |
-| `parent_index` | integer not null | |
+| `parent_index` | bigint not null | |
 | `parent_score` | numeric(78,0) not null | Recorded parent error count; advisory only |
 | `parent_shift` | integer not null default 0 | Parent achieved shift; 0 for root/legacy |
 | `parent_ann` | bytea not null | Canonical 34,816-byte provider ANN; never logged or hex-encoded |
@@ -206,8 +208,16 @@ Indexes: `(status, opened_at)`; unique `epoch_index` supports lookup and close l
 | `created_at` | timestamptz not null | |
 
 Constraints: unique `(epoch_id, job_seq)`; unique GPP/1 `id`; check `deadline_at > issued_at`,
-`ann_size BETWEEN 1 AND 4096`, `nonce_max >= nonce_min`. Indexes: `(epoch_id, issued_at DESC)`,
+`ann_size = 34816`, `nonce_max >= nonce_min`. Indexes: `(epoch_id, issued_at DESC)`,
 `(ant_id)`, `(deadline_at)`.
+
+The implemented `jobs` table differs from the target shape above: it keys the epoch as a
+`user_id` + bigint `epoch` pair instead of an `epochs` FK, stores `parent_ann` without a separate
+`ann_size` column, and adds the GPP/1 snapshot fields `algorithm_id`, `algorithm_version`,
+`epoch_phase`, `epoch_starts_at`, `epoch_ends_at`, `cancelled_at` and `cancel_reason`. `parent_index`
+is `bigint` (migration `0005_parent_index_bigint`). The implemented checks are
+`deadline_at > issued_at` and `nonce_max >= nonce_min`; indexes are `(user_id, epoch)`, `(epoch)`
+for ledger scans, and `(deadline_at)`.
 
 ### `shares`
 
@@ -219,10 +229,10 @@ Constraints: unique `(epoch_id, job_seq)`; unique GPP/1 `id`; check `deadline_at
 | `miner_id` | uuid not null FK → miners | |
 | `worker_id` | uuid null FK → workers | |
 | `client_share_id` | uuid not null | Client-generated UUIDv7 idempotency key |
-| `provider_dedup_id` | uuid not null unique | Derived from `shareId` and sent to the provider |
+| `provider_dedup_id` | text null unique | Provider-assigned dedup reference returned on submission; null until submitted. It is not `client_share_id` and is not sent by the client. |
 | `nonce` | numeric(20,0) not null | GPP/1 uint64 search-index/dedup hint; never the Qubic nonce |
 | `solution` | bytea null | Full 32-byte Qubic nonce for bpp9000; required while unresolved |
-| `solution_ref` | text null | R2 object key after archival |
+| `solution_ref` | text null | Target R2 object key after archival; null in the current runtime |
 | `solution_hash` | bytea not null | SHA-256 of the exact solution bytes |
 | `score` | numeric(78,0) null | Scorer error count; null only when the scorer returned no score |
 | `shift` | integer null | Child shifted frames used for acceptance and credit |
@@ -241,8 +251,9 @@ Constraints:
 - check `octet_length(solution) = 32` when `solution` is present (bpp9000 full nonce);
 - check exactly one of `solution`, `solution_ref` is present until archival; `solution_hash` is
   always present;
-- unique `provider_dedup_id`; check it equals `client_share_id` in the initial implementation (kept
-  as two columns to allow a provider-specific derivation later).
+- unique `provider_dedup_id` when set; no constraint ties it to `client_share_id`. The provider
+  request idempotency key is derived from the immutable submit payload and stored in
+  `provider_submissions.idempotency_key`, not here.
 
 A share is persisted only after the scorer has returned a result. If the scorer is unavailable, the
 pool returns a retryable error and writes no row; the miner resends the same `shareId`. The row is
@@ -256,8 +267,59 @@ Indexes:
   reconciliation sweeps;
 - `(job_id)`.
 
-Solution bytes are archived to R2 (`solution_ref`) and nulled after the verdict is final; the hash
-is retained for audit. Database disk encryption and R2 encryption at rest are mandatory.
+The current runtime keeps the 32-byte solution in `shares.solution`; archiving to R2
+(`solution_ref`) and nulling the column after a final verdict is a target. The hash is retained for
+audit. Database disk encryption is mandatory; R2 encryption at rest applies when archival lands.
+
+The implemented `shares` table differs from the target shape above: it keys idempotency on
+`(user_id, client_share_id)`, stores the non-null full `solution` and `solution_hash`, adds the
+`final` boolean flag, and has no `worker_id` or `provider_dedup_id`. A check enforces
+`octet_length(solution) = 32`, and the submission worker's global scan of unresolved shares is
+served by the partial index `(received_at) WHERE final = false`. Provider submission state and the
+provider's returned dedup reference live in `provider_submissions` below. The target columns
+describe later slices.
+
+### `provider_submissions` (implemented)
+
+Durable per-share provider submission journal; one row per accepted share, written before the
+network call and surviving restarts.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `share_id` | uuid PK | FK → shares |
+| `job_id` | text not null | GPP/1 job ULID |
+| `identity` | text not null | Provider identity that owns the job |
+| `epoch` | integer not null | Provider epoch |
+| `solution_hash` | bytea not null unique | SHA-256 of the full 32-byte solution |
+| `idempotency_key` | text not null unique | Derived deterministically from the immutable submit payload; reused on every retry |
+| `state` | text not null | `pending`, `submitting`, `awaiting_verdict`, `accepted_uncommitted`, `accepted`, `rejected`, `duplicate`, `stale`, `failed`, `blocked`, `final_conflict` |
+| `attempts`, `next_attempt_at`, `locked_until` | integer, timestamptz | Retry and claim state |
+| `provider_status`, `provider_verdict` | text null | Last provider answer |
+| `provider_reference` | text null | Provider-returned `dedupId`, used for `lookupSolutions`/`getSolution` |
+| `provider_score` | numeric(78,0) null | Provider-computed error count when present |
+| `submitted_at`, `finalized_at` | timestamptz null | |
+
+Indexes: unique `solution_hash`, unique `idempotency_key`, `(state, next_attempt_at)`, `(job_id)`.
+The `shareId` is never the provider key; a second share with the same solution fails the unique
+solution key and is finalized `SHARE_DUPLICATE`.
+
+Other implemented provider tables:
+
+- `provider_identity_leases`: `(identity, epoch)` PK with `rig_id`, `user_id`, `leased_at` and
+  `expires_at`; indexes `(rig_id, epoch)` and `expires_at`. The PK makes "one rig per identity per
+  epoch" a database guarantee.
+- `provider_job_identities`: `job_id` PK (FK → jobs, `RESTRICT`) with `identity`, `epoch`, `rig_id`,
+  `user_id`, `anchor_tick`, `pool_threshold`, optional parent metadata (`parent_tick`,
+  `parent_index`, `parent_shift`, `parent_depth`, `parent_ann_sha256`), `task_shift_limit` and
+  `created_at`; indexes `(identity, epoch)` and `(rig_id)`.
+- `provider_parent_states`: `(identity, epoch, tick, index)` PK with observed tree fields, the
+  pool's `issued_children` counter and timestamps; index `(identity, epoch, shift)`.
+- `provider_event_cursors`: `feed` text PK (`ant`), nullable `cursor` and `updated_at`. Written after
+  an SSE event is applied and cleared on resync, so a restart reconnects with `Last-Event-ID`. A
+  missing row or null cursor is valid and causes one fresh provider snapshot.
+
+`task_artifacts` is a content-addressed store (`sha256` text PK, `size_bytes`, `content` bytea,
+`created_at`) serving `GET /v1/tasks/:sha256`.
 
 ### `verdicts`
 
@@ -277,6 +339,12 @@ is retained for audit. Database disk encryption and R2 encryption at rest are ma
 
 Constraints: unique `(share_id, revision)`; index `(share_id, revision DESC)`. Verdicts are
 append-only; the latest revision is authoritative. A revision change writes an audit event.
+
+The implemented `verdicts` table stores `stage` (`pool` or `provider`) with a unique
+`(share_id, stage, revision)` index, plus `status`, `final`, `score`, `shift`, `credit`,
+`provider_status`, `provider_reference` and `duplicate`. The target `raw`/`attestation` columns and
+the revision audit event are later-slice behavior; the withdrawal path in `provider_submissions`
+prevents in-place verdict rewrites.
 
 ### `credits`
 
@@ -300,11 +368,22 @@ Constraints:
   per share per epoch;
 - index `(epoch_id, status)`, `(miner_id, created_at DESC)`.
 
-A credit becomes `final` only after the provider verdict is adopted; a provisional pool acceptance
+A credit becomes `final` only after the provider verdict is adopted and the on-chain commit (or an
+explicit epoch-close reconciliation) is observed; a provisional pool acceptance
 may create a `pending` weight that is visible to the miner but excluded from epoch close. It carries
 a score weight, not a currency amount. Currency exists only in `ledger_entries`, posted at epoch
-close when the provider-confirmed revenue is known. Voiding writes a new reversal credit, never an
-update of an existing final row.
+close against an imported external settlement statement. Voiding writes a new reversal credit,
+never an update of an existing final row.
+
+The implemented tables are `share_credits` and `share_credit_batches`, not the target `credits`
+shape. `share_credits` stores `share_id` (unique, FK → shares), `job_id`, `user_id`, `rig_id`,
+`identity`, `mode`, `work_epoch`, `provider_reference`, `provider_score`, `provider_shift`,
+`weight`, `formula`, `evidence` (`onchain` or `epoch_close`), `evidence_ref`, `onchain_tick`,
+`onchain_index`, `status` (`final` or `reversed`) and `created_at`; checks enforce a positive
+weight and the evidence/mode/status sets, and indexes cover `(work_epoch, user_id)` and
+`(identity, work_epoch)`. `share_credit_batches` records one evidenced batch per
+`(work_epoch, evidence, evidence_ref)` with a unique `idempotency_key` and the confirmed
+`share_set_hash`; there is no `adjusts_share_id` column yet.
 
 ### `ledger_accounts`
 
@@ -327,6 +406,12 @@ transaction with `INSERT ... ON CONFLICT DO NOTHING`.
 | `hash` | bytea not null unique | Canonical transaction hash |
 | `created_at` | timestamptz not null | |
 
+The implemented `ledger_transactions` table uses an idempotency key instead of a hash chain:
+`id`, `kind`, unique `idempotency_key`, `request_hash` (text), integer `epoch`, `ref_type`,
+`ref_id`, `memo`, `entry_count`, `total` `numeric(38,0)`, `reverses_txn_id` and `created_at`.
+Indexes cover unique `idempotency_key`, `epoch` and `(created_at, id)`. `prev_hash`/`hash` are a
+later-slice target; the posting service refuses a reused key whose request hash differs.
+
 ### `ledger_entries`
 
 | Column | Type | Notes |
@@ -348,6 +433,11 @@ Constraints:
 - deferred constraint or `AFTER` trigger: for each `txn_id`, `sum(debit) = sum(credit)` and the sum
   equals `ledger_transactions.total_amount`;
 - entries are immutable: no update/delete grants to the application role, only insert.
+
+The implemented table matches those columns and the unique/check constraints. Balance equality is
+enforced inside the posting transaction (advisory locks per account) and re-checked by the
+`ledgerIntegrity` sweep, not by a deferred database trigger; the immutability grants are an
+operations target rather than part of the checked-in migration.
 
 ## 4. Payout tables
 
@@ -388,6 +478,18 @@ Check: `gross_amount = fee_amount + net_amount`; all amounts non-negative.
 Constraints: unique `(payout_id, miner_id)`; check `amount > 0`; index `(miner_id, created_at DESC)`,
 `(status)`.
 
+The implemented payout tables are `payout_destinations` and `payout_requests`; the batch
+`payouts`/`payout_items` shape above is a later-slice target.
+
+- `payout_destinations`: `user_id` PK, `address` (check `^[A-Z]{60}$`), `status`
+  (`unverified`/`verified`), `verified_by`, `verified_at`, `created_at`, `updated_at`. A destination
+  change resets verification.
+- `payout_requests`: `id`, `user_id`, `amount` (check `> 0`), `address` (same address check),
+  `status` (`requested`/`approved`/`paid`/`cancelled`), `idempotency_key`, `reserve_txn_id` and
+  `settle_txn_id` (FK → `ledger_transactions`, `RESTRICT`), `tx_reference`, request/approval/payment/
+  cancellation actors and timestamps. Unique `(user_id, idempotency_key)`; indexes `(user_id,
+  created_at)` and `(status)`. Funds are reserved by the ledger before the row is written.
+
 ### `audit_events`
 
 | Column | Type | Notes |
@@ -405,6 +507,10 @@ Constraints: unique `(payout_id, miner_id)`; check `amount > 0`; index `(miner_i
 
 Indexes: `(target_type, target_id, created_at DESC)`, `(actor_id, created_at DESC)`,
 `(action, created_at DESC)`. The application role may insert and select, never update or delete.
+
+The implemented table is `ledger_audit_events` and it has no hash chain: `id`, `actor_type`,
+`actor_id`, `action`, `target_type`, `target_id`, `request_id`, `metadata` (jsonb) and `created_at`,
+with the same three indexes. `prev_hash`/`hash` and the `ip` column are later-slice targets.
 
 ### `idempotency_keys`
 
@@ -425,19 +531,25 @@ Supporting table for non-share mutations:
 PK `(scope, key)`. A reuse with a different request hash is a conflict; a completed key replays the
 stored response until expiry.
 
+This table is not migrated yet. The implemented services carry idempotency on the owning row:
+`ledger_transactions.idempotency_key` (unique), `payout_requests.(user_id, idempotency_key)`
+(unique), `share_credit_batches.idempotency_key` (unique) and
+`revenue_settlements.idempotency_key` (unique), each paired with a canonical request/evidence hash.
+
 ## 5. Idempotency and consistency map
 
 | Operation | Key | Enforcement |
 | --- | --- | --- |
-| Share submit | `(miner_id, client_share_id)` | Unique index; provider uses same UUID as dedup ID |
-| Provider submission retry | `provider_dedup_id` | Unique index + lookup before retry |
-| Share credit | `share_id` | Partial unique index |
-| Late adjustment | `(adjusts_share_id, epoch_id)` | Partial unique index |
-| Payout batch | `epoch_id` | Unique index |
-| Payout item | `(payout_id, miner_id)` | Unique index |
-| Signer request | `signer_request_id` | Unique index at pool and signer |
-| Admin POST | `(scope, key)` in `idempotency_keys` | PK + request fingerprint |
-| Epoch close | `epochs.epoch_index` | Advisory lock + status transition guard |
+| Share submit | `(user_id, client_share_id)` | Unique index; provider key is derived from the submit payload, not the share ID |
+| Provider submission retry | `provider_submissions.idempotency_key` | Unique index + `dedupId` lookup before retry |
+| Share credit | `share_credits.share_id` | Unique index |
+| Late adjustment | `(adjusts_share_id, epoch_id)` | Target; no adjustment table yet |
+| Payout request | `(user_id, idempotency_key)` | Unique index |
+| Payout batch | `epoch_id` | Target; `payouts` is not migrated |
+| Payout item | `(payout_id, miner_id)` | Target; `payout_items` is not migrated |
+| Signer request | `signer_request_id` | Target; no signer table yet |
+| Admin POST | `(scope, key)` in `idempotency_keys` | Target; per-table keys are used today |
+| Epoch close | `ledger_epoch_windows.revenue_epoch` | Primary key + `SELECT ... FOR UPDATE` |
 
 Transactions:
 
@@ -457,16 +569,22 @@ Transactions:
 | Session rows | 30 days after expiry | Cleanup job |
 | Raw IP | 90 days | Then truncated/hashed |
 | Provider raw payloads | 90 days | Sanitized, capped |
-| Solution artifacts in R2 | 1 year | Encrypted, hash-addressed |
+| Solution bytes | Share lifetime | Current `shares.solution`; R2 archival target |
 
 PII never appears in public APIs. Public leaderboards expose display name, hashrate and round
 contribution only; identity and payout destination are private.
 
 ## 7. Migration policy
 
-- Drizzle schema lives in `src/db/schema.ts`; generated SQL is committed under `drizzle/`.
+- Drizzle schema is collected in `src/db/schema.ts`; feature tables live in `src/*/schema.ts` and are
+  re-exported there. Generated SQL is committed under `drizzle/` with its `meta/` journal and
+  snapshots.
 - Migrations are forward-only and expand/contract: add nullable column → backfill → switch reads →
   enforce constraint in a later release.
+- `bun run db:check` verifies that every journal entry has matching SQL and snapshot files, that the
+  snapshots chain, and that `src/db/schema.ts` generates no additional migration. It runs in
+  `test/db/migrations.test.ts`, so schema changes must be committed together with their generated
+  migration.
 - `db:migrate` runs as a one-shot job before the API rollout, not automatically inside every
   replica. A failed migration stops the rollout.
 - Destructive changes require a backup, an explicit review and a rollback plan; financial tables are

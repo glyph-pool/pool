@@ -8,6 +8,14 @@ import {
 } from "../provider/index.ts";
 import { type AssignmentLeaseStore, PostgresAssignmentLeaseStore } from "./leases.ts";
 import {
+  createProviderEventFeed,
+  PostgresProviderEventCursorStore,
+  type ProviderEventCursorStore,
+  type ProviderEventFeed,
+  type ProviderEventFeedStatus,
+} from "./provider-events.ts";
+import { instrumentProviderClient } from "./provider-metrics.ts";
+import {
   createProviderJobSource,
   type ProviderJobReader,
   type ProviderJobSource,
@@ -44,12 +52,19 @@ export interface ProviderRuntimeOptions {
   /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
   uncommittedTimeoutMs?: number;
   onSubmissionError?: (event: { shareId: string; message: string }) => void;
+  /** Disable the SSE feed for tests or deployments that must poll only. */
+  sseEnabled?: boolean;
+  /** Durable cursor store; defaults to Postgres. */
+  eventCursorStore?: ProviderEventCursorStore;
+  onEventFeedStatus?: (status: ProviderEventFeedStatus) => void;
 }
 
 export interface ProviderRuntime {
   client: ProviderClient;
   jobSource: ProviderJobSource;
   submissionWorker: ProviderSubmissionWorker;
+  /** Null only when SSE is disabled. */
+  events: ProviderEventFeed | null;
   start(): void;
   stop(): void;
 }
@@ -58,16 +73,18 @@ export interface ProviderRuntime {
  * Wire the provider-backed job source and submission worker.
  *
  * The parent owns process wiring and configuration: this function builds the
- * provider client from explicit values, persists artifacts/jobs/leases in
- * Postgres, and starts only the submission loop. It never contacts a node and
- * never submits a share that the scorer did not accept.
+ * instrumented provider client from explicit values, persists artifacts/jobs/
+ * leases in Postgres, and starts the submission loop and the SSE feed. It never
+ * contacts a node and never submits a share that the scorer did not accept.
  */
 export function createProviderRuntime(options: ProviderRuntimeOptions): ProviderRuntime {
-  const client = createProviderClient({
-    ...(options.providerClientOptions ?? {}),
-    baseUrl: options.providerBaseUrl,
-    token: options.providerApiToken,
-  });
+  const client = instrumentProviderClient(
+    createProviderClient({
+      ...(options.providerClientOptions ?? {}),
+      baseUrl: options.providerBaseUrl,
+      token: options.providerApiToken,
+    }),
+  );
   const jobSourceOptions: ProviderJobSourceOptions = {
     client,
     artifactStore: options.artifactStore,
@@ -104,12 +121,37 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
   };
   const submissionWorker = new ProviderSubmissionWorker(submissionOptions);
 
+  const events =
+    options.sseEnabled === false
+      ? null
+      : createProviderEventFeed({
+          client,
+          cursorStore:
+            options.eventCursorStore ??
+            new PostgresProviderEventCursorStore(
+              options.database ? { database: options.database } : {},
+            ),
+          ...(options.clock ? { clock: options.clock } : {}),
+          ...(options.onEventFeedStatus ? { onStatus: options.onEventFeedStatus } : {}),
+        });
+  events?.subscribe((event) => {
+    if (event.type === "phase" || event.type === "anchor" || event.type === "resync") {
+      jobSource.requestRefresh();
+    }
+  });
   return {
     client,
     jobSource,
     submissionWorker,
-    start: () => submissionWorker.start(options.submissionIntervalMs ?? 1_000),
-    stop: () => submissionWorker.stop(),
+    events,
+    start: () => {
+      events?.start();
+      submissionWorker.start(options.submissionIntervalMs ?? 1_000);
+    },
+    stop: () => {
+      void events?.stop();
+      submissionWorker.stop();
+    },
   };
 }
 

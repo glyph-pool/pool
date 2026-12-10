@@ -17,6 +17,7 @@ import type { EventStreamConnection, ProviderTransport } from "./transport.ts";
 export interface RawSseEvent {
   id: string | null;
   event: string | null;
+  /** Empty only for a standalone `retry:` control block, which has no handler. */
   data: string;
   retry: number | null;
 }
@@ -34,7 +35,10 @@ export async function* parseSseStream(
   let dataLines: string[] = [];
 
   const dispatch = (): RawSseEvent | null => {
-    if (dataLines.length === 0) {
+    // A block with no `data` still carries protocol meaning when it sets
+    // `retry`; the caller applies the new reconnection time without dispatching
+    // a domain handler. Comment heartbeats and id-only blocks stay dropped.
+    if (dataLines.length === 0 && retry === null) {
       id = null;
       event = null;
       retry = null;
@@ -138,6 +142,8 @@ export interface AntEventMeta {
 export interface AntEventsOptions {
   signal?: AbortSignal;
   lastEventId?: string;
+  /** Called once each time a stream response is accepted, before events. */
+  onConnect?: () => void;
   retryMs?: number;
   requestId?: string;
   onPhase?: (phase: AntPhase, meta: AntEventMeta) => void | Promise<void>;
@@ -218,11 +224,19 @@ export class AntEventStream {
             status: response.status,
           });
         } else {
+          options.onConnect?.();
           for await (const raw of readableEvents(response.body)) {
             if (raw.retry !== null) {
               baseRetry = Math.max(0, raw.retry);
             }
             reconnectDelay = baseRetry;
+            if (raw.event === null && raw.data.length === 0) {
+              // Standalone `retry:` control block: no domain event to dispatch.
+              if (raw.id !== null) {
+                lastEventId = raw.id;
+              }
+              continue;
+            }
             const meta: AntEventMeta = { id: raw.id, retry: raw.retry };
             if (raw.event === "phase") {
               const value = parseEventJson(raw.data, "ant.events");

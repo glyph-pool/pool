@@ -68,6 +68,18 @@ describe("production environment validation", () => {
     ).toThrow(/must not point at the provider host/);
   });
 
+  it("rejects unsafe provider origins in production", () => {
+    expect(() =>
+      parseEnv({ ...PRODUCTION, PROVIDER_BASE_URL: "http://provider.glyphq.org" }),
+    ).toThrow(/PROVIDER_BASE_URL must use https/);
+    expect(() =>
+      parseEnv({ ...PRODUCTION, PROVIDER_BASE_URL: "https://provider.example" }),
+    ).toThrow(/PROVIDER_BASE_URL must not use a placeholder host/);
+    expect(() =>
+      parseEnv({ ...PRODUCTION, PROVIDER_BASE_URL: "https://user:pass@provider.glyphq.org" }),
+    ).toThrow(/PROVIDER_BASE_URL must not contain credentials/);
+  });
+
   it("accepts an HTTP public API origin outside production", () => {
     const env = parseEnv({
       NODE_ENV: "development",
@@ -78,6 +90,19 @@ describe("production environment validation", () => {
       PUBLIC_API_BASE_URL: "http://localhost:4000/",
     });
     expect(env.PUBLIC_API_BASE_URL).toBe("http://localhost:4000");
+  });
+
+  it("validates the optional Glyph API origin", () => {
+    expect(parseEnv({ ...PRODUCTION, GLYPH_API_URL: "https://api.glyphq.org" }).GLYPH_API_URL).toBe(
+      "https://api.glyphq.org",
+    );
+    expect(parseEnv({ ...PRODUCTION, GLYPH_API_URL: undefined }).GLYPH_API_URL).toBeUndefined();
+    expect(() => parseEnv({ ...PRODUCTION, GLYPH_API_URL: "https://api.glyphq.org/v1" })).toThrow(
+      /GLYPH_API_URL/,
+    );
+    expect(() => parseEnv({ ...PRODUCTION, GLYPH_API_URL: "ftp://api.glyphq.org" })).toThrow(
+      /GLYPH_API_URL/,
+    );
   });
 
   it("requires shared Redis storage", () => {

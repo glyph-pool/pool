@@ -255,6 +255,54 @@ describe("ProviderJobSource", () => {
     expect(oldRow[0]?.cancelReason).toBe("replaced");
   });
 
+  it("retires the previous job for the same identity and anchor after a restart", async () => {
+    clock = 3_500_000;
+    const instance = await provider();
+    const userId = newUser();
+    const first = await source(instance).snapshotFor({ userId, rigId: "rig-restart" });
+    if (!first.job) throw new Error("expected first job");
+    rememberJob(first.job);
+
+    clock += 10;
+    // A fresh source has no in-memory job cache, like a restarted process.
+    const second = await source(instance).snapshotFor({ userId, rigId: "rig-restart" });
+    expect(second.job?.jobId).not.toBe(first.job.jobId);
+    expect(second.job?.anchor.tick).toBe(first.job.anchor.tick);
+    if (!second.job) throw new Error("expected replacement job");
+    rememberJob(second.job);
+
+    const oldRow = await db.select().from(jobs).where(eq(jobs.id, first.job.jobId));
+    expect(oldRow[0]?.cancelledAt).not.toBeNull();
+    expect(oldRow[0]?.cancelReason).toBe("replaced");
+    const newRow = await db.select().from(jobs).where(eq(jobs.id, second.job.jobId));
+    expect(newRow[0]?.cancelledAt).toBeNull();
+  });
+
+  it("issues a fresh job when a lease is taken over by another rig", async () => {
+    clock = 3_800_000;
+    const instance = await provider();
+    const onlySeed = instance.state.assignments.seeds?.[0];
+    if (!onlySeed) throw new Error("fixture has no assignment seed");
+    instance.state.assignments.seeds = [structuredClone(onlySeed)];
+    const firstUser = newUser();
+    const secondUser = newUser();
+    const jobSource = source(instance, { leaseTtlMs: 50 });
+    const first = await jobSource.snapshotFor({ userId: firstUser, rigId: "rig-takeover-a" });
+    if (!first.job) throw new Error("expected first job");
+    rememberJob(first.job);
+
+    clock += 100; // past the lease TTL: the second rig takes the identity over
+    const second = await jobSource.snapshotFor({ userId: secondUser, rigId: "rig-takeover-b" });
+    if (!second.job) throw new Error("expected takeover job");
+    rememberJob(second.job);
+    expect(second.job.jobId).not.toBe(first.job.jobId);
+
+    const stored = await miningStore.getJob(secondUser, second.job.jobId);
+    expect(stored?.userId).toBe(secondUser);
+    const oldRow = await db.select().from(jobs).where(eq(jobs.id, first.job.jobId));
+    expect(oldRow[0]?.cancelledAt).not.toBeNull();
+  });
+
   it("expires jobs from a previous epoch and never serves the old snapshot", async () => {
     clock = 4_000_000;
     const instance = await provider();
@@ -483,6 +531,70 @@ describe("ProviderJobSource", () => {
     expect(result.job).toBeNull();
   });
 
+  it("fails closed when the provider tree has entries but none is usable", async () => {
+    clock = 8_250_000;
+    const instance = await provider();
+    const userId = newUser();
+    const ann = new Uint8Array(ANN_BYTES).fill(0x33);
+    addTreeParent(
+      instance,
+      {
+        selfTick: 93_225_910,
+        selfIndex: 1,
+        parentTick: 0,
+        parentIndex: 4_294_967_295,
+        score: 10,
+        shift: 0,
+        childCount: 0,
+        anchorTick: 93_225_900,
+        depth: 0, // the virtual root is never a stored parent
+        nonce: "",
+      },
+      ann,
+    );
+
+    const result = await source(instance, { staleGraceMs: 0 }).snapshotFor({
+      userId,
+      rigId: "rig-malformed-tree",
+    });
+    expect(result.job).toBeNull();
+    expect(result.epoch?.epoch).toBe(243);
+  });
+
+  it("serves a cached job for the stale grace but never issues a new one past its deadline", async () => {
+    clock = 8_280_000;
+    const instance = await provider();
+    const userId = newUser();
+    const jobSource = source(instance, {
+      refreshIntervalMs: 1,
+      staleGraceMs: 10_000,
+      jobTtlMs: 100,
+    });
+    const first = await jobSource.snapshotFor({ userId, rigId: "rig-grace" });
+    if (!first.job) throw new Error("expected initial job");
+    rememberJob(first.job);
+
+    // The provider goes away; its last snapshot is still inside the grace.
+    // The fixture is a local plain object, so the schema-breaking write is safe.
+    const brokenContext = instance.state.context as unknown as { mode: string };
+    brokenContext.mode = "offline";
+
+    // Inside the cached job's deadline the stale snapshot still serves it.
+    clock += 50;
+    const cached = await jobSource.snapshotFor({ userId, rigId: "rig-grace" });
+    expect(cached.job?.jobId).toBe(first.job.jobId);
+
+    // Past the cached job's deadline no new job is issued from stale state.
+    clock += 450;
+    const second = await jobSource.snapshotFor({ userId, rigId: "rig-grace" });
+    expect(second.job).toBeNull();
+    expect(second.epoch?.epoch).toBe(243);
+
+    const rows = await db.select().from(jobs).where(eq(jobs.userId, userId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.id).toBe(first.job.jobId);
+  });
+
   it("rejects a stale anchor and a tree for the wrong identity", async () => {
     clock = 8_300_000;
     const instance = await provider();
@@ -504,6 +616,48 @@ describe("ProviderJobSource", () => {
         rigId: "rig-wrong-tree",
       }),
     ).rejects.toBeInstanceOf(JobSourceUnavailableError);
+  });
+
+  it("retires an older epoch's managed job once the phase leaves mining", async () => {
+    clock = 8_400_000;
+    const instance = await provider();
+    const userId = newUser();
+    const jobSource = source(instance);
+    const first = await jobSource.snapshotFor({ userId, rigId: "rig-phase" });
+    if (!first.job) throw new Error("expected a mining job");
+    rememberJob(first.job);
+
+    setEpoch(instance.state, 244);
+    if (instance.state.context.phase) instance.state.context.phase.name = "preparing";
+    clock += 10;
+    const second = await jobSource.snapshotFor({ userId, rigId: "rig-phase" });
+    expect(second.job).toBeNull();
+    expect(second.epoch?.epoch).toBe(244);
+
+    const oldRow = await db.select().from(jobs).where(eq(jobs.id, first.job.jobId));
+    expect(oldRow[0]?.cancelledAt).not.toBeNull();
+    expect(oldRow[0]?.cancelReason).toBe("replaced");
+  });
+
+  it("bypasses the poll interval only for requestRefresh and reports fetch time", async () => {
+    clock = 9_000_000;
+    const instance = await provider();
+    const userId = newUser();
+    const jobSource = source(instance, { refreshIntervalMs: 60_000 });
+    await jobSource.snapshotFor({ userId, rigId: "rig-refresh" });
+    expect(jobSource.lastFetchedAt()).toBe(clock);
+    const requestsAfterFirst = instance.server.requests.length;
+
+    clock += 1_000;
+    await jobSource.snapshotFor({ userId, rigId: "rig-refresh" });
+    expect(instance.server.requests.length).toBe(requestsAfterFirst);
+    expect(jobSource.lastFetchedAt()).toBe(9_000_000);
+
+    jobSource.requestRefresh();
+    clock += 1_000;
+    await jobSource.snapshotFor({ userId, rigId: "rig-refresh" });
+    expect(instance.server.requests.length).toBeGreaterThan(requestsAfterFirst);
+    expect(jobSource.lastFetchedAt()).toBe(9_002_000);
   });
 
   it("fails closed when the scorer is not ready", async () => {

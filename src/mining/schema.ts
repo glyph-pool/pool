@@ -1,6 +1,8 @@
+import { sql } from "drizzle-orm";
 import {
   bigint,
   boolean,
+  check,
   customType,
   index,
   integer,
@@ -73,7 +75,11 @@ export const jobs = pgTable(
   },
   (table) => [
     index("jobs_user_epoch_idx").on(table.userId, table.epoch),
+    // Ledger credit scans select one epoch across all users.
+    index("jobs_epoch_idx").on(table.epoch),
     index("jobs_deadline_idx").on(table.deadlineAt),
+    check("jobs_deadline_check", sql`${table.deadlineAt} > ${table.issuedAt}`),
+    check("jobs_nonce_range_check", sql`${table.nonceMax} >= ${table.nonceMin}`),
   ],
 );
 
@@ -116,7 +122,12 @@ export const shares = pgTable(
     uniqueIndex("shares_job_solution_unique").on(table.jobId, table.solutionHash),
     index("shares_job_nonce_idx").on(table.jobId, table.nonce),
     index("shares_user_received_idx").on(table.userId, table.receivedAt),
+    // The submission worker scans unresolved shares in receipt order; the
+    // per-user index cannot serve that global scan.
+    index("shares_unresolved_received_idx").on(table.receivedAt).where(sql`${table.final} = false`),
     index("shares_job_idx").on(table.jobId),
+    // bpp9000 shares always carry the full 32-byte Qubic nonce.
+    check("shares_solution_size_check", sql`octet_length(${table.solution}) = 32`),
   ],
 );
 

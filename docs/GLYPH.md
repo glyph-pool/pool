@@ -1,82 +1,86 @@
 # Glyph API usage
 
-Status: scaffold. `src/glyph` will contain a read-only client. The pool uses Glyph API for public
-network context and display data only.
+Status: **implemented** as a read-only client in `src/glyph`. The pool reads public network
+status for `GET /v1/public/stats`; it never writes to Glyph and never uses Glyph for mining.
 
 ## 1. Boundary
 
-- Base URL: `GLYPH_API_URL`, default `https://api.glyphq.org`.
-- Read-only. The client exposes only `GET` operations and has no generic request passthrough.
-- No credentials are sent. If Glyph API later requires a key, it is a read-only key scoped to these
+- Base URL: `GLYPH_API_URL` (`https://api.glyphq.org` in examples). When empty, the client is not
+  constructed and public stats omit network fields; no request is attempted.
+- Read-only. The client exposes `getHealth`, `getStatus`, `getTicks` and `getIdentity`, all `GET`.
+  There is no generic request passthrough and no write verb.
+- No credentials are sent. If Glyph later requires a key, it is a read-only key scoped to these
   endpoints, never a provider credential.
-- Glyph API is **never** used for share submission, verdicts, balances, payouts, identity claims or
-  any mining lifecycle decision. Those come from the provider only.
-- Network egress is restricted to the Glyph API host from the worker/api containers; redirects to
-  other hosts are refused.
+- Glyph is **never** used for share submission, verdicts, balances, payouts, identity claims or any
+  mining lifecycle decision. Those come from the provider only.
+- The base URL must be a bare origin: a path, query, fragment or embedded credentials are rejected.
+  Requests use `redirect: "manual"`; a redirect response is a protocol error, so the client cannot
+  be bounced to another host.
 
-## 2. Used endpoints
+## 2. Endpoints
 
-| Endpoint | Use | Cache |
-| --- | --- | --- |
-| `GET /healthz` | Upstream availability indicator | 10 s |
-| `GET /v1/status` | Network status, current tick/epoch context for dashboards | 5 s |
-| `GET /v1/ticks` | Recent ticks for public charts and sanity display | 2 s for the latest page, 30 s for older pages |
-| `GET /v1/identities/{identity}` | Label/identity display for a miner's own page | 5 min |
+| Method | Client call | Path | Cache |
+| --- | --- | --- | --- |
+| `getHealth` | upstream availability | `GET /healthz` | 10 s |
+| `getStatus` | network tick/epoch context | `GET /v1/status` | 5 s |
+| `getTicks` | recent ticks for public charts | `GET /v1/ticks` | 2 s |
+| `getIdentity` | label for a miner's own page | `GET /v1/identities/{identity}` | 5 min |
 
-Only these paths are allowlisted in the client. Query parameters are validated against a fixed
-schema; no arbitrary URL is accepted from a request body or query.
+Only these paths are allowlisted. Identity input must match `[A-Za-z0-9._:-]{1,128}` and is
+path-encoded; anything else is rejected before a request is made.
 
 ## 3. Caching
 
-- Redis keys: `glyph:<path>:<canonical-query>` with a JSON envelope `{ body, fetchedAt, etag }`.
-- TTLs are the table above. Stale-while-revalidate: serve stale for up to 5× TTL while one process
-  refreshes; beyond that, serve the last value with `stale: true` and an `asOf` timestamp.
-- Single-flight per key: concurrent misses wait on one upstream request, never a thundering herd.
-- If the upstream supports `ETag`, send `If-None-Match` and extend the cache on 304. Never parse
-  ETags.
-- Negative caching: 404 for an identity is cached 60 s; 5xx is not cached.
-- Public HTTP responses built from Glyph data include `Cache-Control: public, max-age=5,
-  stale-while-revalidate=30` only for aggregate stats; identity pages are private and `no-store`.
+- In-process TTL cache keyed by path, with the TTLs above. The runtime is single-instance, so a
+  Redis cache is not part of this slice.
+- Stale-while-revalidate: within 5× TTL, a stale value is served while one refresh runs
+  (single-flight per key); after that a blocking refresh runs, and a retryable failure serves the
+  last value with `stale: true` and the original `fetchedAt` as `asOf`.
+- `ETag` is sent back as `If-None-Match`; a `304` extends the cached entry without re-reading a
+  body.
+- Negative caching: an identity `404` is cached for 60 s. `5xx` and transport failures are not
+  cached.
+- `GET /v1/public/stats` sends `Cache-Control: public, max-age=5, stale-while-revalidate=30` and
+  includes `network` only when data is available. Failure omits the field rather than inventing
+  values.
 
 ## 4. Transport policy
 
 | Concern | Policy |
 | --- | --- |
-| Timeout | 2 s connect, 5 s total |
-| Retries | 2 attempts, 200 ms then 800 ms with jitter |
-| Circuit breaker | 5 failures in 30 s opens for 30 s |
-| Rate | ≤ 5 requests/second globally, burst 20; shared Redis token bucket |
-| Response size | 2 MiB cap |
-| Validation | Zod schema at the boundary; unknown fields ignored; malformed body is an error |
+| Timeout | 5 s per attempt (2 s for the stats read) via `AbortController` |
+| Retries | 2 attempts total for transport/timeout/5xx/429; full-jitter backoff capped at 800 ms |
+| Retry-After | Honoured for `429` |
+| Circuit breaker | 5 failed requests in 30 s opens for 30 s |
+| Response size | 2 MiB cap; oversized bodies are a protocol error |
+| Validation | Zod schema at the boundary; typed known fields, `.passthrough()` retains extras |
 | User-Agent | `glyph-pool/<version>` |
-| Tracing | `glyph.request` span with path template only |
+| Redirects | Refused (`redirect: "manual"`) |
 
-## 5. Failure behaviour
+## 5. Typed failures
 
-Glyph API is informational. Its failure never blocks:
+All failures extend `GlyphError` with a `code`: `glyph_configuration`, `glyph_transport`,
+`glyph_timeout`, `glyph_unavailable`, `glyph_rate_limited`, `glyph_request`, `glyph_not_found`,
+`glyph_protocol`, `glyph_circuit_open`. Transport, timeout, 5xx, 429 and circuit-open are
+retryable; a `404`, other `4xx` and schema/JSON failures are terminal.
+
+Glyph is informational. Its failure never blocks:
 
 - authentication or sessions;
 - WebSocket mining sessions and share intake;
 - scoring, provider submission or verdicts;
 - ledger postings, epoch close or payouts.
 
-When Glyph is unavailable:
-
-- dashboards show cached data with `asOf` and `stale: true`;
-- public stats keep serving if their own cache is warm, otherwise omit Glyph-derived fields rather
-  than inventing them;
-- the readiness probe reports `glyph: "degraded"` but stays 200;
-- an alert fires after 10 minutes of failure; on-call follows the provider/Glyph runbook.
+Public stats keep serving persisted pool data and omit `network` when Glyph is unavailable.
 
 ## 6. Data use and privacy
 
 - Glyph identity data is public network data but is not joined into public pool leaderboards unless
   the miner opts in.
-- The pool never sends miner usernames, IPs, sessions or payout destinations to Glyph API.
-- Responses are displayed as-is with a source and timestamp; no derived claims such as "current
-  reward" are computed from them.
-- No write, POST, PUT, PATCH or DELETE method exists in the client. A code review rule and an
-  allowlist test enforce this.
+- The pool never sends miner usernames, IPs, sessions or payout destinations to Glyph.
+- Responses are displayed as-is with a source (`asOf`) and `stale` flag; no derived claims such as
+  "current reward" are computed from them.
+- No write, POST, PUT, PATCH or DELETE method exists in the client, enforced by tests.
 
 ## 7. Why not use Glyph for mining
 

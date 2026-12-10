@@ -59,6 +59,14 @@ describe("depth-job migration", () => {
     });
   });
 
+  it("keeps the durable provider event cursor table", async () => {
+    const result = await db.execute(sql`
+      select to_regclass('public.provider_event_cursors') as table_name
+    `);
+    const rows = result as unknown as { table_name: string | null }[];
+    expect(rows[0]?.table_name).toBe("provider_event_cursors");
+  });
+
   it("keeps the provider parent state table and its lookup index", async () => {
     const result = await db.execute(sql`
       select to_regclass('public.provider_parent_states') as table_name,
@@ -67,5 +75,39 @@ describe("depth-job migration", () => {
     const rows = result as unknown as { table_name: string | null; index_name: string | null }[];
     expect(rows[0]?.table_name).toBe("provider_parent_states");
     expect(rows[0]?.index_name).toBe("provider_parent_states_identity_epoch_shift_idx");
+  });
+
+  it("guards job bounds, share solution length and the unresolved-share scan", async () => {
+    const constraints = await db.execute(sql`
+      select conname
+      from pg_constraint
+      where conname in (
+        'jobs_deadline_check',
+        'jobs_nonce_range_check',
+        'shares_solution_size_check'
+      )
+      order by conname
+    `);
+    const names = (constraints as unknown as { conname: string }[]).map((row) => row.conname);
+    expect(names).toEqual([
+      "jobs_deadline_check",
+      "jobs_nonce_range_check",
+      "shares_solution_size_check",
+    ]);
+
+    const index = await db.execute(sql`
+      select indexdef
+      from pg_indexes
+      where schemaname = 'public' and indexname = 'shares_unresolved_received_idx'
+    `);
+    const rows = index as unknown as { indexdef: string }[];
+    expect(rows[0]?.indexdef).toContain("WHERE");
+    expect(rows[0]?.indexdef).toContain("final = false");
+
+    const epochIndex = await db.execute(sql`
+      select to_regclass('public.jobs_epoch_idx') as index_name
+    `);
+    const epochRows = epochIndex as unknown as { index_name: string | null }[];
+    expect(epochRows[0]?.index_name).toBe("jobs_epoch_idx");
   });
 });

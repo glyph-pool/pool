@@ -3,7 +3,8 @@ import { uuidv7 } from "uuidv7";
 import { app } from "../../src/app.ts";
 import { db } from "../../src/db/client.ts";
 import { user } from "../../src/db/schema.ts";
-import { rigRateLimits } from "../../src/rigs/schema.ts";
+import { accountModes, ledgerAuditEvents } from "../../src/ledger/schema.ts";
+import { rigRateLimits, rigs } from "../../src/rigs/schema.ts";
 
 export const BASE_URL = "http://localhost:4000";
 export const PASSWORD = "glyph-pool-test-password";
@@ -86,6 +87,13 @@ export async function createUserWithSession(): Promise<TestSession> {
 /** Remove accounts (rigs cascade) and the rate-limit counters they created. */
 export async function cleanupUsers(): Promise<void> {
   if (usedUserIds.length > 0) {
+    const rigRows = await db
+      .select({ id: rigs.id })
+      .from(rigs)
+      .where(inArray(rigs.userId, usedUserIds));
+    const subjectIds = [...usedUserIds, ...rigRows.map((row) => row.id)];
+    await db.delete(accountModes).where(inArray(accountModes.subjectId, subjectIds));
+    await db.delete(ledgerAuditEvents).where(inArray(ledgerAuditEvents.targetId, subjectIds));
     await db.delete(rigRateLimits).where(
       inArray(
         rigRateLimits.key,

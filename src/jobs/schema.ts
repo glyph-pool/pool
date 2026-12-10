@@ -170,3 +170,18 @@ export const providerParentStates = pgTable(
 );
 
 export type ProviderParentStateRow = typeof providerParentStates.$inferSelect;
+
+/**
+ * Durable SSE cursor per provider event feed.
+ *
+ * The provider replays from `Last-Event-ID`; losing the cursor only causes a
+ * fresh snapshot, so a missing row is valid and `cursor` is nullable. Resync
+ * (the provider rejects the cursor with 400/404/410) clears it.
+ */
+export const providerEventCursors = pgTable("provider_event_cursors", {
+  feed: text("feed").primaryKey(),
+  cursor: text("cursor"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export type ProviderEventCursorRow = typeof providerEventCursors.$inferSelect;

@@ -11,48 +11,70 @@ double-entry ledger, epoch settlement and payouts.
 - Auth: better-auth 1.7.x, username + password, same-origin cookie for the browser; GPP miners use opaque rig tokens
 - Domain: `https://api.pool.glyphq.org`; web `https://pool.glyphq.org`
 
-## Status: local auth slice
+## Status: implemented single-instance runtime
 
-The local vertical slice implements configuration validation, the Drizzle schema and migration,
-better-auth username/password sessions (same-origin cookie for the browser), and the Hono app in
-`src/app.ts` with the Bun entry `src/server.ts`. Live routes are `/healthz`, `/readyz`,
-`/v1/public/status`, `/api/auth/*`, `/v1/me` and the rig routes.
+The runtime in `src/server.ts` is one Bun/Hono process. It serves HTTP through Hono, upgrades
+`/gpp/v1` (alias `/v1/ws`) before Hono, and runs the provider job/submission worker in-process.
+Implemented surfaces:
 
-Not implemented yet: GPP/1 WebSocket, mining sessions, share intake, scoring, the ledger and
-payouts. Those module directories remain placeholders.
+- configuration validation, the Drizzle schema and committed migrations, readiness gates;
+- better-auth username/password sessions and Redis-backed auth rate limiting;
+- rig credentials (`/v1/rigs`), opaque `gpr_...` tokens, rotation and revocation;
+- GPP/1 handshake, resume, epoch/job/difficulty pushes, share intake, verdicts, credit snapshots,
+  hashrate reports and backpressure;
+- task artifacts: `glyph-task-v1` bundles stored in Postgres, served by `GET|HEAD /v1/tasks/:sha256`
+  with content verification on every read;
+- provider job projection (depth-aware parents, identity leases, persisted job snapshots) and an
+  exactly-once provider submission worker;
+- pool-side share re-scoring over the scorer HTTP service, with fail-closed behaviour when the
+  scorer is unavailable;
+- the double-entry ledger, confirmed-share credits, external settlement import, deterministic
+  distribution, withdrawal requests, admin approval/paid recording and audit/integrity routes;
+- admin overview and admin mining overview, plus `/healthz`, `/readyz`, the bearer-protected
+  Prometheus `/metrics` scrape, `/v1/public/status`, `/v1/public/stats` and `/openapi.json`;
+- a read-only Glyph API client (`src/glyph`) with TTL caching, stale fallback, ETags, timeouts,
+  a circuit breaker and typed errors; public stats include cached network context when configured.
 
-What is fixed by this repository:
+Remaining gaps (verified against `src/`):
 
-- module boundaries and dependency direction;
-- the provider capability matrix and the rule that the provider is the only path to Qubic;
-- GPP/1 endpoint and message mapping;
-- data model, ledger and payout invariants;
-- HTTP/WS surface, errors, limits and auth flows;
-- operations, health, metrics and failure runbooks.
+- `/metrics` is implemented, but there are no pino/OpenTelemetry spans: logs are JSON on stdout.
+- Public epochs/leaderboard routes and the `/v1/me/miners*` routes are targets; rigs are the only
+  miner credential surface today. `GET /v1/public/stats` reports persisted pool aggregates only.
+- Task artifacts live in Postgres. R2 delivery, Durable Objects/Cloudflare Worker hosting, an
+  isolated payout signer and automated transfers are not implemented here.
+- Session/resume state is per-process, so the gateway assumes one pool instance. Payout approval
+  does not yet enforce a fresh step-up check.
+- Provider tuning variables such as `PROVIDER_ASSIGNMENT_POLL_MS`, `PROVIDER_SSE_RETRY_MS`, R2,
+  OTel and payout-signer variables are present in `.env.example` but are not consumed by
+  `src/config.ts`; extra environment keys are ignored.
+- WS/provider-client/scorer-client/ledger/payout metric families are not emitted yet; the metrics
+  endpoint exposes only process, HTTP, readiness, mining-runtime and current-epoch aggregates.
 
 ## Layout
 
 ```text
 pool/
 ├── src/
-│   ├── auth/           better-auth instance, admin bootstrap, Redis rate limits
-│   ├── db/             Drizzle client and schema
 │   ├── app.ts          Hono app, route groups, middleware
-│   ├── server.ts       Bun serve entrypoint
+│   ├── server.ts       Bun serve entrypoint and process lifecycle
+│   ├── runtime/        mining runtime composition, HTTP/WS dispatch, status registry
+│   ├── auth/           better-auth instance, admin bootstrap, Redis rate limits
 │   ├── config.ts       Zod environment validation
-│   ├── api/            route groups and WS upgrade (later slices)
-│   ├── glyph/          read-only Glyph API client
-│   ├── ledger/         double-entry postings, balances, Merkle roots
-│   ├── mining/         epoch/job state, sessions, share intake
-│   ├── observability/  pino, OpenTelemetry, metrics, health
-│   ├── payouts/        PPLNS, batches, reconciliation, receipts
-│   ├── protocol/       GPP/1 codec, schemas, vendored fixtures
+│   ├── db/             Drizzle client and schema
+│   ├── jobs/           provider job source, identity leases, submission worker, artifacts
+│   ├── ledger/         double-entry postings, balances, settlement, payouts, audit
+│   ├── mining/         GPP gateway, stores, job/share/verdict model, artifact HTTP route
+│   ├── protocol/       GPP/1 codec, validation, ids, errors, constants
 │   ├── provider/       provider HTTP/SSE client, retries, ETag, dedup
-│   ├── scoring/        scorer HTTP client
-│   └── jobs/           leader-elected background loops
+│   ├── rigs/           rig credentials, browser routes, Postgres rate limits
+│   ├── scoring/        scorer HTTP client, canonical task descriptor, share scoring
+│   ├── api/            OpenAPI document, public stats and optional network projection
+│   ├── glyph/          read-only Glyph API client (cached, typed, GET only)
+│   ├── observability/  Prometheus metrics registry and `/metrics` rendering
+│   └── payouts/        placeholder; payout logic lives in src/ledger
 ├── docs/               architecture and contracts
 ├── drizzle/            generated SQL migrations and journal
-├── Dockerfile
+├── Dockerfile          runtime and one-shot `migrator` target
 └── .github/workflows/ci.yml
 ```
 
@@ -66,29 +88,47 @@ bun run typecheck    # tsc --noEmit
 bun run check        # biome check .
 bun run lint         # biome lint .
 bun run format       # biome format --write .
-bun run test         # vitest run against local Postgres
 bun run db:generate  # drizzle-kit generate
+bun run db:check     # verify migrations match the schema
 bun run db:migrate   # drizzle-kit migrate
-bunx lefthook install
+
+# Tests need a reachable Postgres with the committed migrations applied.
+DATABASE_URL='postgres://glyph:glyph@127.0.0.1:5432/glyph_pool' bun run db:migrate
+DATABASE_URL='postgres://glyph:glyph@127.0.0.1:5432/glyph_pool' bun run test
 ```
 
 No npm, no Node. The lockfile is `bun.lock` and is committed.
 
+Startup fails closed when Postgres is unreachable or the committed migration journal is not fully
+applied. Provider or scorer misconfiguration does not stop the HTTP API; it leaves the mining
+runtime explicitly `degraded` and issues no jobs until the missing inputs and scorer readiness exist.
+
 ## Configuration
 
-Copy `.env.example` to `.env` and fill only what is needed. The auth slice requires
-`DATABASE_URL`, `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL`. `BETTER_AUTH_URL` and `WEB_ORIGIN`
-must be the same web origin in production because browser auth goes through the web `/api/*`
-proxy. `REDIS_URL` is required in production for shared rate limiting. `COOKIE_DOMAIN` is
-preferred empty (host-only); production accepts only `.pool.glyphq.org` when deliberately sharing
-with the API host. `ADMIN_USER_IDS` grants admin by immutable user ID; usernames never bootstrap
-admin. Turnstile requires both `TURNSTILE_SECRET_KEY` and `TURNSTILE_SITE_KEY` in production unless
-`TURNSTILE_OPT_OUT=true`. Provider, scorer and R2 variables remain for later slices.
+Copy `.env.example` to `.env` and fill only what is needed. `src/config.ts` is the authority; keys
+not present in its schema are ignored even when present in `.env.example`.
 
-`PROVIDER_BASE_URL` is the only way to reach Qubic, and it is a placeholder
-(`https://provider.example`) in the example file. This repository contains no node URL, no node
-client and no node credentials. `GLYPH_API_URL` is read-only network context and never used for
-submission.
+Required in every environment: `DATABASE_URL`, `BETTER_AUTH_SECRET` (at least 32 characters) and
+`BETTER_AUTH_URL`. `WEB_ORIGIN` defaults to `http://localhost:3000`.
+
+Production additionally requires:
+
+- `BETTER_AUTH_URL` and `WEB_ORIGIN` on the same HTTPS origin, because browser auth goes through the
+  web `/api/*` proxy;
+- `REDIS_URL` for shared auth rate limiting;
+- `PUBLIC_API_BASE_URL`, a bare HTTPS origin used in immutable task URLs and never the provider host;
+- a coherent `TURNSTILE_SECRET_KEY`/`TURNSTILE_SITE_KEY` pair unless `TURNSTILE_OPT_OUT=true`.
+
+Mining activation requires all four of `PROVIDER_BASE_URL`, `PROVIDER_API_TOKEN`, `SCORER_URL` and
+`PUBLIC_API_BASE_URL`. Missing any of them keeps the API up in a degraded state. Optional tuning:
+`PORT=4000`, `DATABASE_POOL_MAX=10`, `SCORER_TIMEOUT_MS=20000`, `SCORER_READY_TIMEOUT_MS=2000`,
+`SCORER_READY_CACHE_MS=5000`, `MINING_UNCOMMITTED_TIMEOUT_MS=3600000`, `ADMIN_USER_IDS`,
+`TRUSTED_PROXY_CIDRS`, and `METRICS_TOKEN` (the bearer token required by `GET /metrics`; when it is
+empty, the route returns `404`). `COOKIE_DOMAIN` is preferred empty (host-only); production also
+accepts exactly `.pool.glyphq.org`.
+
+`PROVIDER_BASE_URL` is the only way to reach Qubic and is a placeholder (`https://provider.example`)
+in the example file. This repository contains no node URL, no node client and no node credentials.
 
 ## Documentation
 
@@ -98,11 +138,13 @@ submission.
 | [docs/PROVIDER.md](docs/PROVIDER.md) | Full provider capability matrix, auth, ETag, SSE, polling, idempotency, reconciliation |
 | [docs/AUTH.md](docs/AUTH.md) | better-auth config, immutable usernames, synthetic email, cookies, Redis rate limits, Turnstile, admin IDs |
 | [docs/DATA_MODEL.md](docs/DATA_MODEL.md) | Tables, keys, indexes and idempotency constraints |
-| [docs/API.md](docs/API.md) | Public, auth, me, admin, WS, health and error contracts |
+| [docs/API.md](docs/API.md) | Public, auth, me, rig, ledger, admin, WS, health and error contracts |
 | [docs/PROTOCOL.md](docs/PROTOCOL.md) | GPP/1 mapping to pool modules |
-| [docs/PAYOUTS.md](docs/PAYOUTS.md) | PPLNS, epoch close, double-entry invariants, signer isolation, receipts |
-| [docs/GLYPH.md](docs/GLYPH.md) | Read-only Glyph API usage and caching |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Deployment, migrations, metrics, backups, outage runbooks |
+| [docs/JOBS.md](docs/JOBS.md) | Provider job projection, identity leases, submission states |
+| [docs/PAYOUTS.md](docs/PAYOUTS.md) | PPLNS, epoch close, double-entry invariants, external settlement, signer isolation, payouts |
+| [docs/SCORING.md](docs/SCORING.md) | Pool-side scorer HTTP client and share-scoring contract |
+| [docs/GLYPH.md](docs/GLYPH.md) | Read-only Glyph API client, caching and failure policy |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Deployment, migrations, health, backups, outage runbooks |
 
 The canonical wire protocol is in the [`protocol`](https://github.com/glyph-pool/protocol) repository. It is a spec plus JSON
 Schema and fixtures; there is **no npm package** and this repo has no dependency on

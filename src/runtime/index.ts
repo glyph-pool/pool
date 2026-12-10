@@ -11,10 +11,15 @@ export {
 export { createServerFetch, type HttpFetch } from "./server.ts";
 export {
   getMiningRuntimeStatus,
+  type MiningGatewayObservability,
+  type MiningObservabilitySnapshot,
   type MiningRuntimeMode,
+  type MiningRuntimeProviderFeedStatus,
   type MiningRuntimeStatus,
   type MiningRuntimeStatusPatch,
   publicMiningStatus,
+  readMiningObservability,
   resetMiningRuntimeStatus,
+  setMiningObservabilitySource,
   updateMiningRuntimeStatus,
 } from "./status.ts";

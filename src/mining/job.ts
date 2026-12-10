@@ -1,4 +1,4 @@
-import { ANN_BYTES } from "../protocol/constants.ts";
+import { ANN_BYTES, MAX_UINT64, ULID_PATTERN } from "../protocol/constants.ts";
 import { encodeMessagePack } from "../protocol/framing.ts";
 import type { JobPayload } from "../protocol/messages.ts";
 import { sha256Hex } from "./hash.ts";
@@ -173,6 +173,18 @@ export function miningJobFromPayload(payload: JobPayload): MiningJob {
  * passed through unchanged; only their length is asserted.
  */
 export function assertServableJob(job: MiningJob): void {
+  if (!ULID_PATTERN.test(job.jobId)) {
+    throw new Error("job id must be a canonical ULID");
+  }
+  if (!Number.isSafeInteger(job.epoch) || job.epoch < 0) {
+    throw new Error(`job ${job.jobId} epoch must be a non-negative integer`);
+  }
+  if (!Number.isSafeInteger(job.issuedAt) || !Number.isSafeInteger(job.deadline)) {
+    throw new Error(`job ${job.jobId} timestamps must be integer milliseconds`);
+  }
+  if (!Number.isSafeInteger(job.anchor.tick) || job.anchor.tick < 0) {
+    throw new Error(`job ${job.jobId} anchor tick must be a non-negative integer`);
+  }
   if (job.parent.ann.byteLength !== ANN_BYTES) {
     throw new Error(`job ${job.jobId} parent ANN must be ${ANN_BYTES} bytes`);
   }
@@ -185,14 +197,36 @@ export function assertServableJob(job: MiningJob): void {
   if (job.task.artifactSha256.byteLength !== 32) {
     throw new Error(`job ${job.jobId} has a malformed artifact hash`);
   }
+  if (!Number.isSafeInteger(job.task.sizeBytes) || job.task.sizeBytes <= 0) {
+    throw new Error(`job ${job.jobId} artifact size must be a positive integer`);
+  }
+  if (job.task.artifactUrl.length > 2_048 || !/^https:\/\/[^\s]+$/.test(job.task.artifactUrl)) {
+    throw new Error(`job ${job.jobId} artifact URL must be HTTPS`);
+  }
   if (job.deadline <= job.issuedAt) {
     throw new Error(`job ${job.jobId} deadline must be after issuedAt`);
   }
-  if (job.nonce.min > job.nonce.max) {
-    throw new Error(`job ${job.jobId} has an inverted nonce range`);
+  if (job.nonce.min < 0n || job.nonce.max < 0n || job.nonce.min > job.nonce.max) {
+    throw new Error(`job ${job.jobId} has a malformed nonce range`);
+  }
+  if (job.nonce.max > MAX_UINT64) {
+    throw new Error(`job ${job.jobId} nonce range exceeds uint64`);
   }
   if (job.thresholds.pool <= 0n || job.thresholds.network <= 0n) {
     throw new Error(`job ${job.jobId} thresholds must be positive`);
+  }
+  if (!Number.isSafeInteger(job.parent.tick) || job.parent.tick < 0) {
+    throw new Error(`job ${job.jobId} parent tick must be a non-negative integer`);
+  }
+  if (
+    !Number.isSafeInteger(job.parent.index) ||
+    job.parent.index < 0 ||
+    job.parent.index > ROOT_PARENT_INDEX
+  ) {
+    throw new Error(`job ${job.jobId} parent index must be a uint32`);
+  }
+  if (job.parent.score < 0n) {
+    throw new Error(`job ${job.jobId} parent score must be non-negative`);
   }
   if (!Number.isInteger(job.parent.shift) || job.parent.shift < 0 || job.parent.shift > MAX_SHIFT) {
     throw new Error(`job ${job.jobId} parent shift must be in 0..${MAX_SHIFT}`);

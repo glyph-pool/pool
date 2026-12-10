@@ -2,6 +2,7 @@ import { app } from "./app.ts";
 import { reconcileAdminUserIds } from "./auth/admin.ts";
 import { env } from "./config.ts";
 import { closeDatabase } from "./db/client.ts";
+import { MAX_FRAME_BYTES } from "./protocol/constants.ts";
 import { assertDatabaseReachable, checkReadiness } from "./readiness.ts";
 import { createMiningRuntime } from "./runtime/mining.ts";
 import { createServerFetch } from "./runtime/server.ts";
@@ -39,7 +40,14 @@ if (import.meta.main) {
   const server = Bun.serve({
     port: env.PORT,
     fetch: createServerFetch((request) => app.fetch(request), runtime.gateway),
-    websocket: runtime.gateway.websocket,
+    websocket: {
+      ...runtime.gateway.websocket,
+      // Bind the runtime cap before Bun buffers a frame, not after decode:
+      // GPP/1 forbids anything above MAX_FRAME_BYTES even pre-handshake.
+      maxPayloadLength: MAX_FRAME_BYTES,
+      backpressureLimit: MAX_FRAME_BYTES * 4,
+      closeOnBackpressureLimit: true,
+    },
   });
 
   log("glyph_pool_listening", {

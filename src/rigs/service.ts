@@ -1,5 +1,6 @@
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { db } from "../db/client.ts";
+import { type AccountingMode, resolveRigModes } from "../ledger/service.ts";
 import { rigs } from "./schema.ts";
 import { generateRigToken } from "./token.ts";
 
@@ -11,6 +12,11 @@ export interface RigSummary {
   lastSeenAt: Date | null;
   revokedAt: Date | null;
   rotatedAt: Date | null;
+}
+
+/** A rig listing row plus the effective mode for that rig. */
+export interface RigListing extends RigSummary {
+  mode: AccountingMode;
 }
 
 export type RigOperationResult =
@@ -67,13 +73,19 @@ export async function createRig(userId: string, name: string): Promise<IssuedRig
   return { rig, token: credential.token };
 }
 
-/** List a user's rigs, newest first. Hashes never leave the database. */
-export async function listRigs(userId: string): Promise<RigSummary[]> {
-  return await db
+/** List a user's rigs with effective modes, newest first. Hashes never leave the database. */
+export async function listRigs(userId: string): Promise<RigListing[]> {
+  const rows = await db
     .select(summaryColumns)
     .from(rigs)
     .where(eq(rigs.userId, userId))
     .orderBy(desc(rigs.createdAt), desc(rigs.id));
+
+  const modes = await resolveRigModes(
+    userId,
+    rows.map((row) => row.id),
+  );
+  return rows.map((row) => ({ ...row, mode: modes.get(row.id) ?? "pplns" }));
 }
 
 /** Rename an active rig owned by `userId`. */

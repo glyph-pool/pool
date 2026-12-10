@@ -3,6 +3,7 @@ import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { auth } from "../auth/index.ts";
 import { env } from "../config.ts";
+import type { AccountingMode } from "../ledger/service.ts";
 import {
   authRequired,
   conflict,
@@ -144,7 +145,7 @@ function rigIdFor(c: Context<RigAppEnv>): string | null {
   return id;
 }
 
-function serializeRig(rig: RigSummary) {
+function serializeRig(rig: RigSummary & { mode?: AccountingMode }) {
   return {
     id: rig.id,
     name: rig.name,
@@ -153,6 +154,7 @@ function serializeRig(rig: RigSummary) {
     lastSeenAt: rig.lastSeenAt?.toISOString() ?? null,
     revokedAt: rig.revokedAt?.toISOString() ?? null,
     rotatedAt: rig.rotatedAt?.toISOString() ?? null,
+    ...(rig.mode === undefined ? {} : { mode: rig.mode }),
   };
 }
 

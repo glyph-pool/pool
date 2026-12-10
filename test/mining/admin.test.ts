@@ -1,0 +1,109 @@
+import { inArray } from "drizzle-orm";
+import { uuidv7 } from "uuidv7";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { closeDatabase, db } from "../../src/db/client.ts";
+import { providerJobIdentities } from "../../src/jobs/schema.ts";
+import { readAdminMiningOverview, readMiningMetrics } from "../../src/mining/admin.ts";
+import { jobs, shares } from "../../src/mining/schema.ts";
+import { seedShare, uniqueEpochBase } from "../ledger/support.ts";
+
+const userIds: string[] = [];
+let epoch: number;
+const identities = {
+  accepted: `ACCEPTEDIDENTITY${uuidv7().replaceAll("-", "").slice(0, 20)}`,
+  pending: `PENDINGIDENTITY${uuidv7().replaceAll("-", "").slice(0, 20)}`,
+};
+
+beforeAll(async () => {
+  epoch = uniqueEpochBase();
+  const acceptedUser = `ops-accepted-${uuidv7()}`;
+  const pendingUser = `ops-pending-${uuidv7()}`;
+  userIds.push(acceptedUser, pendingUser);
+
+  await seedShare({
+    userId: acceptedUser,
+    identity: identities.accepted,
+    epoch,
+    score: 5,
+    verdictStatus: "accepted",
+  });
+  await seedShare({
+    userId: pendingUser,
+    identity: identities.pending,
+    epoch,
+    score: 15,
+    verdictStatus: "pending",
+  });
+});
+
+afterAll(async () => {
+  await db.delete(providerJobIdentities).where(inArray(providerJobIdentities.userId, userIds));
+  await db.delete(shares).where(inArray(shares.userId, userIds));
+  await db.delete(jobs).where(inArray(jobs.userId, userIds));
+  await closeDatabase();
+});
+
+describe("mining metrics", () => {
+  it("counts jobs, shares by status and qualified identities for an epoch", async () => {
+    await expect(readMiningMetrics(epoch)).resolves.toEqual({
+      epoch,
+      jobs: 2,
+      shares: 2,
+      accepted: 1,
+      pending: 1,
+      rejected: 0,
+      blocked: 0,
+      qualifiedIdentities: 1,
+    });
+  });
+});
+
+describe("admin mining overview", () => {
+  it("returns progress, per-identity totals and candidate scores without identifiers leaking secrets", async () => {
+    const overview = await readAdminMiningOverview(epoch);
+
+    expect(overview.epoch).toBe(epoch);
+    expect(overview.progress).toEqual({
+      jobs: 2,
+      shares: 2,
+      accepted: 1,
+      pending: 1,
+      rejected: 0,
+      blocked: 0,
+      qualifiedIdentities: 1,
+    });
+    expect(overview.identities).toHaveLength(2);
+
+    const accepted = overview.identities.find((entry) => entry.identity === identities.accepted);
+    const pending = overview.identities.find((entry) => entry.identity === identities.pending);
+    expect(accepted).toMatchObject({ epoch, jobs: 1, shares: 1, qualified: 1 });
+    expect(pending).toMatchObject({ epoch, jobs: 1, shares: 1, qualified: 0 });
+    expect(accepted?.minScore).toBe("5");
+    expect(pending?.maxScore).toBe("15");
+
+    expect(overview.candidates).toHaveLength(2);
+    expect(overview.candidates.map((candidate) => candidate.status).sort()).toEqual([
+      "accepted",
+      "pending",
+    ]);
+    const pendingCandidate = overview.candidates.find(
+      (candidate) => candidate.status === "pending",
+    );
+    expect(pendingCandidate?.providerState).toBe("pending");
+    expect(pendingCandidate?.score).toBe("15");
+    expect(overview.candidates.find((candidate) => candidate.status === "accepted")?.final).toBe(
+      true,
+    );
+
+    expect(overview.scores.min).toBe("5");
+    expect(overview.scores.max).toBe("15");
+    expect(Number(overview.scores.average)).toBeGreaterThan(5);
+    expect(Number.isNaN(Date.parse(overview.generatedAt))).toBe(false);
+  });
+
+  it("defaults to the latest durable epoch when none is requested", async () => {
+    const overview = await readAdminMiningOverview(null);
+    expect(overview.epoch).toBeGreaterThanOrEqual(epoch);
+    expect(Number.isInteger(overview.epoch)).toBe(true);
+  });
+});

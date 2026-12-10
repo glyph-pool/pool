@@ -5,6 +5,7 @@ export {
   createRig,
   type IssuedRig,
   listRigs,
+  type RigListing,
   type RigOperationResult,
   type RigRotationResult,
   type RigSummary,

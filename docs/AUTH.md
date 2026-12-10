@@ -1,8 +1,9 @@
 # Authentication and sessions
 
-Status: implemented for the browser auth slice. `src/auth/index.ts` configures better-auth 1.7.x;
-browsers use cookie sessions. Miners authenticate to GPP with opaque rig tokens issued by the rig
-service, not with better-auth sessions or bearer tokens.
+Status: implemented. `src/auth/index.ts` configures better-auth 1.7.x; browsers use cookie sessions.
+Miners authenticate to GPP with opaque rig tokens issued by the rig service (`src/rigs`), not with
+better-auth sessions or bearer tokens. Ledger/payout routes are implemented; payout approval is
+role-checked but not step-up re-authenticated yet.
 
 ## 1. Model
 
@@ -92,7 +93,7 @@ better-auth's credential flow expects an email, but the product is username-only
 
 1. Browser posts to same-origin `https://pool.glyphq.org/api/auth/sign-up/email` or
    `/api/auth/sign-in/username` with `credentials: "include"`.
-2. The SvelteKit `/api/*` route proxies to server-only `API_ORIGIN`, preserving `/api/auth/*` and
+2. The Next.js `/api/*` route proxies to server-only `API_ORIGIN`, preserving `/api/auth/*` and
    mapping `/api/v1/*` to `/v1/*`.
 3. better-auth sets a host-only session cookie for the web origin. Locally `NODE_ENV` is not
    `production`, `COOKIE_DOMAIN` is empty and `Secure` is off for plain HTTP on `localhost`.
@@ -126,7 +127,7 @@ expires; a stolen cookie cache is therefore valid for at most 60 s.
 - If Redis is unreachable while limiting is enabled, auth fails closed with
   `503 auth_unavailable`; there is no in-memory fallback. `/readyz` fails while Redis is down.
 - Session rotation on privilege change (promotion, password change, ban) remains a target; the admin
-  plugin's session APIs are mounted but no custom revocation UI exists in this slice.
+  plugin's session APIs are mounted but no custom revocation UI exists.
 
 | Surface | Limit |
 | --- | --- |
@@ -134,7 +135,7 @@ expires; a stolen cookie cache is therefore valid for at most 60 s.
 | Sign-in | 10 per 5 minutes per IP + username; 50 per hour per IP |
 | Session read | 120 per minute per IP |
 | Password change | Target: 5 per hour per user |
-| Admin mutations | Target: 120 per minute per user |
+| Admin accounting/payout routes | 120 per minute per admin (Postgres fixed window) |
 
 ## 7. Roles and admin surface
 
@@ -147,8 +148,9 @@ expires; a stolen cookie cache is therefore valid for at most 60 s.
   renaming to a configured name cannot claim the role.
 - To grant an admin, read that account's `user.id` from the database, add it to `ADMIN_USER_IDS`, and
   restart the pool. Audit the change out of band.
-- Payout approval target: an admin session plus a fresh step-up check and the payout policy in
-  [PAYOUTS.md](PAYOUTS.md). Not implemented in this slice.
+- Payout approval is implemented for an admin session (`POST /v1/admin/payouts/{id}/approve`).
+  A fresh step-up re-authentication is still a target and is not enforced; the payout policy lives
+  in [PAYOUTS.md](PAYOUTS.md).
 - Banned users: sessions revoked, API returns `403`; GPP connections close with `4001`.
 - Impersonation stays disabled in production.
 
@@ -158,7 +160,7 @@ expires; a stolen cookie cache is therefore valid for at most 60 s.
   The `captcha()` plugin protects `/sign-up/email` only, using `x-captcha-response`.
 - Production requires a coherent secret + `TURNSTILE_SITE_KEY` pair. Startup rejects a missing or
   partial pair. The documented opt-out is `TURNSTILE_OPT_OUT=true`; local development needs neither.
-- The web build receives only `PUBLIC_TURNSTILE_SITE_KEY`. A site key without its matching secret
+- The web build receives only `NEXT_PUBLIC_TURNSTILE_SITE_KEY`. A site key without its matching secret
   fails closed at the pool.
 - If Turnstile is degraded, sign-up fails closed. Sign-in and existing sessions remain available.
 - Expected action and allowed hostnames are not pinned yet. Pin them when production keys exist.

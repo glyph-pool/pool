@@ -4,6 +4,7 @@ import { z } from "zod";
 import { auth } from "../auth/index.ts";
 import { env } from "../config.ts";
 import { db } from "../db/client.ts";
+import { authenticateRigToken, type RigIdentity } from "../rigs/index.ts";
 import { consumeRateLimit, type RateLimitResult } from "../rigs/rate-limit.ts";
 import { rigs } from "../rigs/schema.ts";
 import { formatUnits, isValidQubicAddress, LedgerValidationError } from "./money.ts";
@@ -181,6 +182,44 @@ function mutationOriginCheck(c: Context<LedgerAppEnv>): Response | null {
   return null;
 }
 
+function rigAuthRequired(c: Context<LedgerAppEnv>): Response {
+  c.header("WWW-Authenticate", 'Bearer realm="rig-ledger"');
+  return problem(
+    c,
+    401,
+    "auth_required",
+    "Authentication required",
+    "A valid rig credential is required for this resource.",
+  );
+}
+
+/** Extract a bearer rig token; cookies and query parameters are never considered. */
+function rigBearerToken(c: Context<LedgerAppEnv>): string | null {
+  const header = c.req.header("Authorization");
+  if (header === undefined) return null;
+  const match = /^Bearer[ \t]+(\S+)$/i.exec(header.trim());
+  return match?.[1] ?? null;
+}
+
+/**
+ * Read-only rig authentication for the miner payouts surface.
+ *
+ * The credential is the same opaque rig token the GPP/1 handshake uses; it
+ * scopes the response to the owning user and can never mutate ledger state.
+ * Unknown, revoked, and banned-account tokens are indistinguishable.
+ */
+async function rigReadGuard(
+  c: Context<LedgerAppEnv>,
+): Promise<{ identity: RigIdentity } | { response: Response }> {
+  const token = rigBearerToken(c);
+  if (token === null) return { response: rigAuthRequired(c) };
+  const identity = await authenticateRigToken(token);
+  if (identity === null) return { response: rigAuthRequired(c) };
+  const rate = await consumeRateLimit(`ledger:rig:${identity.rigId}`, RIG_READ_LIMIT);
+  if (!rate.allowed) return { response: rateLimited(c, rate) };
+  return { identity };
+}
+
 function rateLimited(c: Context<LedgerAppEnv>, result: RateLimitResult): Response {
   c.header("Retry-After", String(result.retryAfterSeconds));
   c.header("RateLimit-Limit", String(result.limit));
@@ -327,6 +366,29 @@ function serializeAllocation(allocation: {
   };
 }
 
+/** Minimal payout projection for the rig-scoped read route: no address, no user id. */
+function serializeRigPayout(payout: {
+  id: string;
+  amount: bigint;
+  status: string;
+  txReference: string | null;
+  requestedAt: Date;
+  approvedAt: Date | null;
+  paidAt: Date | null;
+  cancelledAt: Date | null;
+}) {
+  return {
+    id: payout.id,
+    amount: serializeAmount(payout.amount),
+    status: payout.status,
+    txReference: payout.txReference,
+    requestedAt: payout.requestedAt.toISOString(),
+    approvedAt: payout.approvedAt?.toISOString() ?? null,
+    paidAt: payout.paidAt?.toISOString() ?? null,
+    cancelledAt: payout.cancelledAt?.toISOString() ?? null,
+  };
+}
+
 async function rigOwnedBy(rigId: string, userId: string): Promise<boolean> {
   const rows = await db
     .select({ userId: rigs.userId })
@@ -338,6 +400,7 @@ async function rigOwnedBy(rigId: string, userId: string): Promise<boolean> {
 
 const PAYOUT_REQUEST_LIMIT = { limit: 10, windowSeconds: 3600 };
 const PAYOUT_DESTINATION_LIMIT = { limit: 10, windowSeconds: 3600 };
+const RIG_READ_LIMIT = { limit: 120, windowSeconds: 60 };
 const ADMIN_MUTATION_LIMIT = { limit: 120, windowSeconds: 60 };
 
 export const ledgerRoutes = new Hono<LedgerAppEnv>();
@@ -570,6 +633,72 @@ ledgerRoutes.post("/me/payouts/:id/cancel", async (c) => {
     if (mapped) return mapped;
     throw error;
   }
+});
+
+// ------------------------------------------------------- rig read-only surface
+//
+// The miner has no browser session. These routes are the only HTTP ledger
+// surface a rig credential can reach: GET-only, scoped to the owning user,
+// rate-limited per rig, and minimal (no destination address, no user id).
+
+ledgerRoutes.get("/rig/ledger/balance", async (c) => {
+  const guard = await rigReadGuard(c);
+  if ("response" in guard) return guard.response;
+  const balance = await userBalance(guard.identity.userId);
+  return c.json({
+    currency: balance.currency,
+    available: serializeAmount(balance.available),
+    reserved: serializeAmount(balance.reserved),
+    paid: serializeAmount(balance.paid),
+  });
+});
+
+ledgerRoutes.get("/rig/ledger/credits", async (c) => {
+  const guard = await rigReadGuard(c);
+  if ("response" in guard) return guard.response;
+  const epochParam = c.req.query("epoch");
+  const epoch = epochParam === undefined ? undefined : Number(epochParam);
+  if (epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 0 || epoch > MAX_EPOCH)) {
+    return problem(c, 422, "validation_failed", "Request validation failed", "epoch is invalid");
+  }
+  const limitParam = c.req.query("limit");
+  const limit = limitParam === undefined ? 50 : Number(limitParam);
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    return problem(c, 422, "validation_failed", "Request validation failed", "limit is invalid");
+  }
+  const summary =
+    epoch === undefined ? null : await userCreditSummary(guard.identity.userId, epoch);
+  const credits = await listUserCredits(guard.identity.userId, {
+    ...(epoch === undefined ? {} : { workEpoch: epoch }),
+    limit,
+  });
+  return c.json({
+    summary:
+      summary === null
+        ? null
+        : {
+            workEpoch: summary.workEpoch,
+            shares: summary.shares,
+            weight: serializeAmount(summary.weight),
+          },
+    credits: credits.map((credit) => ({
+      shareId: credit.shareId,
+      mode: credit.mode,
+      workEpoch: credit.workEpoch,
+      providerScore: serializeAmount(credit.providerScore),
+      providerShift: credit.providerShift,
+      weight: serializeAmount(credit.weight),
+      evidence: credit.evidence,
+      createdAt: credit.createdAt.toISOString(),
+    })),
+  });
+});
+
+ledgerRoutes.get("/rig/ledger/payouts", async (c) => {
+  const guard = await rigReadGuard(c);
+  if ("response" in guard) return guard.response;
+  const payouts = await listUserPayouts(guard.identity.userId);
+  return c.json({ payouts: payouts.map(serializeRigPayout) });
 });
 
 // --------------------------------------------------------------- admin surface

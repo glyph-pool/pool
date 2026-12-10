@@ -138,10 +138,3 @@ export function deterministicIdentityOrder<T extends { identity: string }>(
   const start = (hash >>> 0) % candidates.length;
   return [...candidates.slice(start), ...candidates.slice(0, start)];
 }
-
-export class LeaseUnavailableError extends Error {
-  constructor(message = "identity lease store unavailable") {
-    super(message);
-    this.name = "LeaseUnavailableError";
-  }
-}

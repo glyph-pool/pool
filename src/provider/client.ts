@@ -53,6 +53,7 @@ import {
   type SolutionReceipt,
   type SolutionVerdict,
   serviceStatusSchema,
+  solutionDedupIdSchema,
   solutionLookupInputSchema,
   solutionLookupSchema,
   solutionReceiptSchema,
@@ -118,8 +119,11 @@ export interface PredictionIdentitiesOptions extends CallOptions {
 }
 
 export interface SubmissionOptions extends CallOptions {
-  /** Durable share/dedup ID from the caller; reused as the Idempotency-Key. */
-  dedupId?: string;
+  /**
+   * Deterministic key derived from the immutable submit payload. The GPP/1
+   * share id is never the provider key; when omitted the client derives it from
+   * the validated payload, so a retry always reuses one logical submission.
+   */
   idempotencyKey?: string;
 }
 
@@ -184,6 +188,29 @@ function identityPath(identity: string): string {
     throw new ProviderValidation("identity must be exactly 60 characters");
   }
   return encodeURIComponent(identity);
+}
+
+function dedupIdPath(dedupId: string): string {
+  const parsed = solutionDedupIdSchema.safeParse(dedupId);
+  if (!parsed.success) {
+    throw new ProviderValidation("dedupId must be a 1..128 character provider reference");
+  }
+  return encodeURIComponent(parsed.data);
+}
+
+/**
+ * A caller-supplied idempotency key must be a usable header value. Without this
+ * check an empty or multi-line value would surface as a retried `Headers.set`
+ * TypeError instead of a local validation error.
+ */
+function headerIdempotencyKey(value: string | undefined, fallback: string): string {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (value.trim().length === 0 || value.length > 256 || /[\r\n]/.test(value)) {
+    throw new ProviderValidation("idempotencyKey must be a non-empty single-line value");
+  }
+  return value;
 }
 
 export class ProviderClient {
@@ -424,7 +451,7 @@ export class ProviderClient {
 
   async submitSolution(input: AntSubmit, options?: SubmissionOptions): Promise<SolutionVerdict> {
     const payload = validateInput(antSubmitSchema, input, "ant.solutions.submit");
-    const key = options?.idempotencyKey ?? options?.dedupId ?? submissionIdempotencyKey(payload);
+    const key = headerIdempotencyKey(options?.idempotencyKey, submissionIdempotencyKey(payload));
     return this.#send(
       "ant.solutions.submit",
       "/v1/ant/solutions",
@@ -457,7 +484,7 @@ export class ProviderClient {
         : undefined;
     return this.#get(
       "ant.solutions.get",
-      `/v1/ant/solutions/${encodeURIComponent(dedupId)}`,
+      `/v1/ant/solutions/${dedupIdPath(dedupId)}`,
       solutionReceiptSchema,
       options,
       query,
@@ -474,7 +501,7 @@ export class ProviderClient {
 
   async rigAlert(input: RigAlertInput, options?: AlertOptions): Promise<RigAlert> {
     const payload = validateInput(rigAlertInputSchema, input, "rigs.alerts");
-    const key = options?.idempotencyKey ?? idempotencyKey("alert", payload);
+    const key = headerIdempotencyKey(options?.idempotencyKey, idempotencyKey("alert", payload));
     return this.#send(
       "rigs.alerts",
       "/v1/rigs/alerts",
