@@ -105,6 +105,10 @@ export interface RigTelemetryInput {
   windowMs: number;
   hashesPerSecond: string;
   devices: readonly { id: string; hashesPerSecond: string }[];
+  backend?: string | undefined;
+  threads?: number | undefined;
+  jobId?: string | undefined;
+  shares?: { submitted: number; accepted: number; rejected: number } | undefined;
 }
 
 export interface FinalVerdictRecord {
@@ -444,6 +448,12 @@ export class PostgresMiningStore implements MiningStore {
         windowMs: input.windowMs,
         hashesPerSecond: input.hashesPerSecond,
         devices: JSON.stringify(input.devices),
+        backend: input.backend ?? null,
+        threads: input.threads ?? null,
+        jobId: input.jobId ?? null,
+        sharesSubmitted: input.shares?.submitted ?? null,
+        sharesAccepted: input.shares?.accepted ?? null,
+        sharesRejected: input.shares?.rejected ?? null,
         updatedAt: new Date(),
       })
       .onConflictDoUpdate({
@@ -454,6 +464,12 @@ export class PostgresMiningStore implements MiningStore {
           windowMs: input.windowMs,
           hashesPerSecond: input.hashesPerSecond,
           devices: JSON.stringify(input.devices),
+          backend: input.backend ?? null,
+          threads: input.threads ?? null,
+          jobId: input.jobId ?? null,
+          sharesSubmitted: input.shares?.submitted ?? null,
+          sharesAccepted: input.shares?.accepted ?? null,
+          sharesRejected: input.shares?.rejected ?? null,
           updatedAt: new Date(),
         },
       });

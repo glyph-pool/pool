@@ -162,6 +162,10 @@ interface SessionState {
     windowMs: number;
     hashesPerSecond: string;
     devices: readonly { id: string; hashesPerSecond: string }[];
+    backend: string | null;
+    threads: number | null;
+    jobId: string | null;
+    shares: { submitted: number; accepted: number; rejected: number } | null;
   } | null;
   epoch: EpochState | null;
   difficulty: MiningDifficulty | null;
@@ -1778,6 +1782,10 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       windowMs: envelope.payload.windowMs,
       hashesPerSecond: envelope.payload.hashesPerSecond,
       devices: envelope.payload.devices ?? [],
+      backend: envelope.payload.backend ?? null,
+      threads: envelope.payload.threads ?? null,
+      jobId: envelope.payload.jobId ?? null,
+      shares: envelope.payload.shares ?? null,
     };
     if (state.rigId && state.epoch) {
       const rigId = state.rigId;
@@ -1790,6 +1798,10 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
           windowMs: envelope.payload.windowMs,
           hashesPerSecond: envelope.payload.hashesPerSecond,
           devices: envelope.payload.devices ?? [],
+          backend: envelope.payload.backend,
+          threads: envelope.payload.threads,
+          jobId: envelope.payload.jobId,
+          shares: envelope.payload.shares,
         })
         .catch(() => {
           // Telemetry is advisory; never fail a mining session on a write.

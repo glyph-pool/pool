@@ -181,6 +181,16 @@ const hashrateSchema = z.object({
     )
     .max(16)
     .optional(),
+  backend: z.enum(["cpu", "gpu", "auto"]).optional(),
+  threads: z.number().int().min(1).max(256).optional(),
+  jobId: z.string().min(1).max(128).optional(),
+  shares: z
+    .object({
+      submitted: z.number().int().min(0),
+      accepted: z.number().int().min(0),
+      rejected: z.number().int().min(0),
+    })
+    .optional(),
 });
 
 export const sharePayloadSchema = z.object({

@@ -21,6 +21,10 @@ export interface RigTelemetrySummary {
   windowMs: number;
   hashesPerSecond: string;
   devices: { id: string; hashesPerSecond: string }[];
+  backend: string | null;
+  threads: number | null;
+  jobId: string | null;
+  shares: { submitted: number; accepted: number; rejected: number } | null;
 }
 
 /** A rig listing row plus the effective mode for that rig. */
@@ -105,6 +109,17 @@ export async function listRigs(userId: string): Promise<RigListing[]> {
         windowMs: row.windowMs,
         hashesPerSecond: row.hashesPerSecond,
         devices: parseDevices(row.devices),
+        backend: row.backend,
+        threads: row.threads,
+        jobId: row.jobId,
+        shares:
+          row.sharesSubmitted === null && row.sharesAccepted === null && row.sharesRejected === null
+            ? null
+            : {
+                submitted: row.sharesSubmitted ?? 0,
+                accepted: row.sharesAccepted ?? 0,
+                rejected: row.sharesRejected ?? 0,
+              },
       } satisfies RigTelemetrySummary,
     ]),
   );
