@@ -623,10 +623,9 @@ export class ProviderJobSource implements JobSource {
 
   #pruneCaches(state: ProviderState): void {
     const epoch = state.context.epoch;
-    const anchorTick = state.anchor.status === "ok" ? state.anchor.tick : null;
     for (const key of this.#jobCache.keys()) {
-      const [jobEpoch, jobAnchor] = key.split(":", 2).map(Number);
-      if (jobEpoch !== epoch || (anchorTick !== null && jobAnchor !== anchorTick)) {
+      const jobEpoch = Number(key.split(":", 1)[0]);
+      if (jobEpoch !== epoch) {
         this.#jobCache.delete(key);
       }
     }
@@ -751,7 +750,11 @@ export class ProviderJobSource implements JobSource {
   ): Promise<MiningJob | null> {
     const taskData = state.taskData;
     if (!taskData) throw new JobSourceUnavailableError("provider task data is unavailable");
-    const cacheKey = `${state.context.epoch}:${state.anchor.tick}:${seed.identity}`;
+    // A job is stable for its TTL. Anchor ticks advance while the miner is
+    // working; rotating the job on every tick would reset the deadline and
+    // throw away the walk the rig is already descending. The anchor carried by
+    // the job remains inside the provider freshness window for the TTL.
+    const cacheKey = `${state.context.epoch}:${seed.identity}`;
     const cached = this.#jobCache.get(cacheKey);
     // The identity lease can be taken over by another rig after it expires; a
     // job persisted for the previous user must not be served to a new one.

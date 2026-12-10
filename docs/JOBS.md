@@ -169,7 +169,11 @@ When the tree is non-empty but no node is safe, **no job is issued**. Re-rooting
 would discard inherited shift and consume the shared epoch node budget. A malformed
 tree, parent ANN, or a tree from another identity/epoch fails closed.
 
-The pool also spaces new jobs per identity (`parentPolicy.identityJobIntervalMs`,
+A job is stable for its TTL. Provider anchor ticks advance while the rig is
+walking; the source keeps serving the same job id and deadline until the TTL
+expires, then issues work for the current anchor. Rotating on every anchor
+would reset the deadline every refresh and discard the walk in progress. The
+pool also spaces new jobs per identity (`parentPolicy.identityJobIntervalMs`,
 default the provider refresh interval) and records every used parent in
 `provider_parent_states`. This is the pool's own breadth/depth throttle; the
 provider's protocol child cap is currently 0 (unbounded).

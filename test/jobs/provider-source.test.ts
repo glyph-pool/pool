@@ -232,7 +232,7 @@ describe("ProviderJobSource", () => {
     ).rejects.toBeInstanceOf(JobSourceUnavailableError);
   });
 
-  it("cancels jobs when the anchor rotates and reissues a new job id", async () => {
+  it("keeps a job stable across anchor rotation until its deadline", async () => {
     clock = 3_000_000;
     const instance = await provider();
     const userId = newUser();
@@ -243,13 +243,23 @@ describe("ProviderJobSource", () => {
     rememberJob(first.job);
 
     const firstId = first.job.jobId;
+    const firstDeadline = first.job.deadline;
     const anchorTick = instance.state.anchor.tick ?? 0;
     setAnchor(instance.state, anchorTick + 7);
     clock += 10;
     const second = await jobSource.snapshotFor({ userId, rigId: "rig-anchor" });
-    expect(second.job?.jobId).not.toBe(firstId);
-    expect(second.job?.anchor.tick).toBe(anchorTick + 7);
-    if (second.job) rememberJob(second.job);
+    // The rig keeps walking the same job; a newer anchor does not reset the
+    // deadline under it.
+    expect(second.job?.jobId).toBe(firstId);
+    expect(second.job?.deadline).toBe(firstDeadline);
+    expect(second.job?.anchor.tick).toBe(anchorTick);
+
+    // Only after the TTL does the source issue work for the new anchor.
+    clock += 60_001;
+    const third = await jobSource.snapshotFor({ userId, rigId: "rig-anchor" });
+    expect(third.job?.jobId).not.toBe(firstId);
+    expect(third.job?.anchor.tick).toBe(anchorTick + 7);
+    if (third.job) rememberJob(third.job);
 
     const oldRow = await db.select().from(jobs).where(eq(jobs.id, firstId));
     expect(oldRow[0]?.cancelledAt).not.toBeNull();
