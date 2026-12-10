@@ -305,18 +305,18 @@ export class ProviderJobSource implements JobSource {
     }
   }
 
-  async snapshotFor(identity: RigIdentity): Promise<JobSnapshot> {
-    const key = `${identity.userId}:${identity.rigId}`;
+  async snapshotFor(identity: RigIdentity, lane = 0): Promise<JobSnapshot> {
+    const key = `${identity.userId}:${identity.rigId}:${lane}`;
     const pending = this.#pendingSnapshots.get(key);
     if (pending) return await pending;
-    const snapshot = this.#snapshotFor(identity).finally(() => {
+    const snapshot = this.#snapshotFor(identity, lane).finally(() => {
       this.#pendingSnapshots.delete(key);
     });
     this.#pendingSnapshots.set(key, snapshot);
     return await snapshot;
   }
 
-  async #snapshotFor(identity: RigIdentity): Promise<JobSnapshot> {
+  async #snapshotFor(identity: RigIdentity, lane: number): Promise<JobSnapshot> {
     const now = this.#clock();
     const state = await this.#refresh(now);
     const epoch = this.#epochState(state, now);
@@ -331,7 +331,7 @@ export class ProviderJobSource implements JobSource {
       return empty;
     }
 
-    const seed = await this.#leaseIdentity(state, identity, now);
+    const seed = await this.#leaseIdentity(state, identity, lane, now);
     if (!seed) return empty;
 
     const artifact = await this.#taskArtifact(state);
@@ -343,6 +343,7 @@ export class ProviderJobSource implements JobSource {
       seed,
       artifact,
       identity,
+      lane,
       shiftLimit,
       now,
       state.stale,
@@ -676,6 +677,7 @@ export class ProviderJobSource implements JobSource {
   async #leaseIdentity(
     state: ProviderState,
     identity: RigIdentity,
+    lane: number,
     now: number,
   ): Promise<PoolAssignmentSeed | null> {
     const epoch = state.context.epoch;
@@ -684,6 +686,7 @@ export class ProviderJobSource implements JobSource {
         identity: seed.identity,
         epoch,
         rigId: identity.rigId,
+        lane,
         userId: identity.userId,
         now,
         ttlMs: this.#leaseTtlMs,
@@ -770,6 +773,7 @@ export class ProviderJobSource implements JobSource {
     seed: PoolAssignmentSeed,
     artifact: StoredGlyphTaskArtifact,
     identity: RigIdentity,
+    lane: number,
     shiftLimit: number,
     now: number,
     staleState: boolean,
@@ -780,7 +784,7 @@ export class ProviderJobSource implements JobSource {
     // working; rotating the job on every tick would reset the deadline and
     // throw away the walk the rig is already descending. The anchor carried by
     // the job remains inside the provider freshness window for the TTL.
-    const cacheKey = `${state.context.epoch}:${seed.identity}`;
+    const cacheKey = `${state.context.epoch}:${seed.identity}:${lane}`;
     const cached = this.#jobCache.get(cacheKey);
     // The identity lease can be taken over by another rig after it expires; a
     // job persisted for the previous user must not be served to a new one.
@@ -874,6 +878,7 @@ export class ProviderJobSource implements JobSource {
       );
     const mappingColumns = {
       identity: providerJobIdentities.identity,
+      lane: providerJobIdentities.lane,
       epoch: providerJobIdentities.epoch,
       anchorTick: providerJobIdentities.anchorTick,
       pooledScore: providerJobIdentities.poolThreshold,
@@ -885,6 +890,7 @@ export class ProviderJobSource implements JobSource {
     const insertedMapping = await this.#database
       .insert(providerJobIdentities)
       .values({
+        lane,
         jobId: job.jobId,
         identity: seed.identity,
         epoch: job.epoch,
@@ -916,6 +922,7 @@ export class ProviderJobSource implements JobSource {
     if (
       !row ||
       row.identity !== seed.identity ||
+      row.lane !== lane ||
       row.epoch !== job.epoch ||
       row.anchorTick !== job.anchor.tick ||
       BigInt(row.pooledScore) !== job.thresholds.pool ||

@@ -309,8 +309,13 @@ async function createIdentity(): Promise<{ userId: string; rigId: string; token:
   return { userId, rigId: issued.rig.id, token: issued.token };
 }
 
-function helloPayload(token: string, capabilities: string[] = [...POOL_CAPABILITIES]) {
+function helloPayload(
+  token: string,
+  capabilities: string[] = [...POOL_CAPABILITIES],
+  lane?: number,
+) {
   return {
+    ...(lane === undefined ? {} : { lane }),
     protocolVersion: "1.0.0",
     client: {
       name: "glyph-tui",
@@ -327,9 +332,10 @@ async function openReady(
   port: number,
   token: string,
   capabilities: string[] = [...POOL_CAPABILITIES],
+  lane?: number,
 ) {
   const client = await TestClient.connect(port);
-  client.send("hello", helloPayload(token, capabilities));
+  client.send("hello", helloPayload(token, capabilities, lane));
   const welcome = await client.nextType("welcome");
   const epoch = await client.nextType("epoch");
   const job = await client.nextType("job");
@@ -532,6 +538,31 @@ describeWithBun("GPP/1 gateway session", () => {
     expect(jobPayload.jobId).toBe(job.jobId);
     expect(jobPayload.parent.ann.byteLength).toBe(34_816);
     expect(jobPayload.nonce).toEqual({ min: "0", max: "255" });
+  });
+
+  it("holds one session per GPU lane for the same rig", async () => {
+    const identity = await createIdentity();
+    const lane0 = makeJob();
+    const lane1 = makeJob();
+    const lanes: number[] = [];
+    const jobSource: JobSource = {
+      async snapshotFor(_identity, lane = 0) {
+        lanes.push(lane);
+        return makeSnapshot(lane === 0 ? lane0 : lane1);
+      },
+    };
+    const harness = await startHarness({
+      jobSource,
+      scorer: new CountingScorer(),
+    });
+
+    const first = await openReady(harness.port, identity.token, [...POOL_CAPABILITIES], 0);
+    const second = await openReady(harness.port, identity.token, [...POOL_CAPABILITIES], 1);
+
+    expect(first.jobId).toBe(lane0.jobId);
+    expect(second.jobId).toBe(lane1.jobId);
+    expect(lanes).toContain(0);
+    expect(lanes).toContain(1);
   });
 
   it("answers application pings", async () => {

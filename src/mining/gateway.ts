@@ -153,6 +153,7 @@ interface SessionState {
   phase: "awaiting_hello" | "authenticating" | "ready" | "closed";
   userId: string | null;
   rigId: string | null;
+  lane: number;
   sessionId: string | null;
   negotiatedVersion: string | null;
   capabilities: Set<string>;
@@ -361,6 +362,7 @@ function createState(now: () => number): SessionState {
     phase: "awaiting_hello",
     userId: null,
     rigId: null,
+    lane: 0,
     sessionId: null,
     negotiatedVersion: null,
     capabilities: new Set<string>(),
@@ -588,8 +590,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     clearTimers(state);
     connections.delete(state);
     forgetGatewayIfIdle();
-    if (state.userId !== null && liveByUser.get(state.userId) === state) {
-      liveByUser.delete(state.userId);
+    if (state.userId !== null && liveByUser.get(`${state.userId}:${state.lane}`) === state) {
+      liveByUser.delete(`${state.userId}:${state.lane}`);
     }
     const ws = state.ws;
     if (ws) {
@@ -782,10 +784,13 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     try {
       let snapshot: JobSnapshot;
       try {
-        snapshot = await options.jobSource.snapshotFor({
-          rigId: state.rigId,
-          userId: state.userId,
-        });
+        snapshot = await options.jobSource.snapshotFor(
+          {
+            rigId: state.rigId,
+            userId: state.userId,
+          },
+          state.lane,
+        );
       } catch (error) {
         logError("gpp_job_source_failed", {
           sessionId: state.sessionId,
@@ -1103,13 +1108,14 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   }
 
   function installSession(state: SessionState, identity: RigIdentity, userId: string): void {
-    const previous = liveByUser.get(userId);
+    const key = `${userId}:${state.lane}`;
+    const previous = liveByUser.get(key);
     if (previous && previous !== state) {
       fail(previous, new GppError("SESSION_REPLACED", "another connection took over this session"));
     }
     state.userId = userId;
     state.rigId = identity.rigId;
-    liveByUser.set(userId, state);
+    liveByUser.set(key, state);
     rememberGateway();
   }
 
@@ -1293,6 +1299,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       if (state.phase !== "authenticating") return;
     }
 
+    state.lane = payload.lane ?? 0;
     installSession(state, identity, identity.userId);
     state.sessionId = sessionId;
     state.negotiatedVersion = negotiatedVersion;
@@ -1366,6 +1373,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       sessionId,
       rigId: identity.rigId,
       userId: identity.userId,
+      lane: state.lane,
       resumed,
       version: negotiatedVersion,
       capabilities: granted.join(","),
@@ -2015,8 +2023,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       }
       connections.delete(state);
       forgetGatewayIfIdle();
-      if (state.userId !== null && liveByUser.get(state.userId) === state) {
-        liveByUser.delete(state.userId);
+      if (state.userId !== null && liveByUser.get(`${state.userId}:${state.lane}`) === state) {
+        liveByUser.delete(`${state.userId}:${state.lane}`);
       }
       log("gpp_connection_closed", {
         sessionId: state.sessionId ?? "",

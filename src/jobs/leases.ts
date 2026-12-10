@@ -6,6 +6,7 @@ export interface LeaseRequest {
   identity: string;
   epoch: number;
   rigId: string;
+  lane?: number;
   userId: string;
   now: number;
   ttlMs: number;
@@ -45,6 +46,7 @@ export class PostgresAssignmentLeaseStore implements AssignmentLeaseStore {
         identity: request.identity,
         epoch: request.epoch,
         rigId: request.rigId,
+        lane: request.lane ?? 0,
         userId: request.userId,
         leasedAt: now,
         expiresAt,
@@ -53,12 +55,16 @@ export class PostgresAssignmentLeaseStore implements AssignmentLeaseStore {
         target: [providerIdentityLeases.identity, providerIdentityLeases.epoch],
         set: {
           rigId: request.rigId,
+          lane: request.lane ?? 0,
           userId: request.userId,
           leasedAt: now,
           expiresAt,
         },
         setWhere: or(
-          eq(providerIdentityLeases.rigId, request.rigId),
+          and(
+            eq(providerIdentityLeases.rigId, request.rigId),
+            eq(providerIdentityLeases.lane, request.lane ?? 0),
+          ),
           lt(providerIdentityLeases.expiresAt, now),
         ) as SQL,
       })
@@ -81,16 +87,21 @@ export class PostgresAssignmentLeaseStore implements AssignmentLeaseStore {
 
 /** In-memory implementation for unit tests and single-process wiring. */
 export class InMemoryAssignmentLeaseStore implements AssignmentLeaseStore {
-  readonly #leases = new Map<string, { rigId: string; expiresAt: number }>();
+  readonly #leases = new Map<string, { rigId: string; lane: number; expiresAt: number }>();
 
   async acquire(request: LeaseRequest): Promise<boolean> {
     const key = `${request.epoch}:${request.identity}`;
     const existing = this.#leases.get(key);
-    if (existing && existing.rigId !== request.rigId && existing.expiresAt >= request.now) {
+    if (
+      existing &&
+      (existing.rigId !== request.rigId || existing.lane !== request.lane) &&
+      existing.expiresAt >= request.now
+    ) {
       return false;
     }
     this.#leases.set(key, {
       rigId: request.rigId,
+      lane: request.lane ?? 0,
       expiresAt: request.now + request.ttlMs,
     });
     return true;

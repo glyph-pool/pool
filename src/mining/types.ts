@@ -66,7 +66,7 @@ export interface JobSnapshot {
  * durable, cached implementation; until then the default source has no work.
  */
 export interface JobSource {
-  snapshotFor(identity: RigIdentity): Promise<JobSnapshot>;
+  snapshotFor(identity: RigIdentity, lane?: number): Promise<JobSnapshot>;
 }
 
 export class JobSourceUnavailableError extends Error {

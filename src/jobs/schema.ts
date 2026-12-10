@@ -41,6 +41,7 @@ export const providerIdentityLeases = pgTable(
     identity: text("identity").notNull(),
     epoch: integer("epoch").notNull(),
     rigId: text("rig_id").notNull(),
+    lane: integer("lane").notNull().default(0),
     userId: text("user_id").notNull(),
     leasedAt: timestamp("leased_at", { withTimezone: true }).notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
@@ -64,6 +65,7 @@ export const providerJobIdentities = pgTable(
     identity: text("identity").notNull(),
     epoch: integer("epoch").notNull(),
     rigId: text("rig_id").notNull(),
+    lane: integer("lane").notNull().default(0),
     userId: text("user_id").notNull(),
     anchorTick: bigint("anchor_tick", { mode: "number" }).notNull(),
     /** Provider error-count maximum carried in the job; lower scores are better. */

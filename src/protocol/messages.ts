@@ -102,6 +102,7 @@ export const helloPayloadSchema = z.object({
     ),
   /** Miner-chosen accounting mode for this rig; absent means keep the current mode. */
   accountingMode: z.enum(["solo", "pplns"]).optional(),
+  lane: z.number().int().min(0).max(31).optional(),
   resume: z.object({ token: z.string().min(1).max(512) }).optional(),
 });
 

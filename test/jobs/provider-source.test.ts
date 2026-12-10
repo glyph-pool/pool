@@ -239,6 +239,41 @@ describe("ProviderJobSource", () => {
     ).rejects.toBeInstanceOf(JobSourceUnavailableError);
   });
 
+  it("leases distinct identities to lanes on one GPU rig", async () => {
+    clock = 4_000_000;
+    const instance = await provider();
+    const userId = newUser();
+    const jobSource = source(instance);
+    const lane0 = await jobSource.snapshotFor({ userId, rigId: "rig-gpu" }, 0);
+    const lane1 = await jobSource.snapshotFor({ userId, rigId: "rig-gpu" }, 1);
+    expect(lane0.job).not.toBeNull();
+    expect(lane1.job).not.toBeNull();
+    if (!lane0.job || !lane1.job) return;
+    rememberJob(lane0.job);
+    rememberJob(lane1.job);
+    expect(lane1.job.jobId).not.toBe(lane0.job.jobId);
+
+    const leases = await db
+      .select({
+        identity: providerIdentityLeases.identity,
+        lane: providerIdentityLeases.lane,
+      })
+      .from(providerIdentityLeases)
+      .where(eq(providerIdentityLeases.userId, userId));
+    expect(leases).toHaveLength(2);
+    expect(new Set(leases.map((lease) => lease.lane))).toEqual(new Set([0, 1]));
+    expect(new Set(leases.map((lease) => lease.identity)).size).toBe(2);
+
+    const mappings = await db
+      .select({
+        lane: providerJobIdentities.lane,
+        jobId: providerJobIdentities.jobId,
+      })
+      .from(providerJobIdentities)
+      .where(eq(providerJobIdentities.userId, userId));
+    expect(new Set(mappings.map((row) => row.lane))).toEqual(new Set([0, 1]));
+  });
+
   it("keeps a job stable across anchor rotation until its deadline", async () => {
     clock = 3_000_000;
     const instance = await provider();
