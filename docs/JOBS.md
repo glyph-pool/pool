@@ -201,10 +201,10 @@ epoch. That is the only public-key binding the provider exposes: the assignment
 supplies `identity` + `publicKey` together, and the root ANN is requested for
 that identity.
 
-`issuedAt = now` and `deadline = now + jobTtlMs`. The provider exposes no
-wall-clock epoch bounds, so `EpochState.startsAt` / `endsAt` are a local
-observation window (`max(jobTtlMs, refreshIntervalMs * 2)`), not invented
-provider epoch timestamps.
+`issuedAt = now` and `deadline = now + jobTtlMs`. Qubic epochs close
+Wednesday 12:00 UTC; `EpochState.startsAt` / `endsAt` are derived from that
+fixed weekly schedule for operator progress. They are not provider-supplied
+wall-clock values. The provider phase still decides whether work is served.
 
 ## 5. Identity leases
 
