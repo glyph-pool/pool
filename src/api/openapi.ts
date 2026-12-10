@@ -595,6 +595,18 @@ export const openApiDocument = {
         },
       },
     },
+    "/v1/admin/status": {
+      get: {
+        tags: ["Admin"],
+        summary: "Operator status snapshot with per-rig share diagnostics",
+        security: adminSecurity,
+        responses: {
+          "200": jsonResponse("Operator status.", { $ref: "#/components/schemas/AdminStatus" }),
+          "401": unauthorized,
+          "403": forbidden,
+        },
+      },
+    },
     "/v1/admin/mining/overview": {
       get: {
         tags: ["Admin", "Mining"],
@@ -1502,6 +1514,147 @@ export const openApiDocument = {
           },
           generatedAt: { type: "string", format: "date-time" },
         },
+      },
+      AdminStatus: {
+        type: "object",
+        required: ["generatedAt", "shareDiagnostics"],
+        properties: {
+          generatedAt: { type: "string", format: "date-time" },
+          shareDiagnostics: {
+            type: "object",
+            required: ["epoch", "rigs"],
+            properties: {
+              epoch: {
+                type: ["integer", "null"],
+                description:
+                  "Epoch the per-rig counters describe. Defaults to the newest job epoch.",
+              },
+              rigs: {
+                type: "array",
+                description: "At most 200 rigs that have received at least one job.",
+                items: { $ref: "#/components/schemas/RigShareDiagnostic" },
+              },
+            },
+          },
+        },
+        additionalProperties: true,
+      },
+      RigShareDiagnostic: {
+        type: "object",
+        required: [
+          "rigId",
+          "rigName",
+          "lastJob",
+          "shares",
+          "latestVerdicts",
+          "verdictReasons",
+          "providerSubmissions",
+        ],
+        properties: {
+          rigId: { type: "string", format: "uuid" },
+          rigName: { type: "string" },
+          lastJob: {
+            type: ["object", "null"],
+            description: "Latest job issued to the rig, across all epochs.",
+            required: ["jobId", "epoch", "issuedAt", "deadline"],
+            properties: {
+              jobId: { type: "string" },
+              epoch: { type: "integer" },
+              issuedAt: { type: "string", format: "date-time" },
+              deadline: { type: "string", format: "date-time" },
+              cancelledAt: { type: ["string", "null"], format: "date-time" },
+              cancelReason: {
+                type: ["string", "null"],
+                description: "`replaced`, `expired`, `epoch_closed` or `draining`.",
+              },
+            },
+          },
+          shares: {
+            type: "object",
+            required: ["total", "byStatus"],
+            properties: {
+              total: { type: "integer" },
+              byStatus: {
+                type: "object",
+                description: "Share count by durable status: pending, accepted, rejected, stale.",
+                additionalProperties: { type: "integer" },
+              },
+            },
+          },
+          latestVerdicts: {
+            type: "array",
+            description: "The five newest verdicts for the diagnostic epoch, newest first.",
+            items: { $ref: "#/components/schemas/RigShareVerdict" },
+          },
+          verdictReasons: {
+            type: "array",
+            description:
+              "Counts of the latest revision per share/stage with a non-null reason code, largest first.",
+            items: {
+              type: "object",
+              required: ["stage", "status", "reasonCode", "count"],
+              properties: {
+                stage: { type: "string", enum: ["pool", "provider"] },
+                status: { type: "string" },
+                reasonCode: { type: "string", example: "PROVIDER_STALE" },
+                count: { type: "integer" },
+              },
+            },
+          },
+          providerSubmissions: {
+            type: "object",
+            required: ["total", "byState", "latest"],
+            properties: {
+              total: { type: "integer" },
+              byState: {
+                type: "object",
+                description:
+                  "Submission journal state counts: pending, submitting, awaiting_verdict, " +
+                  "accepted_uncommitted, accepted, rejected, duplicate, stale, failed, " +
+                  "blocked, final_conflict.",
+                additionalProperties: { type: "integer" },
+              },
+              latest: {
+                type: ["object", "null"],
+                required: ["state", "attempts"],
+                properties: {
+                  state: { type: "string" },
+                  attempts: { type: "integer" },
+                  providerStatus: { type: ["string", "null"] },
+                  providerVerdict: { type: ["string", "null"] },
+                  submittedAt: { type: ["string", "null"], format: "date-time" },
+                  finalizedAt: { type: ["string", "null"], format: "date-time" },
+                  nextAttemptAt: { type: ["string", "null"], format: "date-time" },
+                  updatedAt: { type: ["string", "null"], format: "date-time" },
+                  lastError: {
+                    type: ["string", "null"],
+                    description:
+                      "Truncated operator message; provider tokens and endpoint URLs are stripped.",
+                  },
+                },
+                additionalProperties: true,
+              },
+            },
+          },
+        },
+        additionalProperties: true,
+      },
+      RigShareVerdict: {
+        type: "object",
+        required: ["shareId", "jobId", "stage", "status", "final", "createdAt"],
+        properties: {
+          shareId: { type: "string", format: "uuid" },
+          jobId: { type: "string" },
+          stage: { type: "string", enum: ["pool", "provider"] },
+          status: { type: "string", enum: ["accepted", "rejected", "stale"] },
+          final: { type: "boolean" },
+          reasonCode: { type: ["string", "null"] },
+          providerStatus: { type: ["string", "null"] },
+          score: { type: ["string", "null"] },
+          shift: { type: ["integer", "null"] },
+          createdAt: { type: "string", format: "date-time" },
+        },
+        additionalProperties: true,
       },
       Integrity: {
         type: "object",

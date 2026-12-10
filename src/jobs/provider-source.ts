@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
@@ -689,6 +689,94 @@ export class ProviderJobSource implements JobSource {
     return null;
   }
 
+  async #reuseLiveJob(
+    epoch: number,
+    identityValue: string,
+    identity: RigIdentity,
+    lane: number,
+    now: number,
+  ): Promise<MiningJob | null> {
+    const rows = await this.#database
+      .select({
+        id: jobs.id,
+        epoch: jobs.epoch,
+        issuedAt: jobs.issuedAt,
+        deadlineAt: jobs.deadlineAt,
+        anchorTick: jobs.anchorTick,
+        anchorDigest: jobs.anchorDigest,
+        seed: jobs.seed,
+        parentTick: jobs.parentTick,
+        parentIndex: jobs.parentIndex,
+        parentScore: jobs.parentScore,
+        parentShift: jobs.parentShift,
+        parentAnn: jobs.parentAnn,
+        taskTopologyHash: jobs.taskTopologyHash,
+        taskDataHash: jobs.taskDataHash,
+        artifactUrl: jobs.artifactUrl,
+        artifactSha256: jobs.artifactSha256,
+        artifactSize: jobs.artifactSize,
+        thresholdPool: jobs.thresholdPool,
+        thresholdNetwork: jobs.thresholdNetwork,
+        nonceMin: jobs.nonceMin,
+        nonceMax: jobs.nonceMax,
+        algorithmId: jobs.algorithmId,
+        algorithmVersion: jobs.algorithmVersion,
+      })
+      .from(jobs)
+      .innerJoin(providerJobIdentities, eq(providerJobIdentities.jobId, jobs.id))
+      .where(
+        and(
+          eq(providerJobIdentities.identity, identityValue),
+          eq(providerJobIdentities.epoch, epoch),
+          eq(providerJobIdentities.lane, lane),
+          eq(providerJobIdentities.userId, identity.userId),
+          isNull(jobs.cancelledAt),
+          gt(jobs.deadlineAt, new Date(now)),
+        ),
+      )
+      .orderBy(desc(jobs.issuedAt))
+      .limit(1);
+    const row = rows[0];
+    if (!row) return null;
+    if (row.algorithmId !== "bpp9000") return null;
+    const job: MiningJob = {
+      jobId: row.id,
+      epoch: Number(row.epoch),
+      issuedAt: row.issuedAt.getTime(),
+      deadline: row.deadlineAt.getTime(),
+      anchor: {
+        tick: Number(row.anchorTick),
+        digest: new Uint8Array(row.anchorDigest),
+      },
+      seed: new Uint8Array(row.seed),
+      parent: {
+        tick: Number(row.parentTick),
+        index: Number(row.parentIndex),
+        score: BigInt(row.parentScore),
+        shift: row.parentShift,
+        ann: new Uint8Array(row.parentAnn),
+      },
+      task: {
+        topologyHash: new Uint8Array(row.taskTopologyHash),
+        dataHash: new Uint8Array(row.taskDataHash),
+        artifactUrl: row.artifactUrl,
+        artifactSha256: new Uint8Array(row.artifactSha256),
+        sizeBytes: Number(row.artifactSize),
+      },
+      thresholds: {
+        pool: BigInt(row.thresholdPool),
+        network: BigInt(row.thresholdNetwork),
+      },
+      nonce: {
+        min: BigInt(row.nonceMin),
+        max: BigInt(row.nonceMax),
+      },
+      algorithm: { id: "bpp9000", version: row.algorithmVersion },
+    };
+    assertServableJob(job);
+    return job;
+  }
+
   async #rootAnnBytes(state: ProviderState, seed: PoolAssignmentSeed): Promise<Uint8Array> {
     const key = `${state.context.epoch}:${seed.identity}`;
     const cached = this.#rootAnn.get(key);
@@ -781,6 +869,15 @@ export class ProviderJobSource implements JobSource {
     // job persisted for the previous user must not be served to a new one.
     if (cached && cached.userId === identity.userId && cached.job.deadline > now) {
       return cached.job;
+    }
+    // A restart empties the in-memory cache but not the durable job. Reuse the
+    // live job for this identity/lane instead of replacing it; otherwise every
+    // share on the previous job is stale for no reason.
+    const reused = await this.#reuseLiveJob(state.context.epoch, seed.identity, identity, lane, now);
+    if (reused) {
+      this.#jobCache.set(cacheKey, { job: reused, userId: identity.userId });
+      this.#lastJobAt.set(`${state.context.epoch}:${seed.identity}`, now);
+      return reused;
     }
     // A cached snapshot inside the stale grace may only serve its existing job.
     // Issuing new work from provider state the pool cannot re-verify would

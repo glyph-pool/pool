@@ -5,7 +5,12 @@
  */
 import { sql } from "../db/client.ts";
 import { checkReadiness, type ReadinessReport } from "../readiness.ts";
-import { getMiningRuntimeStatus, readMiningObservability, type MiningRuntimeStatus } from "./status.ts";
+import {
+  getMiningRuntimeStatus,
+  type MiningObservabilitySnapshot,
+  type MiningRuntimeStatus,
+  readMiningObservability,
+} from "./status.ts";
 
 export interface OperatorProcess {
   pid: number;
@@ -30,12 +35,74 @@ export interface OperatorTelemetryRow {
   revokedAt: string | null;
 }
 
+/** One verdict as the operator needs to read it: no solution bytes or credentials. */
+export interface RigShareVerdictDiagnostic {
+  shareId: string;
+  jobId: string;
+  /** `pool` verdicts are written at admission, `provider` ones after submission. */
+  stage: string;
+  status: string;
+  final: boolean;
+  /** Machine-readable rejection/stale code, e.g. `PROVIDER_STALE`; null when accepted. */
+  reasonCode: string | null;
+  providerStatus: string | null;
+  score: string | null;
+  shift: number | null;
+  createdAt: string;
+}
+
+/** Latest durable submission journal row for a rig. */
+export interface RigProviderSubmissionDiagnostic {
+  state: string;
+  attempts: number;
+  providerStatus: string | null;
+  providerVerdict: string | null;
+  submittedAt: string | null;
+  finalizedAt: string | null;
+  nextAttemptAt: string | null;
+  updatedAt: string | null;
+  /**
+   * Truncated operator message. Tokens are already redacted by the provider
+   * client; URLs are replaced so a provider endpoint never reaches the API.
+   */
+  lastError: string | null;
+}
+
+export interface RigShareDiagnostic {
+  rigId: string;
+  rigName: string;
+  /** Latest job this rig received, regardless of epoch. */
+  lastJob: {
+    jobId: string;
+    epoch: number;
+    issuedAt: string;
+    deadline: string;
+    cancelledAt: string | null;
+    cancelReason: string | null;
+  } | null;
+  /** Share counts for the diagnostic epoch (the newest job epoch by default). */
+  shares: {
+    total: number;
+    byStatus: Record<string, number>;
+  };
+  /** Latest revision per share/stage for the diagnostic epoch, newest first. */
+  latestVerdicts: RigShareVerdictDiagnostic[];
+  /** Reason codes for those latest verdicts, largest count first. */
+  verdictReasons: { stage: string; status: string; reasonCode: string; count: number }[];
+  /** Durable provider submission journal for the diagnostic epoch. */
+  providerSubmissions: {
+    total: number;
+    byState: Record<string, number>;
+    latest: RigProviderSubmissionDiagnostic | null;
+  };
+}
+
 export interface OperatorStatus {
   generatedAt: string;
   process: OperatorProcess;
   readiness: ReadinessReport;
   runtime: MiningRuntimeStatus;
-  observability: ReturnType<typeof readMiningObservability>;
+  observability: MiningObservabilitySnapshot;
   rigs: { total: number; active: number; revoked: number; seenLast5m: number };
   telemetry: OperatorTelemetryRow[];
   jobs: { currentEpoch: number | null; open: number; cancelled: number };
@@ -60,6 +127,14 @@ export interface OperatorStatus {
     plans: number | null;
     episodes: number | null;
   };
+  /** Per-rig diagnosis of why shares were or were not accepted. */
+  shareDiagnostics: OperatorShareDiagnostics;
+}
+
+export interface OperatorShareDiagnostics {
+  /** Epoch the per-rig share counts describe; null when no jobs exist. */
+  epoch: number | null;
+  rigs: RigShareDiagnostic[];
 }
 
 type CountRow = { value: number | string | null };
@@ -84,16 +159,230 @@ async function tableCount(table: string): Promise<number | null> {
   return asInt(countRows[0]?.value);
 }
 
-export async function readOperatorStatus(): Promise<OperatorStatus> {
+interface RigNameRow {
+  rig_id: string;
+  name: string;
+}
+
+interface ShareStatusCountRow {
+  rig_id: string;
+  status: string;
+  count: number;
+}
+
+interface VerdictReasonRow {
+  rig_id: string;
+  stage: string;
+  status: string;
+  reason_code: string;
+  count: number;
+}
+
+interface LatestVerdictRow {
+  rig_id: string;
+  share_id: string;
+  job_id: string;
+  stage: string;
+  status: string;
+  final: boolean;
+  reason_code: string | null;
+  provider_status: string | null;
+  score: string | null;
+  shift: number | null;
+  created_at: Date;
+}
+
+interface LastJobRow {
+  rig_id: string;
+  job_id: string;
+  epoch: number;
+  issued_at: Date;
+  deadline_at: Date;
+  cancelled_at: Date | null;
+  cancel_reason: string | null;
+}
+
+interface SubmissionStateRow {
+  rig_id: string;
+  state: string;
+  count: number;
+}
+
+interface LatestSubmissionRow {
+  rig_id: string;
+  state: string;
+  attempts: number;
+  provider_status: string | null;
+  provider_verdict: string | null;
+  submitted_at: Date | null;
+  finalized_at: Date | null;
+  next_attempt_at: Date | null;
+  updated_at: Date;
+  last_error: string | null;
+}
+
+const MAX_DIAGNOSTIC_DETAIL = 200;
+
+/** Strip endpoint URLs (which may carry a path token) and bound the message length. */
+function diagnosticDetail(value: string | null): string | null {
+  if (value === null) return null;
+  const withoutUrls = value.replace(/https?:\/\/\S+/gi, "[url]");
+  return withoutUrls.length <= MAX_DIAGNOSTIC_DETAIL
+    ? withoutUrls
+    : `${withoutUrls.slice(0, MAX_DIAGNOSTIC_DETAIL - 1)}…`;
+}
+
+interface RigAccumulator {
+  name: string;
+  shareCounts: Map<string, number>;
+  reasons: Map<string, { stage: string; status: string; reasonCode: string; count: number }>;
+  verdicts: RigShareVerdictDiagnostic[];
+  lastJob: RigShareDiagnostic["lastJob"];
+  submissionCounts: Map<string, number>;
+  latestSubmission: RigProviderSubmissionDiagnostic | null;
+}
+
+function bump(map: Map<string, number>, key: string, count: number): void {
+  map.set(key, (map.get(key) ?? 0) + count);
+}
+
+function countObject(counts: Map<string, number>): Record<string, number> {
+  return Object.fromEntries([...counts.entries()].sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function buildShareDiagnostics(input: {
+  epoch: number | null;
+  rigNames: RigNameRow[];
+  shareStatuses: ShareStatusCountRow[];
+  reasons: VerdictReasonRow[];
+  latestVerdicts: LatestVerdictRow[];
+  lastJobs: LastJobRow[];
+  submissionStates: SubmissionStateRow[];
+  latestSubmissions: LatestSubmissionRow[];
+}): OperatorShareDiagnostics {
+  const rigs = new Map<string, RigAccumulator>();
+  const accumulator = (rigId: string): RigAccumulator => {
+    const existing = rigs.get(rigId);
+    if (existing) return existing;
+    const created: RigAccumulator = {
+      name: rigId,
+      shareCounts: new Map(),
+      reasons: new Map(),
+      verdicts: [],
+      lastJob: null,
+      submissionCounts: new Map(),
+      latestSubmission: null,
+    };
+    rigs.set(rigId, created);
+    return created;
+  };
+
+  for (const row of input.rigNames) {
+    accumulator(row.rig_id).name = row.name;
+  }
+  for (const row of input.shareStatuses) {
+    bump(accumulator(row.rig_id).shareCounts, row.status, asInt(row.count));
+  }
+  for (const row of input.reasons) {
+    const entry = accumulator(row.rig_id);
+    const key = `${row.stage}\u0000${row.status}\u0000${row.reason_code}`;
+    const existing = entry.reasons.get(key);
+    if (existing) {
+      existing.count += asInt(row.count);
+    } else {
+      entry.reasons.set(key, {
+        stage: row.stage,
+        status: row.status,
+        reasonCode: row.reason_code,
+        count: asInt(row.count),
+      });
+    }
+  }
+  for (const row of input.latestVerdicts) {
+    accumulator(row.rig_id).verdicts.push({
+      shareId: row.share_id,
+      jobId: row.job_id,
+      stage: row.stage,
+      status: row.status,
+      final: Boolean(row.final),
+      reasonCode: row.reason_code,
+      providerStatus: row.provider_status,
+      score: row.score,
+      shift: row.shift === null ? null : Number(row.shift),
+      createdAt: iso(row.created_at) ?? "",
+    });
+  }
+  for (const row of input.lastJobs) {
+    accumulator(row.rig_id).lastJob = {
+      jobId: row.job_id,
+      epoch: asInt(row.epoch),
+      issuedAt: iso(row.issued_at) ?? "",
+      deadline: iso(row.deadline_at) ?? "",
+      cancelledAt: iso(row.cancelled_at),
+      cancelReason: row.cancel_reason,
+    };
+  }
+  for (const row of input.submissionStates) {
+    bump(accumulator(row.rig_id).submissionCounts, row.state, asInt(row.count));
+  }
+  for (const row of input.latestSubmissions) {
+    accumulator(row.rig_id).latestSubmission = {
+      state: row.state,
+      attempts: asInt(row.attempts),
+      providerStatus: row.provider_status,
+      providerVerdict: row.provider_verdict,
+      submittedAt: iso(row.submitted_at),
+      finalizedAt: iso(row.finalized_at),
+      nextAttemptAt: iso(row.next_attempt_at),
+      updatedAt: iso(row.updated_at),
+      lastError: diagnosticDetail(row.last_error),
+    };
+  }
+
+  const diagnostics: RigShareDiagnostic[] = [...rigs.entries()].map(([rigId, entry]) => {
+    const shareCounts = [...entry.shareCounts.values()].reduce((sum, count) => sum + count, 0);
+    const submissionTotal = [...entry.submissionCounts.values()].reduce(
+      (sum, count) => sum + count,
+      0,
+    );
+    return {
+      rigId,
+      rigName: entry.name,
+      lastJob: entry.lastJob,
+      shares: { total: shareCounts, byStatus: countObject(entry.shareCounts) },
+      latestVerdicts: entry.verdicts,
+      verdictReasons: [...entry.reasons.values()].sort(
+        (a, b) =>
+          b.count - a.count ||
+          a.reasonCode.localeCompare(b.reasonCode) ||
+          a.stage.localeCompare(b.stage),
+      ),
+      providerSubmissions: {
+        total: submissionTotal,
+        byState: countObject(entry.submissionCounts),
+        latest: entry.latestSubmission,
+      },
+    };
+  });
+  diagnostics.sort((a, b) => a.rigName.localeCompare(b.rigName) || a.rigId.localeCompare(b.rigId));
+
+  return { epoch: input.epoch, rigs: diagnostics };
+}
+
+export async function readOperatorStatus(
+  requestedEpoch: number | null = null,
+): Promise<OperatorStatus> {
   const [readiness, rigRows, telemetryRows, jobRows, shareRows, assignmentRows, leaseRows] =
     await Promise.all([
       checkReadiness(),
-      sql<{
-        total: number;
-        active: number;
-        revoked: number;
-        seen_last_5m: number;
-      }[]>`
+      sql<
+        {
+          total: number;
+          active: number;
+          revoked: number;
+          seen_last_5m: number;
+        }[]
+      >`
         select
           count(*)::int as total,
           count(*) filter (where revoked_at is null)::int as active,
@@ -101,21 +390,23 @@ export async function readOperatorStatus(): Promise<OperatorStatus> {
           count(*) filter (where last_seen_at > now() - interval '5 minutes')::int as seen_last_5m
         from rigs
       `,
-      sql<{
-        rig_id: string;
-        name: string;
-        state: string | null;
-        backend: string | null;
-        threads: number | null;
-        hashes_per_second: string | null;
-        epoch: number | null;
-        job_id: string | null;
-        shares_accepted: number | null;
-        shares_rejected: number | null;
-        updated_at: Date | null;
-        last_seen_at: Date | null;
-        revoked_at: Date | null;
-      }[]>`
+      sql<
+        {
+          rig_id: string;
+          name: string;
+          state: string | null;
+          backend: string | null;
+          threads: number | null;
+          hashes_per_second: string | null;
+          epoch: number | null;
+          job_id: string | null;
+          shares_accepted: number | null;
+          shares_rejected: number | null;
+          updated_at: Date | null;
+          last_seen_at: Date | null;
+          revoked_at: Date | null;
+        }[]
+      >`
         select
           r.id as rig_id, r.name, t.state, t.backend, t.threads, t.hashes_per_second,
           t.epoch, t.job_id, t.shares_accepted, t.shares_rejected, t.updated_at,
@@ -132,14 +423,16 @@ export async function readOperatorStatus(): Promise<OperatorStatus> {
           count(*) filter (where cancelled_at is not null)::int as cancelled
         from jobs
       `,
-      sql<{
-        total: number;
-        pending: number;
-        accepted: number;
-        rejected: number;
-        stale: number;
-        blocked: number;
-      }[]>`
+      sql<
+        {
+          total: number;
+          pending: number;
+          accepted: number;
+          rejected: number;
+          stale: number;
+          blocked: number;
+        }[]
+      >`
         select
           count(*)::int as total,
           count(*) filter (where status in ('pending','received','submitting'))::int as pending,
@@ -164,15 +457,111 @@ export async function readOperatorStatus(): Promise<OperatorStatus> {
       `,
     ]);
 
-  const [nodes, lines, plans, episodes] = await Promise.all([
+  const job = jobRows[0];
+  const diagnosticEpoch = requestedEpoch ?? job?.epoch ?? null;
+
+  // Every per-rig read is scoped to one epoch and bounded (latest job per rig,
+  // five newest verdicts per rig), so `/v1/admin/status` stays an operator
+  // snapshot instead of a table scan of the full share history.
+  const [
+    nodes,
+    lines,
+    plans,
+    episodes,
+    rigNameRows,
+    shareStatusRows,
+    verdictReasonRows,
+    latestVerdictRows,
+    lastJobRows,
+    submissionStateRows,
+    latestSubmissionRows,
+  ] = await Promise.all([
     tableCount("engine_nodes"),
     tableCount("engine_lines"),
     tableCount("engine_plans"),
     tableCount("engine_episodes"),
+    sql<RigNameRow[]>`
+      select distinct r.id::text as rig_id, r.name
+      from rigs r
+      join provider_job_identities pji on pji.rig_id = r.id::text
+      order by r.name
+      limit 200
+    `,
+    sql<ShareStatusCountRow[]>`
+      select pji.rig_id, s.status, count(*)::int as count
+      from shares s
+      join jobs j on j.id = s.job_id
+      join provider_job_identities pji on pji.job_id = s.job_id
+      where j.epoch = ${diagnosticEpoch}
+      group by pji.rig_id, s.status
+    `,
+    sql<VerdictReasonRow[]>`
+      select pji.rig_id, latest.stage, latest.status, latest.reason_code,
+        count(*)::int as count
+      from (
+        select distinct on (v.share_id, v.stage)
+          v.share_id, v.stage, v.status, v.reason_code
+        from verdicts v
+        join shares s on s.id = v.share_id
+        join jobs j on j.id = s.job_id
+        where j.epoch = ${diagnosticEpoch} and v.reason_code is not null
+        order by v.share_id, v.stage, v.revision desc
+      ) latest
+      join shares s on s.id = latest.share_id
+      join provider_job_identities pji on pji.job_id = s.job_id
+      group by pji.rig_id, latest.stage, latest.status, latest.reason_code
+    `,
+    sql<LatestVerdictRow[]>`
+      select rig_id, share_id, job_id, stage, status, final, reason_code,
+        provider_status, score, shift, created_at
+      from (
+        select
+          pji.rig_id, s.id as share_id, s.job_id, v.stage, v.status, v.final,
+          v.reason_code, v.provider_status, v.score::text as score, v.shift,
+          v.created_at,
+          row_number() over (
+            partition by pji.rig_id order by v.created_at desc, v.id desc
+          ) as rank
+        from verdicts v
+        join shares s on s.id = v.share_id
+        join jobs j on j.id = s.job_id
+        join provider_job_identities pji on pji.job_id = s.job_id
+        where j.epoch = ${diagnosticEpoch}
+      ) ranked
+      where rank <= 5
+      order by rig_id, created_at desc
+    `,
+    sql<LastJobRow[]>`
+      select distinct on (pji.rig_id)
+        pji.rig_id, j.id as job_id, j.epoch, j.issued_at, j.deadline_at,
+        j.cancelled_at, j.cancel_reason
+      from provider_job_identities pji
+      join jobs j on j.id = pji.job_id
+      order by pji.rig_id, j.issued_at desc, pji.created_at desc
+    `,
+    sql<SubmissionStateRow[]>`
+      select pji.rig_id, ps.state, count(*)::int as count
+      from provider_submissions ps
+      join shares s on s.id = ps.share_id
+      join jobs j on j.id = s.job_id
+      join provider_job_identities pji on pji.job_id = s.job_id
+      where j.epoch = ${diagnosticEpoch}
+      group by pji.rig_id, ps.state
+    `,
+    sql<LatestSubmissionRow[]>`
+      select distinct on (pji.rig_id)
+        pji.rig_id, ps.state, ps.attempts, ps.provider_status, ps.provider_verdict,
+        ps.submitted_at, ps.finalized_at, ps.next_attempt_at, ps.updated_at, ps.last_error
+      from provider_submissions ps
+      join shares s on s.id = ps.share_id
+      join jobs j on j.id = s.job_id
+      join provider_job_identities pji on pji.job_id = s.job_id
+      where j.epoch = ${diagnosticEpoch}
+      order by pji.rig_id, ps.updated_at desc
+    `,
   ]);
 
   const memory = process.memoryUsage();
-  const job = jobRows[0];
   const shares = shareRows[0];
   const assignments = assignmentRows[0];
   const leases = leaseRows[0];
@@ -236,5 +625,15 @@ export async function readOperatorStatus(): Promise<OperatorStatus> {
       activeLeases: asInt(leases?.active),
     },
     engine: { nodes, lines, plans, episodes },
+    shareDiagnostics: buildShareDiagnostics({
+      epoch: diagnosticEpoch,
+      rigNames: rigNameRows,
+      shareStatuses: shareStatusRows,
+      reasons: verdictReasonRows,
+      latestVerdicts: latestVerdictRows,
+      lastJobs: lastJobRows,
+      submissionStates: submissionStateRows,
+      latestSubmissions: latestSubmissionRows,
+    }),
   };
 }

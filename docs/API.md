@@ -253,6 +253,7 @@ not a hardcoded account; see [AUTH.md](AUTH.md).
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/v1/admin/overview` | User, session and miner counts, system flags, mining status, recent users |
+| GET | `/v1/admin/status` | Operator snapshot: process, readiness, runtime, telemetry, jobs, shares, provider state and per-rig share diagnostics |
 | GET | `/v1/admin/mining/overview?epoch=` | Per-identity jobs/shares, recent candidates, progress and score range |
 | PUT | `/v1/admin/accounting/modes` | Set accounting mode for a user or rig |
 | PUT | `/v1/admin/accounting/identities/{identity}/binding` | Bind an identity to a user (optional rig) |
@@ -276,6 +277,24 @@ requires an operator-supplied external transfer reference; the pool cannot trans
 Admin reads never include tokens or raw provider secrets. `GET /v1/admin/overview` reports SQL
 counts at request time, configuration presence flags and the mining runtime status (including
 machine-readable degraded reasons, never URLs or tokens). `recentUsers` is the 10 newest accounts.
+
+`GET /v1/admin/status` returns `shareDiagnostics` for the newest job epoch (at most 200 rigs that
+have received a job). Each rig entry carries:
+
+- `lastJob`: latest `jobId`, `epoch`, `issuedAt`, `deadline`, `cancelledAt` and `cancelReason`
+  (`replaced`, `expired`, `epoch_closed`, `draining`), across all epochs.
+- `shares.total` and `shares.byStatus`: share counts per durable status (`pending`, `accepted`,
+  `rejected`, `stale`) for the diagnostic epoch.
+- `latestVerdicts`: the five newest verdicts for the epoch, newest first, with `shareId`, `jobId`,
+  `stage` (`pool`/`provider`), `status`, `final`, `reasonCode`, `providerStatus`, `score`, `shift`
+  and `createdAt`. No solution bytes, nonces, user IDs or credentials are returned.
+- `verdictReasons`: counts of the latest revision per share/stage whose `reasonCode` is set (for
+  example `PROVIDER_STALE`, `PROVIDER_UNCOMMITTED`, `SHARE_INVALID`, `SHARE_DUPLICATE`).
+- `providerSubmissions.total`, `byState` and `latest`: submission journal states (`pending`,
+  `submitting`, `awaiting_verdict`, `accepted_uncommitted`, `accepted`, `rejected`, `duplicate`,
+  `stale`, `failed`, `blocked`, `final_conflict`), plus the newest row's attempts, provider
+  status/verdict, timestamps and a truncated `lastError`. Provider tokens are already redacted at
+  the client and endpoint URLs are replaced with `[url]`.
 
 ```json
 {

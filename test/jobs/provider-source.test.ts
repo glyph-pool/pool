@@ -310,7 +310,7 @@ describe("ProviderJobSource", () => {
     expect(oldRow[0]?.cancelReason).toBe("expired");
   });
 
-  it("retires the previous job for the same identity and anchor after a restart", async () => {
+  it("reuses the durable live job after a restart", async () => {
     clock = 3_500_000;
     const instance = await provider();
     const userId = newUser();
@@ -321,16 +321,11 @@ describe("ProviderJobSource", () => {
     clock += 10;
     // A fresh source has no in-memory job cache, like a restarted process.
     const second = await source(instance).snapshotFor({ userId, rigId: "rig-restart" });
-    expect(second.job?.jobId).not.toBe(first.job.jobId);
-    expect(second.job?.anchor.tick).toBe(first.job.anchor.tick);
-    if (!second.job) throw new Error("expected replacement job");
-    rememberJob(second.job);
+    expect(second.job?.jobId).toBe(first.job.jobId);
+    expect(second.job?.deadline).toBe(first.job.deadline);
 
     const oldRow = await db.select().from(jobs).where(eq(jobs.id, first.job.jobId));
-    expect(oldRow[0]?.cancelledAt).not.toBeNull();
-    expect(oldRow[0]?.cancelReason).toBe("replaced");
-    const newRow = await db.select().from(jobs).where(eq(jobs.id, second.job.jobId));
-    expect(newRow[0]?.cancelledAt).toBeNull();
+    expect(oldRow[0]?.cancelledAt).toBeNull();
   });
 
   it("issues a fresh job when a lease is taken over by another rig", async () => {
