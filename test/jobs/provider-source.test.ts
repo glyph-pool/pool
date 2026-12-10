@@ -4,6 +4,7 @@ import { db } from "../../src/db/client.ts";
 import { PostgresAssignmentLeaseStore } from "../../src/jobs/leases.ts";
 import {
   createProviderJobSource,
+  qubicEpochWindow,
   type ProviderJobSourceOptions,
 } from "../../src/jobs/provider-source.ts";
 import {
@@ -118,6 +119,12 @@ function rememberJob(job: { task: { artifactSha256: Uint8Array } }): void {
 }
 
 describe("ProviderJobSource", () => {
+  it("derives the weekly Qubic epoch window ending Wednesday 12:00 UTC", () => {
+    const window = qubicEpochWindow(Date.parse("2026-12-10T16:00:00.000Z"));
+    expect(new Date(window.endsAt).toISOString()).toBe("2026-12-16T12:00:00.000Z");
+    expect(new Date(window.startsAt).toISOString()).toBe("2026-12-09T12:00:00.000Z");
+  });
+
   it("builds a real-shaped root job from provider fixtures and stores a verified artifact", async () => {
     clock = 1_000_000;
     const instance = await provider();

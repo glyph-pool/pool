@@ -169,6 +169,31 @@ function decodePublicKey(seed: PoolAssignmentSeed): Uint8Array | null {
   return bytes.byteLength === 32 ? bytes : null;
 }
 
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Qubic epochs close Wednesday 12:00 UTC. The provider exposes no wall-clock
+ * bounds, so derive the current week from that fixed schedule. The phase still
+ * comes from the provider; these bounds are for operator progress only.
+ */
+export function qubicEpochWindow(now: number): { startsAt: number; endsAt: number } {
+  const date = new Date(now);
+  const end = Date.UTC(
+    date.getUTCFullYear(),
+    date.getUTCMonth(),
+    date.getUTCDate(),
+    12,
+    0,
+    0,
+    0,
+  );
+  const daysUntilWednesday = (3 - date.getUTCDay() + 7) % 7;
+  let endsAt = end + daysUntilWednesday * DAY_MS;
+  if (endsAt <= now) endsAt += WEEK_MS;
+  return { startsAt: endsAt - WEEK_MS, endsAt };
+}
+
 function phaseOf(context: AntContext): "open" | "mining" {
   return context.phase?.name === "mining" ? "mining" : "open";
 }
@@ -346,11 +371,12 @@ export class ProviderJobSource implements JobSource {
   }
 
   #epochState(state: ProviderState, now: number): EpochState {
+    const window = qubicEpochWindow(now);
     return {
       epoch: state.context.epoch,
       phase: phaseOf(state.context),
-      startsAt: now,
-      endsAt: now + Math.max(this.#jobTtlMs, this.#refreshIntervalMs * 2),
+      startsAt: window.startsAt,
+      endsAt: window.endsAt,
     };
   }
 

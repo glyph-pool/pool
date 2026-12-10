@@ -52,18 +52,20 @@ describe("line walker", () => {
         },
       },
       store: {
-        line: () => current,
-        node: (id) => nodes.get(id) ?? null,
-        addNode: (input) => {
+        line: async () => current,
+        node: async (id) => nodes.get(id) ?? null,
+        addNode: async (input) => {
           const added: WalkerNode = { ...input, depth: 1, silentWalks: 0, tags: [] };
           nodes.set(added.id, added);
           return added;
         },
-        setLine: (_id, patch) => Object.assign(current, patch),
-        setNodeSilentWalks: () => {},
-        tagNode: () => {},
-        nodesBelow: () => [],
-        event: () => {},
+        setLine: async (_id, patch) => {
+          Object.assign(current, patch);
+        },
+        setNodeSilentWalks: async () => {},
+        tagNode: async () => {},
+        nodesBelow: async () => [],
+        event: async () => {},
       },
       pool: {
         postJob: async () => {

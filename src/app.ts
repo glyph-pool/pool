@@ -30,6 +30,7 @@ import {
 import { checkReadiness } from "./readiness.ts";
 import { rigRoutes } from "./rigs/routes.ts";
 import { readAccountingMetrics } from "./runtime/accounting.ts";
+import { readOperatorStatus } from "./runtime/operator.ts";
 import { getMiningRuntimeStatus, publicMiningStatus } from "./runtime/status.ts";
 
 const SERVICE_NAME = "glyph-pool";
@@ -455,6 +456,22 @@ export function createApp(): Hono<AppEnv> {
       200,
       { "Cache-Control": "no-store" },
     );
+  });
+
+  app.get("/v1/admin/status", async (c) => {
+    const session = await resolveSession(c);
+    if (!session) return authRequired(c);
+    if (session.user.role !== "admin") {
+      return problem(
+        c,
+        403,
+        "forbidden",
+        "Forbidden",
+        "An admin role is required for this resource.",
+      );
+    }
+    const status = await readOperatorStatus();
+    return c.json(status, 200, { "Cache-Control": "no-store" });
   });
 
   app.get("/v1/admin/mining/overview", async (c) => {

@@ -51,14 +51,16 @@ export interface WalkerProblem<P> {
 }
 
 export interface WalkerStore {
-  line(id: string): WalkerLine | null;
-  node(id: string): WalkerNode | null;
-  addNode(input: Omit<WalkerNode, "depth" | "silentWalks" | "tags"> & { tags?: string[] }): WalkerNode;
-  setLine(id: string, patch: Partial<WalkerLine>): void;
-  setNodeSilentWalks(id: string, walks: number): void;
-  tagNode(id: string, tag: string): void;
-  nodesBelow(identity: string, line: string, maxError: number, excludeTag: string): WalkerNode[];
-  event(kind: string, identity: string | null, text: string): void;
+  line(id: string): Promise<WalkerLine | null>;
+  node(id: string): Promise<WalkerNode | null>;
+  addNode(
+    input: Omit<WalkerNode, "depth" | "silentWalks" | "tags"> & { tags?: string[] },
+  ): Promise<WalkerNode>;
+  setLine(id: string, patch: Partial<WalkerLine>): Promise<void>;
+  setNodeSilentWalks(id: string, walks: number): Promise<void>;
+  tagNode(id: string, tag: string): Promise<void>;
+  nodesBelow(identity: string, line: string, maxError: number, excludeTag: string): Promise<WalkerNode[]>;
+  event(kind: string, identity: string | null, text: string): Promise<void>;
 }
 
 export interface WalkerPool {
@@ -131,17 +133,17 @@ export class Walker<P> {
   }
 
   async run(): Promise<void> {
-    const line = this.#store.line(this.#lineId);
+    const line = await this.#store.line(this.#lineId);
     if (!line) return;
-    const start = this.#store.node(line.tip) ?? this.#store.node(line.start);
+    const start = (await this.#store.node(line.tip)) ?? (await this.#store.node(line.start));
     if (!start) return;
-    this.#setParent(start);
+    await this.#setParent(start);
     if (line.kind === "root" && this.#problem.rootVariants && this.#payload !== null) {
       const variants = this.#problem.rootVariants(this.#payload);
       this.#variants = variants.length > 0 ? variants : [null];
     }
     while (!this.#stopped) {
-      const current = this.#store.line(this.#lineId);
+      const current = await this.#store.line(this.#lineId);
       if (!current || current.state !== "active") break;
       try {
         if (this.#jobId === null) await this.#post();
@@ -150,8 +152,8 @@ export class Walker<P> {
         const results = await this.#pool.results(this.#jobId, this.#since);
         if (results.length > 0) this.#since = Math.max(...results.map((result) => result.t));
         this.#walks += results.length;
-        const gained = this.#ingest(results);
-        if (!gained) this.#afterNoGain(current);
+        const gained = await this.#ingest(results);
+        if (!gained) await this.#afterNoGain(current);
       } catch (error) {
         this.#store.event("warn", this.#identity, `line ${this.#lineId}: pool: ${String(error)}; retrying`);
         this.#jobId = null;
@@ -160,16 +162,16 @@ export class Walker<P> {
     }
   }
 
-  #setParent(node: WalkerNode): void {
+  async #setParent(node: WalkerNode): Promise<void> {
     this.#parent = node;
     this.#payload = this.#problem.decode(node.payload);
     this.#jobId = null;
     this.#walks = node.silentWalks;
   }
 
-  #limit(): number {
+  async #limit(): Promise<number> {
     if (!this.#parent) return Number.POSITIVE_INFINITY;
-    const line = this.#store.line(this.#lineId);
+    const line = await this.#store.line(this.#lineId);
     if (line?.kind === "root") {
       return this.#hooks.maxChildError(this.#identity, this.#parent.id, this.#parent.error);
     }
@@ -178,7 +180,7 @@ export class Walker<P> {
 
   async #post(): Promise<void> {
     if (!this.#payload || !this.#parent) return;
-    const line = this.#store.line(this.#lineId);
+    const line = await this.#store.line(this.#lineId);
     if (!line) return;
     const variant =
       line.kind === "root"
@@ -194,11 +196,11 @@ export class Walker<P> {
     }
   }
 
-  #ingest(results: WalkerResult[]): boolean {
+  async #ingest(results: WalkerResult[]): Promise<boolean> {
     if (!this.#parent || this.#payload === null) return false;
-    const line = this.#store.line(this.#lineId);
+    const line = await this.#store.line(this.#lineId);
     if (!line) return false;
-    const limit = this.#limit();
+    const limit = await this.#limit();
     const isRoot = line.kind === "root";
     const acceptable = results
       .filter((result) => Number.isFinite(result.error) && (isRoot ? result.error <= limit : result.error < limit))
@@ -216,8 +218,8 @@ export class Walker<P> {
         continue;
       }
       const id = this.#hooks.nodeId(this.#identity, this.#parent.id, result.seed, this.#params);
-      if (this.#store.node(id)) continue;
-      const node = this.#store.addNode({
+      if (await this.#store.node(id)) continue;
+      const node = await this.#store.addNode({
         id,
         identity: this.#identity,
         parent: this.#parent.id,
@@ -231,10 +233,10 @@ export class Walker<P> {
       if (bestNew === null || node.error < bestNew.error) bestNew = node;
     }
     if (bestNew === null) return false;
-    const current = this.#store.line(this.#lineId);
-    const tip = current ? this.#store.node(current.tip) : null;
+    const current = await this.#store.line(this.#lineId);
+    const tip = current ? await this.#store.node(current.tip) : null;
     if (!tip || bestNew.error < tip.error) {
-      this.#store.setLine(this.#lineId, {
+      await this.#store.setLine(this.#lineId, {
         tip: bestNew.id,
         ...(current?.kind === "root" ? { kind: "walk" } : {}),
       });
@@ -244,13 +246,13 @@ export class Walker<P> {
         `line ${this.#lineId}: ${tip ? tip.error : "-"} -> ${bestNew.error}`,
       );
     }
-    this.#setParent(bestNew);
+    await this.#setParent(bestNew);
     return true;
   }
 
-  #afterNoGain(line: WalkerLine): void {
+  async #afterNoGain(line: WalkerLine): Promise<void> {
     if (!this.#parent) return;
-    this.#store.setNodeSilentWalks(this.#parent.id, this.#walks);
+    await this.#store.setNodeSilentWalks(this.#parent.id, this.#walks);
     if (line.kind === "root") {
       if (this.#walks >= this.#options.rootVariantWalks * (this.#variantIndex + 1) && this.#variants.length > 1) {
         this.#variantIndex += 1;
@@ -260,25 +262,25 @@ export class Walker<P> {
       return;
     }
     if (this.#walks < this.#options.silentWalks) return;
-    this.#store.tagNode(this.#parent.id, "silent");
-    const tip = this.#store.node(line.tip);
+    await this.#store.tagNode(this.#parent.id, "silent");
+    const tip = await this.#store.node(line.tip);
     if (!tip) return;
-    const candidates = this.#store.nodesBelow(
+    const candidates = await this.#store.nodesBelow(
       this.#identity,
       this.#lineId,
       tip.error + this.#options.failoverMargin,
       "silent",
     );
     if (candidates.length > 0 && candidates[0]) {
-      this.#store.event(
+      await this.#store.event(
         "silent",
         this.#identity,
         `line ${this.#lineId}: parent ${this.#parent.id.slice(0, 8)} silent after ${this.#walks} walks`,
       );
       this.#setParent(candidates[0]);
     } else {
-      this.#store.setLine(this.#lineId, { state: "exhausted" });
-      this.#store.event(
+      await this.#store.setLine(this.#lineId, { state: "exhausted" });
+      await this.#store.event(
         "silent",
         this.#identity,
         `line ${this.#lineId}: every node within ${this.#options.failoverMargin} is silent: exhausted`,
