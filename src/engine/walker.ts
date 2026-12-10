@@ -19,6 +19,7 @@ export interface WalkerNode {
   line: string | null;
   depth: number;
   payload: string;
+  chainRef: string | null;
   silentWalks: number;
   tags: string[];
 }
@@ -69,7 +70,7 @@ export interface WalkerPool {
 }
 
 export interface WalkerHooks {
-  maxChildError(identity: string, parent: string | null, parentError: number): number;
+  maxChildError(identity: string, parentRef: string | null, parentError: number): number;
   enqueue(node: WalkerNode): void;
   sleep(ms: number): Promise<void>;
   now(): number;
@@ -155,16 +156,21 @@ export class Walker<P> {
         const gained = await this.#ingest(results);
         if (!gained) await this.#afterNoGain(current);
       } catch (error) {
-        this.#store.event("warn", this.#identity, `line ${this.#lineId}: pool: ${String(error)}; retrying`);
+        this.#event("warn", `line ${this.#lineId}: pool: ${String(error)}; retrying`);
         this.#jobId = null;
         await this.#hooks.sleep(10_000);
       }
     }
   }
 
+  #event(kind: string, text: string): void {
+    void this.#store.event(kind, this.#identity, text).catch(() => {});
+  }
+
   async #setParent(node: WalkerNode): Promise<void> {
+    const payload = this.#problem.decode(node.payload);
     this.#parent = node;
-    this.#payload = this.#problem.decode(node.payload);
+    this.#payload = payload;
     this.#jobId = null;
     this.#walks = node.silentWalks;
   }
@@ -173,13 +179,13 @@ export class Walker<P> {
     if (!this.#parent) return Number.POSITIVE_INFINITY;
     const line = await this.#store.line(this.#lineId);
     if (line?.kind === "root") {
-      return this.#hooks.maxChildError(this.#identity, this.#parent.id, this.#parent.error);
+      return this.#hooks.maxChildError(this.#identity, this.#parent.chainRef, this.#parent.error);
     }
     return this.#parent.error;
   }
 
   async #post(): Promise<void> {
-    if (!this.#payload || !this.#parent) return;
+    if (this.#payload === null || !this.#parent) return;
     const line = await this.#store.line(this.#lineId);
     if (!line) return;
     const variant =
@@ -192,7 +198,7 @@ export class Walker<P> {
     this.#since = this.#hooks.now() - 1;
     this.#params = params;
     if (posted.told === 0) {
-      this.#store.event("job", this.#identity, `line ${this.#lineId}: job ${posted.jobId} posted, no rig on the lane yet`);
+      this.#event("job", `line ${this.#lineId}: job ${posted.jobId} posted, no rig on the lane yet`);
     }
   }
 
@@ -210,9 +216,8 @@ export class Walker<P> {
     for (const result of acceptable) {
       const replay = this.#problem.replay(this.#payload, result.seed, this.#params);
       if (Math.abs(replay.error - result.error) > 1e-9) {
-        this.#store.event(
+        this.#event(
           "verify",
-          this.#identity,
           `${result.worker} reported ${result.error}, replay ${replay.error}: dropped`,
         );
         continue;
@@ -228,6 +233,7 @@ export class Walker<P> {
         error: replay.error,
         line: this.#lineId,
         payload: this.#problem.encode(replay.payload),
+        chainRef: null,
       });
       this.#hooks.enqueue(node);
       if (bestNew === null || node.error < bestNew.error) bestNew = node;
@@ -240,11 +246,7 @@ export class Walker<P> {
         tip: bestNew.id,
         ...(current?.kind === "root" ? { kind: "walk" } : {}),
       });
-      this.#store.event(
-        "gain",
-        this.#identity,
-        `line ${this.#lineId}: ${tip ? tip.error : "-"} -> ${bestNew.error}`,
-      );
+      this.#event("gain", `line ${this.#lineId}: ${tip ? tip.error : "-"} -> ${bestNew.error}`);
     }
     await this.#setParent(bestNew);
     return true;
@@ -257,7 +259,7 @@ export class Walker<P> {
       if (this.#walks >= this.#options.rootVariantWalks * (this.#variantIndex + 1) && this.#variants.length > 1) {
         this.#variantIndex += 1;
         this.#jobId = null;
-        this.#store.event("root", this.#identity, `line ${this.#lineId}: variant ${this.#variantIndex % this.#variants.length}`);
+        this.#event("root", `line ${this.#lineId}: variant ${this.#variantIndex % this.#variants.length}`);
       }
       return;
     }
@@ -272,7 +274,7 @@ export class Walker<P> {
       "silent",
     );
     if (candidates.length > 0 && candidates[0]) {
-      await this.#store.event(
+      await void this.#store.event(
         "silent",
         this.#identity,
         `line ${this.#lineId}: parent ${this.#parent.id.slice(0, 8)} silent after ${this.#walks} walks`,
@@ -280,13 +282,24 @@ export class Walker<P> {
       this.#setParent(candidates[0]);
     } else {
       await this.#store.setLine(this.#lineId, { state: "exhausted" });
-      await this.#store.event(
+      await void this.#store.event(
         "silent",
         this.#identity,
         `line ${this.#lineId}: every node within ${this.#options.failoverMargin} is silent: exhausted`,
       );
     }
   }
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => `${JSON.stringify(key)}:${canonical(entry)}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value);
 }
 
 export function defaultNodeId(
@@ -296,7 +309,7 @@ export function defaultNodeId(
   params: Record<string, unknown>,
 ): string {
   return createHash("sha1")
-    .update(JSON.stringify([identity, parent, seed, params]))
+    .update(canonical([identity, parent, seed, params]))
     .digest("hex")
     .slice(0, 16);
 }

@@ -28,6 +28,7 @@ function node(id: string, error: number): WalkerNode {
     line: "line",
     depth: 0,
     payload: JSON.stringify({ value: error }),
+    chainRef: null,
     silentWalks: 0,
     tags: [],
   };

@@ -18,6 +18,15 @@ export interface Plan {
   predicted: number[];
 }
 
+export function planFinal(plan: Plan): number | null {
+  return plan.predicted.length > 0 ? plan.predicted[plan.predicted.length - 1]! : null;
+}
+
+export function planIsStashed(plan: Plan, bestError: number, minGain: number): boolean {
+  const final = planFinal(plan);
+  return final !== null && final <= bestError - minGain;
+}
+
 export interface PlannerProblem<P> {
   error(payload: P): number;
   candidateDesigns(payload: P, limit: number): Design[];
@@ -35,6 +44,8 @@ export interface GreedyPlannerOptions {
 }
 
 export const DEFAULT_GREEDY: GreedyPlannerOptions = { beam: 1, width: 8, depth: 10 };
+
+export class PlannerUnsupported extends Error {}
 
 interface Beam<P> {
   error: number;
@@ -69,8 +80,11 @@ export class GreedyPlanner<P> implements Planner<P> {
           let candidate: P;
           try {
             candidate = this.#problem.apply(beam.payload, design);
-          } catch {
-            return { startNode, steps: [], predicted: [] };
+          } catch (error) {
+            if (error instanceof PlannerUnsupported) {
+              return { startNode, steps: [], predicted: [] };
+            }
+            throw error;
           }
           const error = this.#problem.error(candidate);
           if (error < beam.error) {

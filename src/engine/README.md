@@ -8,11 +8,17 @@ problem, store, pool and clock.
 |---|---|---|
 | `allocator.ts` | `engine/allocator.py` | Ported and tested |
 | `doctor.ts` | `engine/doctor.py` | Ported and tested |
-| `walker.ts` | `engine/walker.py` | Ported and tested |
-| `planner.ts` | `engine/plans.py`, `engine/defaults.py` GreedyPlanner | Ported and tested |
+| `walker.ts` | `engine/walker.py` | Ported and tested; async store |
+| `planner.ts` | `engine/plans.py`, GreedyPlanner | Beam ported; plan acceptance/executor still pending |
 | `crafter.ts` | `engine/crafting.py` | Ported and tested |
+| `schema.ts`, `store.ts` | `engine/store.py` | Postgres persistence, not yet wired to a runtime |
 
-The Qubic-specific `Decoupler`, `QubicPlanner`, `QubicCrafter` and
-`RootVariants` adapters are the next layer. The scorer already exposes
-`ann_shape` and exact `probe` for the decoupling planner; the CUDA batch scorer
+Integration is deliberately not claimed. The current pool is a provider-backed
+GPP/1 share pool with one identity lease per rig; the prototype assumes
+pool-owned lanes with per-line jobs and result streams. Before the engine can
+run, the pool needs a line/job adapter and a result adapter. The review in
+`docs/designs/engine-fit-review.md` records the blockers; do not start a
+runtime against the current job source.
+
+The scorer already exposes `ann_shape` and exact `probe`; the CUDA batch scorer
 is independent of this domain.

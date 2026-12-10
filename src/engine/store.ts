@@ -48,6 +48,7 @@ function mapNode(row: typeof engineNodes.$inferSelect): WalkerNode {
     line: row.line,
     depth: row.depth,
     payload: row.payload,
+    chainRef: row.chainRef,
     silentWalks: row.silentWalks,
     tags: tags(row.tags),
   };
@@ -91,6 +92,7 @@ export class EngineStore implements WalkerStore {
         line: input.line,
         depth: parent ? parent.depth + 1 : 0,
         payload: input.payload,
+        chainRef: input.chainRef,
         tags: (input.tags ?? []).join(","),
       })
       .onConflictDoNothing({ target: engineNodes.id })
@@ -167,7 +169,14 @@ export class EngineStore implements WalkerStore {
       })
       .onConflictDoUpdate({
         target: engineLines.id,
-        set: { state: "active", start: input.start, tip: input.start, variant: input.variant },
+        set: {
+          state: "active",
+          start: input.start,
+          tip: input.start,
+          variant: input.variant,
+          createdAt: new Date(),
+          lastGainAt: new Date(),
+        },
       })
       .returning();
     return mapLine(rows[0]!);

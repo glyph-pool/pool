@@ -65,8 +65,8 @@ export class CraftQueue<P> {
   readonly #hooks: CraftHooks;
   readonly #budgetMs: number;
   readonly #pending: Pending[] = [];
+  readonly #busy = new Set<string>();
   #sequence = 0;
-  #active = 0;
 
   constructor(options: {
     workers: CraftWorker[];
@@ -154,21 +154,21 @@ export class CraftQueue<P> {
   }
 
   #drain(): void {
-    while (this.#active < this.#workers.length && this.#pending.length > 0) {
-      const pending = this.#pending.shift();
-      if (!pending) return;
-      const worker = this.#workers[this.#active % this.#workers.length];
-      if (!worker) return;
-      this.#active += 1;
+    for (;;) {
+      const worker = this.#workers.find((candidate) => !this.#busy.has(candidate.id));
+      const pending = this.#pending[0];
+      if (!worker || !pending) return;
+      this.#pending.shift();
+      this.#busy.add(worker.id);
       void worker
         .craft(pending.request)
         .then((seeds) => pending.resolve(seeds))
         .catch((error: unknown) => {
-          this.#hooks.event("craft", pending.request.identity, `${worker.id}: ${String(error)}`);
+          void this.#hooks.event("craft", pending.request.identity, `${worker.id}: ${String(error)}`);
           pending.resolve([]);
         })
         .finally(() => {
-          this.#active -= 1;
+          this.#busy.delete(worker.id);
           this.#drain();
         });
     }
