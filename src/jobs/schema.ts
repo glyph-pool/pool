@@ -170,6 +170,8 @@ export const rigTelemetry = pgTable(
     windowMs: integer("window_ms").notNull(),
     hashesPerSecond: text("hashes_per_second").notNull(),
     devices: text("devices").notNull(),
+    /** JSON-encoded advisory miner diagnostics (`MinerDetailsPayload`); null when absent. */
+    details: text("details"),
     backend: text("backend"),
     threads: integer("threads"),
     jobId: text("job_id"),

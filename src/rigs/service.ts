@@ -1,7 +1,12 @@
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/client.ts";
-import { type AccountingMode, resolveRigModes } from "../ledger/service.ts";
 import { rigTelemetry } from "../jobs/schema.ts";
+import { type AccountingMode, resolveRigModes } from "../ledger/service.ts";
+import {
+  type HashrateDevice,
+  type MinerDetailsPayload,
+  minerDetailsPayloadSchema,
+} from "../protocol/messages.ts";
 import { rigs } from "./schema.ts";
 import { generateRigToken } from "./token.ts";
 
@@ -20,7 +25,8 @@ export interface RigTelemetrySummary {
   sampledAt: Date;
   windowMs: number;
   hashesPerSecond: string;
-  devices: { id: string; hashesPerSecond: string }[];
+  devices: HashrateDevice[];
+  details: MinerDetailsPayload | null;
   backend: string | null;
   threads: number | null;
   jobId: string | null;
@@ -112,6 +118,7 @@ export async function listRigs(userId: string): Promise<RigListing[]> {
         windowMs: row.windowMs,
         hashesPerSecond: row.hashesPerSecond,
         devices: parseDevices(row.devices),
+        details: parseDetails(row.details),
         backend: row.backend,
         threads: row.threads,
         jobId: row.jobId,
@@ -136,28 +143,75 @@ export async function listRigs(userId: string): Promise<RigListing[]> {
   }));
 }
 
-function parseDevices(raw: string): RigTelemetrySummary["devices"] {
+function optionalNumber(value: unknown, maximum = Number.POSITIVE_INFINITY): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= maximum
+    ? value
+    : undefined;
+}
+
+function optionalInteger(value: unknown): number | undefined {
+  return typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= 4_294_967_295
+    ? value
+    : undefined;
+}
+
+function parseDevice(value: unknown): HashrateDevice | null {
+  if (typeof value !== "object" || value === null) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.id !== "string" || typeof record.hashesPerSecond !== "string") return null;
+  const device: HashrateDevice = {
+    id: record.id,
+    hashesPerSecond: record.hashesPerSecond,
+  };
+  if (record.kind === "cpu" || record.kind === "gpu") device.kind = record.kind;
+  if (typeof record.model === "string" && record.model.length > 0) device.model = record.model;
+  const utilizationPercent = optionalNumber(record.utilizationPercent, 100);
+  if (utilizationPercent !== undefined) device.utilizationPercent = utilizationPercent;
+  const temperatureC = optionalNumber(record.temperatureC, 200);
+  if (temperatureC !== undefined) device.temperatureC = temperatureC;
+  const powerW = optionalNumber(record.powerW);
+  if (powerW !== undefined) device.powerW = powerW;
+  const fanPercent = optionalNumber(record.fanPercent, 100);
+  if (fanPercent !== undefined) device.fanPercent = fanPercent;
+  const fanRpm = optionalInteger(record.fanRpm);
+  if (fanRpm !== undefined) device.fanRpm = fanRpm;
+  const coreClockMhz = optionalInteger(record.coreClockMhz);
+  if (coreClockMhz !== undefined) device.coreClockMhz = coreClockMhz;
+  const memoryClockMhz = optionalInteger(record.memoryClockMhz);
+  if (memoryClockMhz !== undefined) device.memoryClockMhz = memoryClockMhz;
+  const memoryUsedMb = optionalInteger(record.memoryUsedMb);
+  if (memoryUsedMb !== undefined) device.memoryUsedMb = memoryUsedMb;
+  const memoryTotalMb = optionalInteger(record.memoryTotalMb);
+  if (memoryTotalMb !== undefined) device.memoryTotalMb = memoryTotalMb;
+  const threads = optionalInteger(record.threads);
+  if (threads !== undefined) device.threads = threads;
+  return device;
+}
+
+export function parseDevices(raw: string): RigTelemetrySummary["devices"] {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.flatMap((value) => {
-      if (
-        typeof value === "object" &&
-        value !== null &&
-        typeof (value as { id?: unknown }).id === "string" &&
-        typeof (value as { hashesPerSecond?: unknown }).hashesPerSecond === "string"
-      ) {
-        return [
-          {
-            id: (value as { id: string }).id,
-            hashesPerSecond: (value as { hashesPerSecond: string }).hashesPerSecond,
-          },
-        ];
-      }
-      return [];
+      const device = parseDevice(value);
+      return device === null ? [] : [device];
     });
   } catch {
     return [];
+  }
+}
+
+/** Stored advisory diagnostics; malformed JSON or shape yields `null`. */
+export function parseDetails(raw: string | null): MinerDetailsPayload | null {
+  if (raw === null) return null;
+  try {
+    const parsed = minerDetailsPayloadSchema.safeParse(JSON.parse(raw) as unknown);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
   }
 }
 

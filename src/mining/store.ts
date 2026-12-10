@@ -1,10 +1,11 @@
 import { and, asc, desc, eq, gt, gte, inArray, or, sql } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { type Db, db } from "../db/client.ts";
+import { rigTelemetry } from "../jobs/schema.ts";
+import type { HashrateDevice, MinerDetailsPayload } from "../protocol/messages.ts";
 import { bytesToHex, sha256 } from "./hash.ts";
 import { assertServableJob, jobPayloadHash, miningJobFromPayload } from "./job.ts";
 import { type JobRow, jobs, type ShareRow, shares, type VerdictRow, verdicts } from "./schema.ts";
-import { rigTelemetry } from "../jobs/schema.ts";
 import type { EpochState, MiningJob } from "./types.ts";
 
 export type ShareStatus = "pending" | "accepted" | "rejected" | "stale";
@@ -104,7 +105,8 @@ export interface RigTelemetryInput {
   sampledAt: Date;
   windowMs: number;
   hashesPerSecond: string;
-  devices: readonly { id: string; hashesPerSecond: string }[];
+  devices: readonly HashrateDevice[];
+  details?: MinerDetailsPayload | undefined;
   backend?: string | undefined;
   threads?: number | undefined;
   jobId?: string | undefined;
@@ -451,6 +453,7 @@ export class PostgresMiningStore implements MiningStore {
         windowMs: input.windowMs,
         hashesPerSecond: input.hashesPerSecond,
         devices: JSON.stringify(input.devices),
+        details: input.details === undefined ? null : JSON.stringify(input.details),
         backend: input.backend ?? null,
         threads: input.threads ?? null,
         jobId: input.jobId ?? null,
@@ -470,6 +473,7 @@ export class PostgresMiningStore implements MiningStore {
           windowMs: input.windowMs,
           hashesPerSecond: input.hashesPerSecond,
           devices: JSON.stringify(input.devices),
+          details: input.details === undefined ? null : JSON.stringify(input.details),
           backend: input.backend ?? null,
           threads: input.threads ?? null,
           jobId: input.jobId ?? null,

@@ -244,4 +244,109 @@ describe("GPP/1 codec conformance", () => {
       expect(ulid()).toMatch(ULID_PATTERN);
     }
   });
+
+  it("normalizes optional hashrate device telemetry", () => {
+    const payload = parsePayload("hashrate", {
+      sampledAt: 1_765_278_005_000,
+      windowMs: 1_000,
+      hashesPerSecond: "123.4",
+      devices: [
+        {
+          id: "cpu",
+          hashesPerSecond: "0.0",
+          kind: "cpu",
+          model: "AMD Ryzen 9 7950X",
+          utilizationPercent: "42.5",
+          temperatureC: "61.0",
+          powerW: "125.3",
+          coreClockMhz: 5_200,
+          threads: 32,
+        },
+        {
+          id: "gpu0",
+          hashesPerSecond: "123.4",
+          kind: "gpu",
+          utilizationPercent: "98",
+          temperatureC: "72.0",
+          powerW: "410.5",
+          fanPercent: "55.0",
+          fanRpm: 1_450,
+          memoryClockMhz: 10_501,
+          memoryUsedMb: 2_048,
+          memoryTotalMb: 24_576,
+        },
+      ],
+    });
+    expect(payload.devices?.[0]).toMatchObject({
+      kind: "cpu",
+      model: "AMD Ryzen 9 7950X",
+      utilizationPercent: 42.5,
+      temperatureC: 61,
+      powerW: 125.3,
+      coreClockMhz: 5_200,
+      threads: 32,
+    });
+    expect(payload.devices?.[1]).toMatchObject({
+      utilizationPercent: 98,
+      fanPercent: 55,
+      fanRpm: 1_450,
+      memoryClockMhz: 10_501,
+      memoryUsedMb: 2_048,
+      memoryTotalMb: 24_576,
+    });
+    expect(payload.devices?.[0]).not.toHaveProperty("fanRpm");
+
+    expect(() =>
+      parsePayload("hashrate", {
+        sampledAt: 1_765_278_005_000,
+        windowMs: 1_000,
+        hashesPerSecond: "1",
+        devices: [{ id: "cpu", hashesPerSecond: "1", utilizationPercent: "142.5" }],
+      }),
+    ).toThrow();
+  });
+
+  it("normalizes miner details and drops malformed ones", () => {
+    const payload = parsePayload("hashrate", {
+      sampledAt: 1_765_278_005_000,
+      windowMs: 1_000,
+      hashesPerSecond: "123.4",
+      details: {
+        algorithm: "bpp9000/1.0.0",
+        endpoint: "wss://api.pool.glyphq.org/gpp/v1",
+        uptimeSeconds: 3_600,
+        attempts: 123_456,
+        candidates: 12,
+        bestScore: "4100",
+        shares: { inflight: 1, queued: 2, stale: 0, duplicates: 0, providerPending: 1 },
+        jobDeadline: 1_765_389_600_000,
+        phase: "mining",
+        poolThreshold: "4350",
+        networkThreshold: "3504",
+        rttMs: "42.5",
+      },
+    });
+    expect(payload.details).toEqual({
+      algorithm: "bpp9000/1.0.0",
+      endpoint: "wss://api.pool.glyphq.org/gpp/v1",
+      uptimeSeconds: 3_600,
+      attempts: 123_456,
+      candidates: 12,
+      bestScore: "4100",
+      shares: { inflight: 1, queued: 2, stale: 0, duplicates: 0, providerPending: 1 },
+      jobDeadline: 1_765_389_600_000,
+      phase: "mining",
+      poolThreshold: "4350",
+      networkThreshold: "3504",
+      rttMs: 42.5,
+    });
+
+    const malformed = parsePayload("hashrate", {
+      sampledAt: 1_765_278_005_000,
+      windowMs: 1_000,
+      hashesPerSecond: "1",
+      details: { phase: "paused", rttMs: 42.5 },
+    });
+    expect(malformed.details).toBeUndefined();
+  });
 });

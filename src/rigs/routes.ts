@@ -170,6 +170,7 @@ function serializeRig(
                   windowMs: rig.telemetry.windowMs,
                   hashesPerSecond: rig.telemetry.hashesPerSecond,
                   devices: rig.telemetry.devices,
+                  details: rig.telemetry.details,
                   backend: rig.telemetry.backend,
                   threads: rig.telemetry.threads,
                   jobId: rig.telemetry.jobId,

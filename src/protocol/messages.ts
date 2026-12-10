@@ -169,19 +169,101 @@ export const difficultyPayloadSchema = z.object({
   effectiveFrom: timestamp,
 });
 
+const hwPercent = z
+  .string()
+  .regex(DECIMAL_FRACTION_PATTERN, "must be a decimal fraction string")
+  .transform(Number)
+  .refine((value) => value >= 0 && value <= 100, "must be between 0 and 100");
+
+const hwTemperature = z
+  .string()
+  .regex(DECIMAL_FRACTION_PATTERN, "must be a decimal fraction string")
+  .transform(Number)
+  .refine((value) => value >= 0 && value <= 200, "must be between 0 and 200");
+
+const hwWatts = z
+  .string()
+  .regex(DECIMAL_FRACTION_PATTERN, "must be a decimal fraction string")
+  .transform(Number)
+  .refine((value) => value >= 0, "must be non-negative");
+
+const hwInteger = z.number().int().min(0).max(4_294_967_295);
+
+/**
+ * One hardware device on a `hashrate` payload. Fractional metrics arrive as
+ * decimal-fraction strings (GPP/1 has no floats) and are normalized to numbers
+ * for the telemetry row and API.
+ */
+export const hashrateDeviceSchema = z.object({
+  id: z.string().min(1).max(64),
+  hashesPerSecond: decimalFraction,
+  kind: z.enum(["cpu", "gpu"]).optional(),
+  model: z.string().min(1).max(128).optional(),
+  utilizationPercent: hwPercent.optional(),
+  temperatureC: hwTemperature.optional(),
+  powerW: hwWatts.optional(),
+  fanPercent: hwPercent.optional(),
+  fanRpm: hwInteger.optional(),
+  coreClockMhz: hwInteger.optional(),
+  memoryClockMhz: hwInteger.optional(),
+  memoryUsedMb: hwInteger.optional(),
+  memoryTotalMb: hwInteger.optional(),
+  threads: hwInteger.optional(),
+});
+
+/**
+ * Normalized miner diagnostics as stored in `rig_telemetry.details` and
+ * returned by `/v1/rigs`. Fractional metrics are already numbers here.
+ */
+export const minerDetailsPayloadSchema = z.object({
+  algorithm: z.string().min(1).max(128).optional(),
+  endpoint: z.string().min(1).max(256).optional(),
+  uptimeSeconds: z.number().int().min(0).optional(),
+  attempts: z.number().int().min(0).optional(),
+  candidates: z.number().int().min(0).optional(),
+  bestScore: decimal.optional(),
+  shares: z
+    .object({
+      inflight: z.number().int().min(0).optional(),
+      queued: z.number().int().min(0).optional(),
+      stale: z.number().int().min(0).optional(),
+      duplicates: z.number().int().min(0).optional(),
+      providerPending: z.number().int().min(0).optional(),
+    })
+    .optional(),
+  jobDeadline: timestamp.optional(),
+  phase: z.enum(["open", "mining", "closing", "closed"]).optional(),
+  poolThreshold: decimal.optional(),
+  networkThreshold: decimal.optional(),
+  rttMs: z.number().finite().min(0).optional(),
+});
+
+export type MinerDetailsPayload = z.infer<typeof minerDetailsPayloadSchema>;
+
+/** Wire shape: GPP/1 has no floats, so `rttMs` arrives as a decimal-fraction string. */
+const minerDetailsWireSchema = minerDetailsPayloadSchema.extend({
+  rttMs: z
+    .string()
+    .regex(DECIMAL_FRACTION_PATTERN, "must be a decimal fraction string")
+    .transform(Number)
+    .refine((value) => Number.isFinite(value), "must be a finite number")
+    .optional(),
+});
+
+/**
+ * Diagnostics are advisory, so a malformed `details` object is dropped instead
+ * of failing the whole hashrate report.
+ */
+function parseMinerDetails(value: unknown): MinerDetailsPayload | undefined {
+  const parsed = minerDetailsWireSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
 const hashrateSchema = z.object({
   sampledAt: timestamp,
   windowMs: z.number().int().min(1_000).max(3_600_000),
   hashesPerSecond: decimalFraction,
-  devices: z
-    .array(
-      z.object({
-        id: z.string().min(1).max(64),
-        hashesPerSecond: decimalFraction,
-      }),
-    )
-    .max(16)
-    .optional(),
+  devices: z.array(hashrateDeviceSchema).max(16).optional(),
   backend: z.enum(["cpu", "gpu", "auto"]).optional(),
   threads: z.number().int().min(1).max(256).optional(),
   jobId: z.string().min(1).max(128).optional(),
@@ -195,6 +277,7 @@ const hashrateSchema = z.object({
   state: z.enum(["running", "idle", "error"]).optional(),
   errorCode: z.string().min(1).max(64).optional(),
   errorMessage: z.string().min(1).max(256).optional(),
+  details: z.unknown().transform(parseMinerDetails).optional(),
 });
 
 export const sharePayloadSchema = z.object({
@@ -316,6 +399,7 @@ export type JobCancelPayload = z.infer<typeof jobCancelPayloadSchema>;
 export type DifficultyPayload = z.infer<typeof difficultyPayloadSchema>;
 export type SharePayload = z.infer<typeof sharePayloadSchema>;
 export type VerdictPayload = z.infer<typeof verdictPayloadSchema>;
+export type HashrateDevice = z.infer<typeof hashrateDeviceSchema>;
 export type HashratePayload = z.infer<typeof hashratePayloadSchema>;
 export type CreditPayload = z.infer<typeof creditPayloadSchema>;
 export type StatsPayload = z.infer<typeof statsPayloadSchema>;

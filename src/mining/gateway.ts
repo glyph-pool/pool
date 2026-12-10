@@ -34,6 +34,8 @@ import { ulid } from "../protocol/ids.ts";
 import type {
   ClosePayload,
   ErrorPayload,
+  HashrateDevice,
+  MinerDetailsPayload,
   PayloadByType,
   PongPayload,
   SharePayload,
@@ -162,7 +164,8 @@ interface SessionState {
     sampledAt: number;
     windowMs: number;
     hashesPerSecond: string;
-    devices: readonly { id: string; hashesPerSecond: string }[];
+    devices: readonly HashrateDevice[];
+    details: MinerDetailsPayload | null;
     backend: string | null;
     threads: number | null;
     jobId: string | null;
@@ -1793,6 +1796,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       windowMs: envelope.payload.windowMs,
       hashesPerSecond: envelope.payload.hashesPerSecond,
       devices: envelope.payload.devices ?? [],
+      details: envelope.payload.details ?? null,
       backend: envelope.payload.backend ?? null,
       threads: envelope.payload.threads ?? null,
       jobId: envelope.payload.jobId ?? null,
@@ -1812,6 +1816,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
           windowMs: envelope.payload.windowMs,
           hashesPerSecond: envelope.payload.hashesPerSecond,
           devices: envelope.payload.devices ?? [],
+          details: envelope.payload.details,
           backend: envelope.payload.backend,
           threads: envelope.payload.threads,
           jobId: envelope.payload.jobId,

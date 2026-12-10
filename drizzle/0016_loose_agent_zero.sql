@@ -1,0 +1,1 @@
+ALTER TABLE "rig_telemetry" ADD COLUMN "details" text;

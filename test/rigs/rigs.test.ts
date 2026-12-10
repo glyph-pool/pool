@@ -7,7 +7,9 @@ import { app } from "../../src/app.ts";
 import { env } from "../../src/config.ts";
 import { closeDatabase, db } from "../../src/db/client.ts";
 import { user } from "../../src/db/schema.ts";
+import { rigTelemetry } from "../../src/jobs/schema.ts";
 import { setMode } from "../../src/ledger/service.ts";
+import { miningStore } from "../../src/mining/store.ts";
 import { authenticateRigToken } from "../../src/rigs/auth.ts";
 import { consumeRateLimit } from "../../src/rigs/rate-limit.ts";
 import { rigRateLimits, rigs } from "../../src/rigs/schema.ts";
@@ -181,6 +183,85 @@ describe("rig credentials", () => {
 
     expect(byId.get(first.body.rig.id)?.mode).toBe("pplns");
     expect(byId.get(second.body.rig.id)?.mode).toBe("solo");
+  });
+
+  it("returns miner telemetry details as a parsed object", async () => {
+    const session = await createUserWithSession();
+    const { body } = await createRig(session, "telemetry-rig");
+    const sampledAt = new Date();
+
+    await miningStore.saveTelemetry({
+      rigId: body.rig.id,
+      epoch: 42,
+      sampledAt,
+      windowMs: 1_000,
+      hashesPerSecond: "123.4",
+      devices: [{ id: "cpu", hashesPerSecond: "123.4" }],
+      details: {
+        algorithm: "bpp9000/1.0.0",
+        endpoint: "wss://api.pool.glyphq.org/gpp/v1",
+        uptimeSeconds: 3_600,
+        attempts: 123_456,
+        candidates: 12,
+        bestScore: "4100",
+        shares: { inflight: 1, queued: 2, stale: 0, duplicates: 0, providerPending: 1 },
+        jobDeadline: 1_765_389_600_000,
+        phase: "mining",
+        poolThreshold: "4350",
+        networkThreshold: "3504",
+        rttMs: 42.5,
+      },
+      backend: "cpu",
+      threads: 8,
+      jobId: "01J0JOB",
+      shares: { submitted: 3, accepted: 1, rejected: 1 },
+      state: "running",
+    });
+
+    const response = await appRequest("/v1/rigs", authed(session));
+    expect(response.status).toBe(200);
+    const list = (await response.json()) as {
+      rigs: Array<{ id: string; telemetry: { details: unknown; sampledAt: string } | null }>;
+    };
+    const rig = list.rigs.find((row) => row.id === body.rig.id);
+    expect(rig?.telemetry?.sampledAt).toBe(sampledAt.toISOString());
+    expect(rig?.telemetry?.details).toEqual({
+      algorithm: "bpp9000/1.0.0",
+      endpoint: "wss://api.pool.glyphq.org/gpp/v1",
+      uptimeSeconds: 3_600,
+      attempts: 123_456,
+      candidates: 12,
+      bestScore: "4100",
+      shares: { inflight: 1, queued: 2, stale: 0, duplicates: 0, providerPending: 1 },
+      jobDeadline: 1_765_389_600_000,
+      phase: "mining",
+      poolThreshold: "4350",
+      networkThreshold: "3504",
+      rttMs: 42.5,
+    });
+  });
+
+  it("returns null details when the stored JSON is malformed", async () => {
+    const session = await createUserWithSession();
+    const { body } = await createRig(session, "malformed-telemetry");
+    await db.insert(rigTelemetry).values({
+      rigId: body.rig.id,
+      epoch: 42,
+      sampledAt: new Date(),
+      windowMs: 1_000,
+      hashesPerSecond: "1",
+      devices: JSON.stringify([]),
+      details: "{not json",
+      updatedAt: new Date(),
+    });
+
+    const response = await appRequest("/v1/rigs", authed(session));
+    expect(response.status).toBe(200);
+    const list = (await response.json()) as {
+      rigs: Array<{ id: string; telemetry: { details: unknown } | null }>;
+    };
+    const rig = list.rigs.find((row) => row.id === body.rig.id);
+    expect(rig?.telemetry?.details).toBeNull();
   });
 
   it("renames an owned rig without leaking the credential", async () => {
