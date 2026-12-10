@@ -1,6 +1,7 @@
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/client.ts";
 import { type AccountingMode, resolveRigModes } from "../ledger/service.ts";
+import { rigTelemetry } from "../jobs/schema.ts";
 import { rigs } from "./schema.ts";
 import { generateRigToken } from "./token.ts";
 
@@ -14,9 +15,18 @@ export interface RigSummary {
   rotatedAt: Date | null;
 }
 
+export interface RigTelemetrySummary {
+  epoch: number;
+  sampledAt: Date;
+  windowMs: number;
+  hashesPerSecond: string;
+  devices: { id: string; hashesPerSecond: string }[];
+}
+
 /** A rig listing row plus the effective mode for that rig. */
 export interface RigListing extends RigSummary {
   mode: AccountingMode;
+  telemetry: RigTelemetrySummary | null;
 }
 
 export type RigOperationResult =
@@ -81,11 +91,53 @@ export async function listRigs(userId: string): Promise<RigListing[]> {
     .where(eq(rigs.userId, userId))
     .orderBy(desc(rigs.createdAt), desc(rigs.id));
 
-  const modes = await resolveRigModes(
-    userId,
-    rows.map((row) => row.id),
+  const ids = rows.map((row) => row.id);
+  const modes = await resolveRigModes(userId, ids);
+  const telemetry = ids.length
+    ? await db.select().from(rigTelemetry).where(inArray(rigTelemetry.rigId, ids))
+    : [];
+  const telemetryByRig = new Map(
+    telemetry.map((row) => [
+      row.rigId,
+      {
+        epoch: row.epoch,
+        sampledAt: row.sampledAt,
+        windowMs: row.windowMs,
+        hashesPerSecond: row.hashesPerSecond,
+        devices: parseDevices(row.devices),
+      } satisfies RigTelemetrySummary,
+    ]),
   );
-  return rows.map((row) => ({ ...row, mode: modes.get(row.id) ?? "pplns" }));
+  return rows.map((row) => ({
+    ...row,
+    mode: modes.get(row.id) ?? "pplns",
+    telemetry: telemetryByRig.get(row.id) ?? null,
+  }));
+}
+
+function parseDevices(raw: string): RigTelemetrySummary["devices"] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((value) => {
+      if (
+        typeof value === "object" &&
+        value !== null &&
+        typeof (value as { id?: unknown }).id === "string" &&
+        typeof (value as { hashesPerSecond?: unknown }).hashesPerSecond === "string"
+      ) {
+        return [
+          {
+            id: (value as { id: string }).id,
+            hashesPerSecond: (value as { hashesPerSecond: string }).hashesPerSecond,
+          },
+        ];
+      }
+      return [];
+    });
+  } catch {
+    return [];
+  }
 }
 
 /** Rename an active rig owned by `userId`. */

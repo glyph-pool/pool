@@ -161,6 +161,7 @@ interface SessionState {
     sampledAt: number;
     windowMs: number;
     hashesPerSecond: string;
+    devices: readonly { id: string; hashesPerSecond: string }[];
   } | null;
   epoch: EpochState | null;
   difficulty: MiningDifficulty | null;
@@ -1776,7 +1777,24 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       sampledAt: envelope.payload.sampledAt,
       windowMs: envelope.payload.windowMs,
       hashesPerSecond: envelope.payload.hashesPerSecond,
+      devices: envelope.payload.devices ?? [],
     };
+    if (state.rigId && state.epoch) {
+      const rigId = state.rigId;
+      const epoch = state.epoch.epoch;
+      void store
+        .saveTelemetry({
+          rigId,
+          epoch,
+          sampledAt: new Date(envelope.payload.sampledAt * 1000),
+          windowMs: envelope.payload.windowMs,
+          hashesPerSecond: envelope.payload.hashesPerSecond,
+          devices: envelope.payload.devices ?? [],
+        })
+        .catch(() => {
+          // Telemetry is advisory; never fail a mining session on a write.
+        });
+    }
   }
 
   function handlePing(state: SessionState, envelope: Extract<Envelope, { type: "ping" }>): void {

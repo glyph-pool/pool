@@ -4,6 +4,7 @@ import { type Db, db } from "../db/client.ts";
 import { bytesToHex, sha256 } from "./hash.ts";
 import { assertServableJob, jobPayloadHash, miningJobFromPayload } from "./job.ts";
 import { type JobRow, jobs, type ShareRow, shares, type VerdictRow, verdicts } from "./schema.ts";
+import { rigTelemetry } from "../jobs/schema.ts";
 import type { EpochState, MiningJob } from "./types.ts";
 
 export type ShareStatus = "pending" | "accepted" | "rejected" | "stale";
@@ -96,6 +97,16 @@ export interface VerdictCursor {
   id: string;
 }
 
+/** Latest GPP/1 hashrate snapshot reported by a rig. */
+export interface RigTelemetryInput {
+  rigId: string;
+  epoch: number;
+  sampledAt: Date;
+  windowMs: number;
+  hashesPerSecond: string;
+  devices: readonly { id: string; hashesPerSecond: string }[];
+}
+
 export interface FinalVerdictRecord {
   clientShareId: string;
   verdict: StoredVerdict;
@@ -120,6 +131,7 @@ export interface MiningStore {
     limit: number,
   ): Promise<FinalVerdictRecord[]>;
   creditSnapshot(userId: string, epoch: number): Promise<CreditSnapshot>;
+  saveTelemetry(input: RigTelemetryInput): Promise<void>;
 }
 
 function mapJob(row: JobRow): StoredJob {
@@ -420,6 +432,31 @@ export class PostgresMiningStore implements MiningStore {
       clientShareId: row.clientShareId,
       verdict: mapVerdict(row.verdict),
     }));
+  }
+
+  async saveTelemetry(input: RigTelemetryInput): Promise<void> {
+    await this.#database
+      .insert(rigTelemetry)
+      .values({
+        rigId: input.rigId,
+        epoch: input.epoch,
+        sampledAt: input.sampledAt,
+        windowMs: input.windowMs,
+        hashesPerSecond: input.hashesPerSecond,
+        devices: JSON.stringify(input.devices),
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: rigTelemetry.rigId,
+        set: {
+          epoch: input.epoch,
+          sampledAt: input.sampledAt,
+          windowMs: input.windowMs,
+          hashesPerSecond: input.hashesPerSecond,
+          devices: JSON.stringify(input.devices),
+          updatedAt: new Date(),
+        },
+      });
   }
 
   async creditSnapshot(userId: string, epoch: number): Promise<CreditSnapshot> {

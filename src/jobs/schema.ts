@@ -13,6 +13,7 @@ import {
   uuid,
 } from "drizzle-orm/pg-core";
 import { jobs, shares } from "../mining/schema.ts";
+import { rigs } from "../rigs/schema.ts";
 
 const bytea = customType<{ data: Uint8Array; driverData: Buffer }>({
   dataType() {
@@ -152,6 +153,27 @@ export const providerAssignments = pgTable(
   ],
 );
 
+/**
+ * Latest miner-reported telemetry for one rig. The GPP/1 hashrate frame is
+ * rate-limited and advisory; this row is a snapshot, not a time series.
+ */
+export const rigTelemetry = pgTable(
+  "rig_telemetry",
+  {
+    rigId: uuid("rig_id")
+      .primaryKey()
+      .references(() => rigs.id, { onDelete: "cascade" }),
+    epoch: integer("epoch").notNull(),
+    sampledAt: timestamp("sampled_at", { withTimezone: true }).notNull(),
+    windowMs: integer("window_ms").notNull(),
+    hashesPerSecond: text("hashes_per_second").notNull(),
+    devices: text("devices").notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [index("rig_telemetry_epoch_idx").on(table.epoch)],
+);
+
+export type RigTelemetryRow = typeof rigTelemetry.$inferSelect;
 export type ProviderAssignmentRow = typeof providerAssignments.$inferSelect;
 export type ProviderIdentityLeaseRow = typeof providerIdentityLeases.$inferSelect;
 export type ProviderJobIdentityRow = typeof providerJobIdentities.$inferSelect;

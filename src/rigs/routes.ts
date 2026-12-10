@@ -23,6 +23,7 @@ import {
   createRig,
   listRigs,
   type RigSummary,
+  type RigTelemetrySummary,
   renameRig,
   revokeRig,
   rotateRigToken,
@@ -145,7 +146,9 @@ function rigIdFor(c: Context<RigAppEnv>): string | null {
   return id;
 }
 
-function serializeRig(rig: RigSummary & { mode?: AccountingMode }) {
+function serializeRig(
+  rig: RigSummary & { mode?: AccountingMode; telemetry?: RigTelemetrySummary | null },
+) {
   return {
     id: rig.id,
     name: rig.name,
@@ -155,6 +158,20 @@ function serializeRig(rig: RigSummary & { mode?: AccountingMode }) {
     revokedAt: rig.revokedAt?.toISOString() ?? null,
     rotatedAt: rig.rotatedAt?.toISOString() ?? null,
     ...(rig.mode === undefined ? {} : { mode: rig.mode }),
+    ...(rig.telemetry === undefined
+      ? {}
+      : {
+          telemetry:
+            rig.telemetry === null
+              ? null
+              : {
+                  epoch: rig.telemetry.epoch,
+                  sampledAt: rig.telemetry.sampledAt.toISOString(),
+                  windowMs: rig.telemetry.windowMs,
+                  hashesPerSecond: rig.telemetry.hashesPerSecond,
+                  devices: rig.telemetry.devices,
+                },
+        }),
   };
 }
 
