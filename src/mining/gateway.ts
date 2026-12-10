@@ -1793,14 +1793,14 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       errorCode: envelope.payload.errorCode ?? null,
       errorMessage: envelope.payload.errorMessage ?? null,
     };
-    if (state.rigId && state.epoch) {
+    if (state.rigId) {
       const rigId = state.rigId;
-      const epoch = state.epoch.epoch;
+      const epoch = state.epoch?.epoch ?? 0;
       void store
         .saveTelemetry({
           rigId,
           epoch,
-          sampledAt: new Date(envelope.payload.sampledAt * 1000),
+          sampledAt: new Date(envelope.payload.sampledAt),
           windowMs: envelope.payload.windowMs,
           hashesPerSecond: envelope.payload.hashesPerSecond,
           devices: envelope.payload.devices ?? [],
@@ -1812,8 +1812,13 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
           errorCode: envelope.payload.errorCode,
           errorMessage: envelope.payload.errorMessage,
         })
-        .catch(() => {
-          // Telemetry is advisory; never fail a mining session on a write.
+        .catch((error: unknown) => {
+          // Telemetry is advisory, but a persistent write failure must be
+          // visible to an operator instead of silently erasing live data.
+          log("rig_telemetry_write_failed", {
+            rigId,
+            error: error instanceof Error ? error.message : String(error),
+          });
         });
     }
   }
