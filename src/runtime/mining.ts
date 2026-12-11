@@ -294,7 +294,8 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       ? new EngineDescent({
           client: provider.client,
           scorer: engineScorer,
-          maxIdentities: Number(process.env.GLYPH_ENGINE_DESCENT_IDENTITIES ?? "2"),
+          maxIdentities: Number(process.env.GLYPH_ENGINE_DESCENT_IDENTITIES ?? "8"),
+          concurrency: Number(process.env.GLYPH_ENGINE_DESCENT_CONCURRENCY ?? "4"),
           intervalMs: Number(process.env.GLYPH_ENGINE_DESCENT_INTERVAL_MS ?? "60000"),
           log: (event, fields) => log(event, fields),
         })

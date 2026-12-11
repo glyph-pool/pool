@@ -214,10 +214,16 @@ The owning rig refreshes the lease on each snapshot; an abandoned lease expires
 after `leaseTtlMs` and can be taken over.
 
 Eligible seeds are `live && shouldMineFor` with a valid 32-byte `publicKey`,
-ordered by `priority` then identity. Each rig tries candidates starting at a
-stable hash of its `rigId`. If all candidates are leased, the rig receives no
-job (it queues) rather than sharing an identity concurrently. Fewer identities
-than rigs therefore produce deterministic queueing, not double assignment.
+ordered by `priority` (ascending, lower is better) then identity. Every lane
+starts at the head of that queue; the lease store serializes acquisition, so
+the best IDs stay leased and later rigs queue rather than sharing an identity.
+Fewer identities than lanes therefore produce deterministic queueing, not
+double assignment.
+
+Each GPU is one lane and one lease. A GPU rig runs one miner process per GPU
+with `--lane <gpu-index>`; the gateway and provider lease keys both include the
+lane, and the process pins `CUDA_VISIBLE_DEVICES` to it. CPU rigs have one lane
+and one lease.
 
 ## 6. Lifecycle
 

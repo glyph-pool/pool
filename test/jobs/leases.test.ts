@@ -87,12 +87,16 @@ describe("provider identity leases", () => {
     expect(rows.map((row) => row.epoch).sort()).toEqual([243, 244]);
   });
 
-  it("gives each rig a stable rotation over the candidate list", async () => {
-    const candidates = [{ identity: "A" }, { identity: "B" }, { identity: "C" }];
+  it("leases the top provider priority first", async () => {
+    const candidates = [
+      { identity: "C", priority: 9 },
+      { identity: "A", priority: 1 },
+      { identity: "B", priority: 4 },
+    ];
     const first = deterministicIdentityOrder(candidates, "rig-one");
-    const again = deterministicIdentityOrder(candidates, "rig-one");
-    expect(first).toEqual(again);
-    expect(new Set(first.map((candidate) => candidate.identity))).toEqual(new Set(["A", "B", "C"]));
+    expect(first.map((candidate) => candidate.identity)).toEqual(["A", "B", "C"]);
+    const again = deterministicIdentityOrder(candidates, "rig-two");
+    expect(again).toEqual(first);
     expect(deterministicIdentityOrder([], "rig-one")).toEqual([]);
     // The in-memory store obeys the same refusal/expiry contract.
     const memory = new InMemoryAssignmentLeaseStore();

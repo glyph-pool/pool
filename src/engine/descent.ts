@@ -37,6 +37,7 @@ export interface DescentOptions {
   >;
   scorer: Pick<ScorerHttpClient, "annShape" | "probe" | "moves" | "changes" | "craft" | "score">;
   maxIdentities?: number;
+  concurrency?: number;
   intervalMs?: number;
   craftBudgetMs?: number;
   threads?: number;
@@ -100,6 +101,7 @@ export class EngineDescent {
   readonly #client: DescentOptions["client"];
   readonly #scorer: DescentOptions["scorer"];
   readonly #maxIdentities: number;
+  readonly #concurrency: number;
   readonly #intervalMs: number;
   readonly #craftBudgetMs: number;
   readonly #threads: number;
@@ -113,6 +115,7 @@ export class EngineDescent {
     this.#client = options.client;
     this.#scorer = options.scorer;
     this.#maxIdentities = options.maxIdentities ?? 2;
+    this.#concurrency = options.concurrency ?? 2;
     this.#intervalMs = options.intervalMs ?? 60_000;
     this.#craftBudgetMs = options.craftBudgetMs ?? 5_000;
     this.#threads = options.threads ?? 1;
@@ -147,18 +150,31 @@ export class EngineDescent {
       if (assignments.notModified) return;
       const seeds = (assignments.data.seeds ?? [])
         .filter((seed) => seed.live && seed.shouldMineFor)
+        .sort((left, right) => {
+          if (left.priority !== right.priority) return left.priority - right.priority;
+          if (left.qualified !== right.qualified) return left.qualified ? -1 : 1;
+          return right.effectiveBcScore - left.effectiveBcScore;
+        })
         .slice(0, this.#maxIdentities);
-      for (const seed of seeds) {
-        if (!this.#running) break;
-        try {
-          await this.step(seed.identity);
-        } catch (error) {
-          this.#log("engine_descent_failed", {
-            identity: seed.identity,
-            error: error instanceof Error ? error.message : String(error),
-          });
+      let next = 0;
+      const worker = async () => {
+        while (this.#running) {
+          const seed = seeds[next];
+          next += 1;
+          if (seed === undefined) return;
+          try {
+            await this.step(seed.identity);
+          } catch (error) {
+            this.#log("engine_descent_failed", {
+              identity: seed.identity,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
         }
-      }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(this.#concurrency, seeds.length) }, () => worker()),
+      );
     } catch (error) {
       this.#log("engine_descent_unavailable", {
         error: error instanceof Error ? error.message : String(error),
