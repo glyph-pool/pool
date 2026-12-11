@@ -593,8 +593,12 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     clearTimers(state);
     connections.delete(state);
     forgetGatewayIfIdle();
-    if (state.userId !== null && liveByUser.get(`${state.userId}:${state.lane}`) === state) {
-      liveByUser.delete(`${state.userId}:${state.lane}`);
+    if (
+      state.userId !== null &&
+      state.rigId !== null &&
+      liveByUser.get(`${state.userId}:${state.rigId}:${state.lane}`) === state
+    ) {
+      liveByUser.delete(`${state.userId}:${state.rigId}:${state.lane}`);
     }
     const ws = state.ws;
     if (ws) {
@@ -1111,7 +1115,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   }
 
   function installSession(state: SessionState, identity: RigIdentity, userId: string): void {
-    const key = `${userId}:${state.lane}`;
+    // A user may run several rigs. Lane replacement is scoped to one rig, not
+    // to the account; keying by user+lane made two rigs evict each other.
+    const key = `${userId}:${identity.rigId}:${state.lane}`;
     const previous = liveByUser.get(key);
     if (previous && previous !== state) {
       fail(previous, new GppError("SESSION_REPLACED", "another connection took over this session"));
@@ -2028,8 +2034,12 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       }
       connections.delete(state);
       forgetGatewayIfIdle();
-      if (state.userId !== null && liveByUser.get(`${state.userId}:${state.lane}`) === state) {
-        liveByUser.delete(`${state.userId}:${state.lane}`);
+      if (
+        state.userId !== null &&
+        state.rigId !== null &&
+        liveByUser.get(`${state.userId}:${state.rigId}:${state.lane}`) === state
+      ) {
+        liveByUser.delete(`${state.userId}:${state.rigId}:${state.lane}`);
       }
       log("gpp_connection_closed", {
         sessionId: state.sessionId ?? "",

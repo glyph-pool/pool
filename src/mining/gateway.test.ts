@@ -565,6 +565,24 @@ describeWithBun("GPP/1 gateway session", () => {
     expect(lanes).toContain(1);
   });
 
+  it("keeps two rigs for the same user connected on lane 0", async () => {
+    const identity = await createIdentity();
+    const second = await createRig(identity.userId, "second-rig");
+    rigIds.push(second.rig.id);
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+    });
+
+    const first = await openReady(harness.port, identity.token);
+    const other = await openReady(harness.port, second.token);
+
+    first.client.send("ping", { nonce: 11 });
+    other.client.send("ping", { nonce: 12 });
+    expect((await first.client.nextType("pong")).payload).toMatchObject({ nonce: 11 });
+    expect((await other.client.nextType("pong")).payload).toMatchObject({ nonce: 12 });
+  });
+
   it("answers application pings", async () => {
     const identity = await createIdentity();
     const harness = await startHarness({
