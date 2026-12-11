@@ -891,8 +891,10 @@ export class ProviderJobSource implements JobSource {
     } else {
       ordered = orderIdentityCandidates(state.seeds, laneAllocation, this.#identityUsage);
     }
-    for (const seed of ordered) {
-      if (excluded.has(seed.identity)) continue;
+    const tried = new Set<string>();
+    const trySeed = async (seed: (typeof state.seeds)[number]) => {
+      if (excluded.has(seed.identity) || tried.has(seed.identity)) return null;
+      tried.add(seed.identity);
       const acquired = await this.#leaseStore.acquire({
         identity: seed.identity,
         epoch,
@@ -902,7 +904,18 @@ export class ProviderJobSource implements JobSource {
         now,
         ttlMs: this.#leaseTtlMs,
       });
-      if (acquired) return seed;
+      return acquired ? seed : null;
+    };
+    for (const seed of ordered) {
+      const acquired = await trySeed(seed);
+      if (acquired) return acquired;
+    }
+    // The cohort/focus subsets are preferences, not a capacity limit. If every
+    // preferred identity is leased elsewhere, fall back to the remaining live
+    // identities so a rig never leaves a GPU without a job.
+    for (const seed of state.seeds) {
+      const acquired = await trySeed(seed);
+      if (acquired) return acquired;
     }
     // Fewer usable identities than rigs: rigs queue in a deterministic order
     // rather than sharing an identity concurrently.
