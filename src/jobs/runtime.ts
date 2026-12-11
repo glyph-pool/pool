@@ -51,6 +51,7 @@ export interface ProviderRuntimeOptions {
   parentPolicy?: ProviderParentPolicy;
   allocationPolicy?: AllocationPolicy;
   allocationAbSplit?: boolean;
+  focusJobs?: number;
   parentAbSplit?: boolean;
   /** Engine parent selector, or a factory that receives the provider client. */
   engine?: EngineJobSource | ((client: ProviderJobReader) => EngineJobSource);
@@ -115,6 +116,7 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
     ...(options.allocationAbSplit !== undefined
       ? { allocationAbSplit: options.allocationAbSplit }
       : {}),
+    ...(options.focusJobs !== undefined ? { focusJobs: options.focusJobs } : {}),
     ...(options.parentAbSplit !== undefined ? { parentAbSplit: options.parentAbSplit } : {}),
     ...(options.engine
       ? {

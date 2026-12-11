@@ -243,6 +243,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     process.env.GLYPH_POLICY_ALLOCATION === "coverage" ? "coverage" : "greedy";
   const parentAbSplit = process.env.GLYPH_POLICY_AB === "split";
   const allocationAbSplit = process.env.GLYPH_POLICY_ALLOCATION_AB === "split";
+  const focusJobs = Number(process.env.GLYPH_POLICY_FOCUS_JOBS ?? "20");
   const provider = createProviderRuntime({
     providerBaseUrl,
     providerApiToken,
@@ -255,6 +256,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     scorerReady,
     allocationPolicy,
     allocationAbSplit,
+    focusJobs,
     parentAbSplit,
     ...(process.env.GLYPH_ENGINE_NEURON_PARENTS === "1"
       ? {

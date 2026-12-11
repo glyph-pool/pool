@@ -117,6 +117,8 @@ export interface ProviderJobSourceOptions {
   allocationPolicy?: AllocationPolicy;
   /** Split lanes between focus and coverage allocation for an A/B experiment. */
   allocationAbSplit?: boolean;
+  /** Consecutive jobs one focus identity receives before rotation. */
+  focusJobs?: number;
   /** Split lanes into best/easy parent policies for an A/B experiment. */
   parentAbSplit?: boolean;
   /**
@@ -278,6 +280,7 @@ export class ProviderJobSource implements JobSource {
   readonly #identityJobIntervalMs: number;
   readonly #allocationPolicy: AllocationPolicy;
   readonly #allocationAbSplit: boolean;
+  readonly #focusJobs: number;
   readonly #parentAbSplit: boolean;
 
   #state: ProviderState | null = null;
@@ -325,6 +328,7 @@ export class ProviderJobSource implements JobSource {
     this.#identityJobIntervalMs = policy.identityJobIntervalMs ?? this.#refreshIntervalMs;
     this.#allocationPolicy = options.allocationPolicy ?? "greedy";
     this.#allocationAbSplit = options.allocationAbSplit ?? false;
+    this.#focusJobs = Math.max(1, Math.floor(options.focusJobs ?? 20));
     this.#parentAbSplit = options.parentAbSplit ?? false;
     if (this.#refreshIntervalMs <= 0 || this.#jobTtlMs <= 0 || this.#leaseTtlMs <= 0) {
       throw new JobSourceUnavailableError("job source durations must be positive");
@@ -766,7 +770,10 @@ export class ProviderJobSource implements JobSource {
       const key = this.#laneKey(identity.rigId, lane);
       const current = this.#laneLineage.get(key);
       if (current !== undefined) {
-        if (now > current.deadline) {
+        const keepForQuota =
+          laneAllocation === "focus" &&
+          (this.#identityUsage.get(current.identity) ?? 0) < this.#focusJobs;
+        if (now > current.deadline && !keepForQuota) {
           this.#laneLineage.delete(key);
         } else {
           const seed = state.seeds.find((item) => item.identity === current.identity);
