@@ -19,6 +19,7 @@ import { identityToPubkey, Net, type Shape, shape } from "../qubic/ann.ts";
 import { type CraftHit, QubicCrafter, walkShape } from "../qubic/crafter.ts";
 import { QubicDecoupler, type QubicDecouplerShape } from "../qubic/decoupler.ts";
 import { QubicPlanner, type QubicProbeRow } from "../qubic/planner.ts";
+import { canonicalTaskHash } from "../scoring/canonical.ts";
 import type { ScorerHttpClient } from "../scoring/client.ts";
 import type { Design, Plan } from "./planner.ts";
 
@@ -34,7 +35,7 @@ export interface DescentOptions {
     | "parentAnn"
     | "submitSolution"
   >;
-  scorer: Pick<ScorerHttpClient, "annShape" | "probe" | "moves" | "changes" | "craft">;
+  scorer: Pick<ScorerHttpClient, "annShape" | "probe" | "moves" | "changes" | "craft" | "score">;
   maxIdentities?: number;
   intervalMs?: number;
   craftBudgetMs?: number;
@@ -50,6 +51,7 @@ interface DescentTask {
   shiftLimit: number;
   anchor: string;
   anchorTick: number;
+  epoch: number;
 }
 
 interface ParentPayload {
@@ -185,6 +187,7 @@ export class EngineDescent {
       shiftLimit: taskData.shiftLimit,
       anchor: anchor.digest,
       anchorTick: anchor.tick,
+      epoch: context.epoch,
     };
     const parent = await this.#selectParent(identity, task);
     if (parent === null) return "no_design";
@@ -441,35 +444,29 @@ export class EngineDescent {
     if (seed === undefined) return null;
     const { L, K, counter } = walkShape(seed);
     const nonce = nonceHex(L, K, BigInt(counter), salt);
-    let moves = design.moves.map((move) => move as readonly [number, number]);
-    try {
-      const changes = await this.#scorer.changes(
-        { seed: hexToBytes(task.seed), deadlineMs: 30_000 },
-        {
-          publicKey: hexToBytes(task.pub),
-          nonce: hexToBytes(nonce),
-          anchorDigest: hexToBytes(task.anchor),
-          steps: 1_000,
-          maxMutations: 255,
-        },
-      );
-      if (changes.length > 0) {
-        moves = changes.map((change) => [change.slot, change.target] as const);
-      }
-    } catch {
-      // Fall back to the planned design; the provider still verifies the walk.
-    }
-    const child = await this.#scorer.moves(
-      { seed: hexToBytes(task.seed), deadlineMs: 30_000 },
-      {
-        shiftLimit: task.shiftLimit,
-        targets: bitsToBytes(task.targets),
-        parent: { ann: hexToBytes(parent.ann), shift: parent.shift },
-        moves: moves.map(([slot, target]) => ({ slot, target })),
-      },
-    );
-    if (child.error >= parent.err) return null;
-    return { nonce, error: child.error };
+    const targets = bitsToBytes(task.targets);
+    const descriptor = {
+      task_id: `engine-${task.anchorTick}-${task.pub.slice(0, 8)}`,
+      epoch: task.epoch,
+      mining_seed: hexToBytes(task.seed),
+      anchor_tick_digest: hexToBytes(task.anchor),
+      shift_limit: task.shiftLimit,
+      max_mutations: 255,
+      targets,
+    };
+    const scored = await this.#scorer.score({
+      schema: 1,
+      request_id: crypto.randomUUID(),
+      algorithm: "bpp9000",
+      task: { ...descriptor, task_hash: canonicalTaskHash(descriptor) },
+      parent: { ann: hexToBytes(parent.ann), shift: parent.shift },
+      public_key: hexToBytes(task.pub),
+      nonce: hexToBytes(nonce),
+      deadline_ms: 30_000,
+    });
+    if (scored.status !== "scored" || scored.score === undefined) return null;
+    if (scored.score >= parent.err) return null;
+    return { nonce, error: scored.score };
   }
 
   async #submit(

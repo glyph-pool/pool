@@ -92,6 +92,9 @@ function scorer() {
     async changes() {
       return [{ step: 0, index: 0, slot: 1, target: 0 }];
     },
+    async score() {
+      return { status: "scored", score: 90, shift: 0 };
+    },
     async craft() {
       return { hits: [{ counter: 7n, k: 0 }], tries: 10n };
     },
