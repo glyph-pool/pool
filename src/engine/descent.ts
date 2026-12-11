@@ -207,12 +207,9 @@ export class EngineDescent {
       epoch: context.epoch,
       threshold: context.threshold,
     };
-    this.#log("engine_descent_stage", { identity, stage: "parent" });
     const parent = await this.#selectParent(identity, task);
     if (parent === null) return "no_design";
-    this.#log("engine_descent_stage", { identity, stage: "shape" });
     const parentShape = await this.#shape(task, parent.ann);
-    this.#log("engine_descent_stage", { identity, stage: "designs" });
     let designs = await this.#designs(task, parent, parentShape);
     let workParent = parent;
     if (designs.length === 0 && parent.tick !== 0) {
@@ -223,7 +220,6 @@ export class EngineDescent {
       }
     }
     if (designs.length === 0) return "no_design";
-    this.#log("engine_descent_stage", { identity, stage: "craft" });
     for (const design of designs.slice(0, 3)) {
       const child = await this.#craftChild(task, workParent, design);
       if (child === null) continue;
