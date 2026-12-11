@@ -7,6 +7,7 @@ import type {
   EngineJobSource,
 } from "../../src/engine/job-source.ts";
 import { PostgresAssignmentLeaseStore } from "../../src/jobs/leases.ts";
+import { parentPolicyForIdentity } from "../../src/jobs/policy.ts";
 import {
   createProviderJobSource,
   type ProviderJobSourceOptions,
@@ -292,10 +293,43 @@ describe("ProviderJobSource", () => {
       .select({
         lane: providerJobIdentities.lane,
         jobId: providerJobIdentities.jobId,
+        allocationPolicy: providerJobIdentities.allocationPolicy,
+        parentPolicy: providerJobIdentities.parentPolicy,
       })
       .from(providerJobIdentities)
       .where(eq(providerJobIdentities.userId, userId));
     expect(new Set(mappings.map((row) => row.lane))).toEqual(new Set([0, 1]));
+    expect(mappings.every((row) => row.allocationPolicy === "greedy")).toBe(true);
+    expect(mappings.every((row) => row.parentPolicy === "best")).toBe(true);
+  });
+
+  it("labels the A/B split on the durable work mapping", async () => {
+    clock = 4_100_000;
+    const instance = await provider();
+    const userId = newUser();
+    const jobSource = source(instance, {
+      allocationPolicy: "coverage",
+      parentAbSplit: true,
+    });
+    const lane0 = await jobSource.snapshotFor({ userId, rigId: "rig-ab" }, 0);
+    const lane1 = await jobSource.snapshotFor({ userId, rigId: "rig-ab" }, 1);
+    if (!lane0.job || !lane1.job) throw new Error("expected both lanes to receive work");
+    rememberJob(lane0.job);
+    rememberJob(lane1.job);
+    const mappings = await db
+      .select({
+        identity: providerJobIdentities.identity,
+        lane: providerJobIdentities.lane,
+        allocationPolicy: providerJobIdentities.allocationPolicy,
+        parentPolicy: providerJobIdentities.parentPolicy,
+      })
+      .from(providerJobIdentities)
+      .where(eq(providerJobIdentities.userId, userId));
+    expect(mappings).toHaveLength(2);
+    expect(mappings.every((row) => row.allocationPolicy === "coverage")).toBe(true);
+    for (const row of mappings) {
+      expect(row.parentPolicy).toBe(parentPolicyForIdentity(row.identity, true));
+    }
   });
 
   it("keeps a job stable across anchor rotation until its deadline", async () => {

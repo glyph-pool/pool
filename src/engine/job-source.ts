@@ -62,10 +62,14 @@ export interface EngineJobRequest {
    * so the engine always receives 0 and may ignore this field.
    */
   lane: number;
+  /** A/B parent ranking for this lane. */
+  parentPolicy?: "best" | "easy";
   /** Provider anchor tick the job will carry. */
   anchorTick: number;
   /** Provider task-data shift limit for this anchor. */
   shiftLimit: number;
+  /** Pool frame-0 score ceiling; an easy-parent search never exceeds it. */
+  threshold?: bigint;
   /** Epoch mining seed (`context.spectrumDigest`), 32 bytes. */
   miningSeed: Uint8Array;
   /** Provider epoch start tick, when the context exposes it. */

@@ -127,6 +127,13 @@
       "when": 1797014303577,
       "tag": "0017_weighted_share_credits",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797016711670,
+      "tag": "0018_mining_policy_labels",
+      "breakpoints": true
     }
   ]
 }

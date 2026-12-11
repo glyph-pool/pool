@@ -77,6 +77,10 @@ export const providerJobIdentities = pgTable(
     parentDepth: integer("parent_depth"),
     /** Provider task-data shift limit for the job's anchor. */
     taskShiftLimit: integer("task_shift_limit"),
+    /** A/B label: how this identity was allocated. */
+    allocationPolicy: text("allocation_policy").notNull().default("greedy"),
+    /** A/B label: how the parent node was ranked. */
+    parentPolicy: text("parent_policy").notNull().default("best"),
     parentAnnSha256: bytea("parent_ann_sha256"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },

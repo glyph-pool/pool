@@ -7,6 +7,7 @@
  * cut walk so rigs can produce a decoupled child.
  */
 
+import { type ParentPolicy, parentComparator } from "../jobs/policy.ts";
 import type { ProviderJobReader } from "../jobs/provider-source.ts";
 import { hexToBytes } from "../mining/hash.ts";
 import { ROOT_PARENT_INDEX } from "../mining/job.ts";
@@ -49,8 +50,8 @@ const DEFAULT_OPTIONS = {
   cacheMs: 10_000,
 };
 
-function rank(score: number, shift: number): number {
-  return score - 100_000 * shift;
+function rank(score: number, shift: number, policy: ParentPolicy = "best"): number {
+  return policy === "easy" ? -score - 1_000 * shift : score - 100_000 * shift;
 }
 
 function randomSalt(): bigint {
@@ -130,6 +131,7 @@ export class NeuronJobSource implements EngineJobSource {
       decoupled: boolean;
       free: number;
       rank: number;
+      headroom: boolean;
     } | null = null;
 
     for (const candidate of candidates.slice(0, this.#maxCandidates)) {
@@ -152,9 +154,14 @@ export class NeuronJobSource implements EngineJobSource {
         decoupled,
         free: structure.free,
         rank: candidate.rank,
+        headroom: candidate.node.shift < request.shiftLimit,
       };
       if (best === null) {
         best = entry;
+        continue;
+      }
+      if (entry.headroom !== best.headroom) {
+        if (entry.headroom) best = entry;
         continue;
       }
       if (decoupled !== best.decoupled) {
@@ -256,11 +263,19 @@ export class NeuronJobSource implements EngineJobSource {
       .filter(
         (node) =>
           node.shift <= request.shiftLimit &&
+          (request.parentPolicy !== "easy" ||
+            request.threshold === undefined ||
+            BigInt(node.score) <= request.threshold) &&
           node.anchorTick <= request.anchorTick &&
           node.selfTick <= request.anchorTick &&
           (node.childCount ?? 0) < this.#maxChildren,
       )
-      .map((node) => ({ node, rank: rank(node.score, node.shift) }))
-      .sort((left, right) => left.rank - right.rank);
+      .map((node) => ({
+        node,
+        rank: rank(node.score, node.shift, request.parentPolicy),
+      }))
+      .sort((left, right) =>
+        parentComparator(request.parentPolicy ?? "best")(left.node, right.node),
+      );
   }
 }

@@ -35,11 +35,14 @@ import type {
   ConditionalResponse,
   PoolAssignmentSeed,
 } from "../provider/index.ts";
+import { type AssignmentLeaseStore, PostgresAssignmentLeaseStore } from "./leases.ts";
 import {
-  type AssignmentLeaseStore,
-  deterministicIdentityOrder,
-  PostgresAssignmentLeaseStore,
-} from "./leases.ts";
+  type AllocationPolicy,
+  orderIdentityCandidates,
+  type ParentPolicy,
+  parentComparator,
+  parentPolicyForIdentity,
+} from "./policy.ts";
 import { providerAssignments, providerJobIdentities, providerParentStates } from "./schema.ts";
 import {
   providerHashBytes,
@@ -110,6 +113,12 @@ export interface ProviderJobSourceOptions {
   scorerReady?: () => Promise<boolean>;
   /** Pool-local breadth/depth policy; defaults are conservative. */
   parentPolicy?: ProviderParentPolicy;
+  /** Identity allocation strategy; coverage rotates the 180 assignments. */
+  allocationPolicy?: AllocationPolicy;
+  /** Split lanes between focus and coverage allocation for an A/B experiment. */
+  allocationAbSplit?: boolean;
+  /** Split lanes into best/easy parent policies for an A/B experiment. */
+  parentAbSplit?: boolean;
   /**
    * Optional engine hook that picks the parent for an identity's next job.
    * When it has no selection (or fails/returns something unverifiable) the
@@ -267,8 +276,14 @@ export class ProviderJobSource implements JobSource {
   readonly #maxDepth: number;
   readonly #maxParentAttempts: number;
   readonly #identityJobIntervalMs: number;
+  readonly #allocationPolicy: AllocationPolicy;
+  readonly #allocationAbSplit: boolean;
+  readonly #parentAbSplit: boolean;
 
   #state: ProviderState | null = null;
+  #usageEpoch = -1;
+  readonly #identityUsage = new Map<string, number>();
+  readonly #laneLineage = new Map<string, { identity: string; jobs: number; deadline: number }>();
   #refreshPromise: Promise<ProviderState> | null = null;
   /**
    * Set by a provider SSE phase/anchor event. The next refresh bypasses the
@@ -308,6 +323,9 @@ export class ProviderJobSource implements JobSource {
     this.#maxDepth = policy.maxDepth ?? 4_096;
     this.#maxParentAttempts = policy.maxParentAttempts ?? 3;
     this.#identityJobIntervalMs = policy.identityJobIntervalMs ?? this.#refreshIntervalMs;
+    this.#allocationPolicy = options.allocationPolicy ?? "greedy";
+    this.#allocationAbSplit = options.allocationAbSplit ?? false;
+    this.#parentAbSplit = options.parentAbSplit ?? false;
     if (this.#refreshIntervalMs <= 0 || this.#jobTtlMs <= 0 || this.#leaseTtlMs <= 0) {
       throw new JobSourceUnavailableError("job source durations must be positive");
     }
@@ -698,6 +716,42 @@ export class ProviderJobSource implements JobSource {
     }
   }
 
+  async #refreshIdentityUsage(epoch: number): Promise<void> {
+    if (this.#usageEpoch === epoch) return;
+    const rows = await this.#database
+      .select({
+        identity: providerJobIdentities.identity,
+        jobs: sql<number>`count(*)::int`,
+      })
+      .from(providerJobIdentities)
+      .where(eq(providerJobIdentities.epoch, epoch))
+      .groupBy(providerJobIdentities.identity);
+    this.#identityUsage.clear();
+    for (const row of rows) this.#identityUsage.set(row.identity, Number(row.jobs));
+    this.#laneLineage.clear();
+    this.#usageEpoch = epoch;
+  }
+
+  #laneKey(rigId: string, lane: number): string {
+    return `${rigId}:${lane}`;
+  }
+
+  #allocationForLane(lane: number): AllocationPolicy {
+    if (!this.#allocationAbSplit) return this.#allocationPolicy;
+    return lane < 3 ? "focus" : "coverage";
+  }
+
+  #recordIdentityUse(identityValue: string, rigId: string, lane: number, deadline: number): void {
+    this.#identityUsage.set(identityValue, (this.#identityUsage.get(identityValue) ?? 0) + 1);
+    const key = this.#laneKey(rigId, lane);
+    const current = this.#laneLineage.get(key);
+    this.#laneLineage.set(key, {
+      identity: identityValue,
+      jobs: current?.identity === identityValue ? current.jobs + 1 : 1,
+      deadline,
+    });
+  }
+
   async #leaseIdentity(
     state: ProviderState,
     identity: RigIdentity,
@@ -706,7 +760,34 @@ export class ProviderJobSource implements JobSource {
     excluded: ReadonlySet<string> = new Set(),
   ): Promise<PoolAssignmentSeed | null> {
     const epoch = state.context.epoch;
-    for (const seed of deterministicIdentityOrder(state.seeds, identity.rigId)) {
+    const laneAllocation = this.#allocationForLane(lane);
+    if (laneAllocation === "coverage" || laneAllocation === "focus") {
+      await this.#refreshIdentityUsage(epoch);
+      const key = this.#laneKey(identity.rigId, lane);
+      const current = this.#laneLineage.get(key);
+      if (current !== undefined) {
+        if (now > current.deadline) {
+          this.#laneLineage.delete(key);
+        } else {
+          const seed = state.seeds.find((item) => item.identity === current.identity);
+          if (seed !== undefined && !excluded.has(seed.identity)) {
+            const acquired = await this.#leaseStore.acquire({
+              identity: seed.identity,
+              epoch,
+              rigId: identity.rigId,
+              lane,
+              userId: identity.userId,
+              now,
+              ttlMs: this.#leaseTtlMs,
+            });
+            if (acquired) return seed;
+          }
+          this.#laneLineage.delete(key);
+        }
+      }
+    }
+    const ordered = orderIdentityCandidates(state.seeds, laneAllocation, this.#identityUsage);
+    for (const seed of ordered) {
       if (excluded.has(seed.identity)) continue;
       const acquired = await this.#leaseStore.acquire({
         identity: seed.identity,
@@ -950,6 +1031,7 @@ export class ProviderJobSource implements JobSource {
       state,
       seed,
       identity,
+      lane,
       shiftLimit,
       anchorTick,
       now,
@@ -1030,6 +1112,8 @@ export class ProviderJobSource implements JobSource {
       parentTick: providerJobIdentities.parentTick,
       parentIndex: providerJobIdentities.parentIndex,
       parentShift: providerJobIdentities.parentShift,
+      allocationPolicy: providerJobIdentities.allocationPolicy,
+      parentPolicy: providerJobIdentities.parentPolicy,
     } as const;
     const insertedMapping = await this.#database
       .insert(providerJobIdentities)
@@ -1047,6 +1131,8 @@ export class ProviderJobSource implements JobSource {
         parentShift: job.parent.shift,
         parentDepth: parent.depth,
         taskShiftLimit: shiftLimit,
+        allocationPolicy: this.#allocationForLane(lane),
+        parentPolicy: this.#parentPolicyForIdentity(seed.identity),
         parentAnnSha256: Buffer.from(sha256Hex(job.parent.ann), "hex"),
       })
       .onConflictDoNothing({ target: providerJobIdentities.jobId })
@@ -1073,7 +1159,9 @@ export class ProviderJobSource implements JobSource {
       row.taskShiftLimit !== shiftLimit ||
       row.parentTick !== job.parent.tick ||
       row.parentIndex !== job.parent.index ||
-      row.parentShift !== job.parent.shift
+      row.parentShift !== job.parent.shift ||
+      row.allocationPolicy !== this.#allocationForLane(lane) ||
+      row.parentPolicy !== this.#parentPolicyForIdentity(seed.identity)
     ) {
       throw new JobSourceUnavailableError(
         `job ${job.jobId} identity mapping could not be persisted`,
@@ -1081,6 +1169,7 @@ export class ProviderJobSource implements JobSource {
     }
 
     await this.#recordParentUse(seed, state.context.epoch, parent, now);
+    this.#recordIdentityUse(seed.identity, identity.rigId, lane, job.deadline);
     this.#lastJobAt.set(identityKey, now);
     this.#jobCache.set(cacheKey, { job, userId: identity.userId });
     return job;
@@ -1091,10 +1180,15 @@ export class ProviderJobSource implements JobSource {
    * unusable answer falls back to provider selection: engine state must never
    * stop the pool issuing valid work.
    */
+  #parentPolicyForIdentity(identityValue: string): ParentPolicy {
+    return parentPolicyForIdentity(identityValue, this.#parentAbSplit);
+  }
+
   async #engineSelection(
     state: ProviderState,
     seed: PoolAssignmentSeed,
     identity: RigIdentity,
+    lane: number,
     shiftLimit: number,
     anchorTick: number,
     now: number,
@@ -1105,11 +1199,11 @@ export class ProviderJobSource implements JobSource {
       identity: seed.identity,
       userId: identity.userId,
       rigId: identity.rigId,
-      // One rig runs one GPP session and one job; lanes are wire compatibility
-      // only. The engine never splits a rig across lines.
-      lane: 0,
+      lane,
+      parentPolicy: this.#parentPolicyForIdentity(seed.identity),
       anchorTick,
       shiftLimit,
+      threshold: BigInt(state.context.threshold),
       miningSeed: hexToBytes(state.context.spectrumDigest),
       initialTick: state.context.initialTick ?? null,
       now,
@@ -1155,9 +1249,11 @@ export class ProviderJobSource implements JobSource {
       providerCap > 0 ? Math.min(this.#maxParentChildren, providerCap) : this.#maxParentChildren;
 
     const candidates: TreeCandidate[] = [];
+    const easy = this.#parentPolicyForIdentity(seed.identity) === "easy";
     for (const node of nodes) {
       if (node.selfTick < initialTick || node.selfTick > anchorTick) continue;
       if (node.shift > shiftLimit || node.shift > MAX_SHIFT) continue;
+      if (easy && BigInt(node.score) > BigInt(state.context.threshold)) continue;
       if (node.depth < 1 || node.depth >= this.#maxDepth) continue;
       if (node.anchorTick > anchorTick || node.anchorTick > node.selfTick) continue;
       const effectiveChildren = Math.max(
@@ -1172,12 +1268,12 @@ export class ProviderJobSource implements JobSource {
       });
     }
 
+    const comparator = parentComparator(this.#parentPolicyForIdentity(seed.identity));
     candidates.sort((left, right) => {
-      // Prefer a parent that can still advance the frame. Within a class the
-      // consensus ranking applies: higher shift, then lower recorded error.
+      // Headroom remains a validity preference for both policies.
       if (left.headroom !== right.headroom) return left.headroom ? -1 : 1;
-      if (left.node.shift !== right.node.shift) return right.node.shift - left.node.shift;
-      if (left.node.score !== right.node.score) return left.node.score - right.node.score;
+      const parentOrder = comparator(left.node, right.node);
+      if (parentOrder !== 0) return parentOrder;
       // Depth is a diversity tie-break, never a primary ranking key.
       if (left.node.depth !== right.node.depth) return left.node.depth - right.node.depth;
       if (left.node.selfTick !== right.node.selfTick) {

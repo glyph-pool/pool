@@ -239,6 +239,10 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     maxAttempts: 1,
   });
 
+  const allocationPolicy =
+    process.env.GLYPH_POLICY_ALLOCATION === "coverage" ? "coverage" : "greedy";
+  const parentAbSplit = process.env.GLYPH_POLICY_AB === "split";
+  const allocationAbSplit = process.env.GLYPH_POLICY_ALLOCATION_AB === "split";
   const provider = createProviderRuntime({
     providerBaseUrl,
     providerApiToken,
@@ -249,6 +253,9 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     ...(dependencies.database ? { database: dependencies.database } : {}),
     clock,
     scorerReady,
+    allocationPolicy,
+    allocationAbSplit,
+    parentAbSplit,
     ...(process.env.GLYPH_ENGINE_NEURON_PARENTS === "1"
       ? {
           engine: (client: ProviderJobReader) =>

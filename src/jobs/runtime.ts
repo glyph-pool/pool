@@ -8,6 +8,7 @@ import {
   type ProviderClientOptions,
 } from "../provider/index.ts";
 import { type AssignmentLeaseStore, PostgresAssignmentLeaseStore } from "./leases.ts";
+import type { AllocationPolicy } from "./policy.ts";
 import {
   createProviderEventFeed,
   PostgresProviderEventCursorStore,
@@ -48,6 +49,9 @@ export interface ProviderRuntimeOptions {
   algorithmVersion?: string;
   scorerReady?: () => Promise<boolean>;
   parentPolicy?: ProviderParentPolicy;
+  allocationPolicy?: AllocationPolicy;
+  allocationAbSplit?: boolean;
+  parentAbSplit?: boolean;
   /** Engine parent selector, or a factory that receives the provider client. */
   engine?: EngineJobSource | ((client: ProviderJobReader) => EngineJobSource);
   submissionIntervalMs?: number;
@@ -107,6 +111,11 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
       : {}),
     ...(options.scorerReady ? { scorerReady: options.scorerReady } : {}),
     ...(options.parentPolicy ? { parentPolicy: options.parentPolicy } : {}),
+    ...(options.allocationPolicy ? { allocationPolicy: options.allocationPolicy } : {}),
+    ...(options.allocationAbSplit !== undefined
+      ? { allocationAbSplit: options.allocationAbSplit }
+      : {}),
+    ...(options.parentAbSplit !== undefined ? { parentAbSplit: options.parentAbSplit } : {}),
     ...(options.engine
       ? {
           engine: typeof options.engine === "function" ? options.engine(client) : options.engine,

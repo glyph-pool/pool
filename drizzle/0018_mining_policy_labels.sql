@@ -1,0 +1,2 @@
+ALTER TABLE "provider_job_identities" ADD COLUMN "allocation_policy" text DEFAULT 'greedy' NOT NULL;--> statement-breakpoint
+ALTER TABLE "provider_job_identities" ADD COLUMN "parent_policy" text DEFAULT 'best' NOT NULL;
