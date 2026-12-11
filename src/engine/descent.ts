@@ -412,9 +412,11 @@ export class EngineDescent {
             ...(slots === "cone"
               ? { cone: true }
               : {
-                  moves: slots.flatMap((slot) =>
-                    [...structure.core].slice(0, 32).map((target) => ({ slot, target })),
-                  ),
+                  moves: slots
+                    .flatMap((slot) =>
+                      [...structure.core].slice(0, 32).map((target) => ({ slot, target })),
+                    )
+                    .slice(0, 64),
                 }),
             ...(options?.readoutOnly === undefined ? {} : { readoutOnly: options.readoutOnly }),
             ...(options?.threads === undefined ? {} : { threads: options.threads }),
