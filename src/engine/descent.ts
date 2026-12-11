@@ -86,9 +86,9 @@ function nonceHex(length: number, k: number, counter: bigint, salt: bigint): str
   return Buffer.from(bytes).toString("hex");
 }
 
-function saltOf(now: number): bigint {
+function saltOf(_now: number): bigint {
   const bytes = crypto.getRandomValues(new Uint8Array(8));
-  let value = BigInt(now);
+  let value = 0n;
   for (const byte of bytes) value = (value << 8n) | BigInt(byte);
   return value;
 }
