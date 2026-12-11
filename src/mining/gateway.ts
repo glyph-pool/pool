@@ -208,6 +208,7 @@ interface SessionState {
   lastSeenAt: number;
   lastTelemetryState: string | null;
   lastTelemetryError: string | null;
+  lastTelemetryLogAt: number;
   pingNonce: number;
   handshakeTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
@@ -399,6 +400,7 @@ function createState(now: () => number): SessionState {
     lastSeenAt: now(),
     lastTelemetryState: null,
     lastTelemetryError: null,
+    lastTelemetryLogAt: 0,
     pingNonce: 0,
     handshakeTimer: null,
     heartbeatTimer: null,
@@ -1838,6 +1840,31 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         backend: envelope.payload.backend ?? "",
         errorCode: reportedError ?? "",
         errorMessage: envelope.payload.errorMessage ?? "",
+      });
+    }
+    if (now() - state.lastTelemetryLogAt >= 30_000) {
+      state.lastTelemetryLogAt = now();
+      const details = envelope.payload.details as
+        | {
+            attempts?: number;
+            candidates?: number;
+            shares?: { submitted?: number; accepted?: number; rejected?: number };
+          }
+        | null
+        | undefined;
+      log("gpp_worker_sample", {
+        lane: state.lane,
+        state: envelope.payload.state ?? "",
+        backend: envelope.payload.backend ?? "",
+        threads: envelope.payload.threads ?? 0,
+        hashesPerSecond: envelope.payload.hashesPerSecond,
+        attempts: details?.attempts ?? 0,
+        candidates: details?.candidates ?? 0,
+        submitted: envelope.payload.shares?.submitted ?? 0,
+        accepted: envelope.payload.shares?.accepted ?? 0,
+        rejected: envelope.payload.shares?.rejected ?? 0,
+        jobId: envelope.payload.jobId ?? "",
+        errorCode: envelope.payload.errorCode ?? "",
       });
     }
     if (state.rigId) {
