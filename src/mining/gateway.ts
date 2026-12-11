@@ -1402,6 +1402,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       lane: state.lane,
       resumed,
       version: negotiatedVersion,
+      clientVersion: state.clientIdentity?.version ?? "",
       capabilities: granted.join(","),
       serverVersion: GPP_VERSION,
     });
