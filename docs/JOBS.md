@@ -222,9 +222,9 @@ Fewer identities than lanes therefore produce deterministic queueing, not
 double assignment.
 
 Each GPU is one lane and one lease. A GPU rig runs one miner process per GPU
-with `--lane <gpu-index>`; the gateway and provider lease keys both include the
-lane, and the process pins `CUDA_VISIBLE_DEVICES` to it. CPU rigs have one lane
-and one lease.
+with no lane argument; each process claims a free GPU locally, the gateway
+assigns the lowest free lane for the rig, and the provider lease key includes
+that lane. CPU rigs have one lane and one lease.
 
 ## 6. Lifecycle
 
