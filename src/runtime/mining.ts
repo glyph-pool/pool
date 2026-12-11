@@ -1,6 +1,7 @@
 import type { Env } from "../config.ts";
 import { env } from "../config.ts";
 import type { Db } from "../db/client.ts";
+import { NeuronJobSource } from "../engine/neuron-source.ts";
 import {
   type AssignmentLeaseStore,
   createProviderRuntime,
@@ -228,6 +229,14 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     },
   });
 
+  // Shape/probe/craft operations are longer than a share score; use a
+  // dedicated client so a slow cone probe never delays the share verifier.
+  const engineScorer = new ScorerHttpClient({
+    baseUrl: scorerUrl,
+    timeoutMs: Math.max(config.scorerTimeoutMs, 30_000),
+    maxAttempts: 1,
+  });
+
   const provider = createProviderRuntime({
     providerBaseUrl,
     providerApiToken,
@@ -238,6 +247,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     ...(dependencies.database ? { database: dependencies.database } : {}),
     clock,
     scorerReady,
+    engine: (client) => new NeuronJobSource({ client, scorer: engineScorer }),
     uncommittedTimeoutMs: config.uncommittedTimeoutMs,
     onSubmissionError: ({ shareId, message }) => {
       logError("provider_submission_failed", { shareId, message });

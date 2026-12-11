@@ -596,9 +596,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     if (
       state.userId !== null &&
       state.rigId !== null &&
-      liveByUser.get(`${state.userId}:${state.rigId}:${state.lane}`) === state
+      liveByUser.get(`${state.userId}:${state.rigId}`) === state
     ) {
-      liveByUser.delete(`${state.userId}:${state.rigId}:${state.lane}`);
+      liveByUser.delete(`${state.userId}:${state.rigId}`);
     }
     const ws = state.ws;
     if (ws) {
@@ -1115,9 +1115,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   }
 
   function installSession(state: SessionState, identity: RigIdentity, userId: string): void {
-    // A user may run several rigs. Lane replacement is scoped to one rig, not
-    // to the account; keying by user+lane made two rigs evict each other.
-    const key = `${userId}:${identity.rigId}:${state.lane}`;
+    // One worker has exactly one session. Multiple GPUs in that worker share
+    // the same job; there are no per-GPU sessions or lanes.
+    const key = `${userId}:${identity.rigId}`;
     const previous = liveByUser.get(key);
     if (previous && previous !== state) {
       fail(previous, new GppError("SESSION_REPLACED", "another connection took over this session"));
@@ -1308,7 +1308,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       if (state.phase !== "authenticating") return;
     }
 
-    state.lane = payload.lane ?? 0;
+    // Lane is accepted for wire compatibility but ignored: one session, one job.
+    state.lane = 0;
     installSession(state, identity, identity.userId);
     state.sessionId = sessionId;
     state.negotiatedVersion = negotiatedVersion;
@@ -2037,9 +2038,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       if (
         state.userId !== null &&
         state.rigId !== null &&
-        liveByUser.get(`${state.userId}:${state.rigId}:${state.lane}`) === state
+        liveByUser.get(`${state.userId}:${state.rigId}`) === state
       ) {
-        liveByUser.delete(`${state.userId}:${state.rigId}:${state.lane}`);
+        liveByUser.delete(`${state.userId}:${state.rigId}`);
       }
       log("gpp_connection_closed", {
         sessionId: state.sessionId ?? "",

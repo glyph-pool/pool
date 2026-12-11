@@ -1,5 +1,12 @@
 import { and, desc, eq, exists, gt, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
+import {
+  type EngineJobParent,
+  type EngineJobRequest,
+  type EngineJobSelection,
+  type EngineJobSource,
+  normalizeEngineSelection,
+} from "../engine/job-source.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
 import { assertServableJob, MAX_SHIFT, ROOT_PARENT_INDEX } from "../mining/job.ts";
@@ -103,6 +110,13 @@ export interface ProviderJobSourceOptions {
   scorerReady?: () => Promise<boolean>;
   /** Pool-local breadth/depth policy; defaults are conservative. */
   parentPolicy?: ProviderParentPolicy;
+  /**
+   * Optional engine hook that picks the parent for an identity's next job.
+   * When it has no selection (or fails/returns something unverifiable) the
+   * provider-selected parent is used. It never changes leases, deadlines or
+   * durable job reuse.
+   */
+  engine?: EngineJobSource;
 }
 
 interface ProviderState {
@@ -179,15 +193,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  */
 export function qubicEpochWindow(now: number): { startsAt: number; endsAt: number } {
   const date = new Date(now);
-  const end = Date.UTC(
-    date.getUTCFullYear(),
-    date.getUTCMonth(),
-    date.getUTCDate(),
-    12,
-    0,
-    0,
-    0,
-  );
+  const end = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 12, 0, 0, 0);
   const daysUntilWednesday = (3 - date.getUTCDay() + 7) % 7;
   let endsAt = end + daysUntilWednesday * DAY_MS;
   if (endsAt <= now) endsAt += WEEK_MS;
@@ -220,6 +226,20 @@ function isUsableTreeNode(node: AntTreeNode): boolean {
   );
 }
 
+/** The engine's parent in the shape the durable parent record and job expect. */
+function parentFromEngine(parent: EngineJobParent): SelectedParent {
+  return {
+    tick: parent.tick,
+    index: parent.index,
+    score: parent.score,
+    shift: parent.shift,
+    depth: parent.depth ?? null,
+    childCount: parent.childCount ?? null,
+    anchorTick: parent.anchorTick ?? null,
+    ann: parent.ann,
+  };
+}
+
 /**
  * Provider-backed job source.
  *
@@ -241,6 +261,7 @@ export class ProviderJobSource implements JobSource {
   readonly #leaseTtlMs: number;
   readonly #algorithmVersion: string;
   readonly #scorerReady: (() => Promise<boolean>) | undefined;
+  readonly #engine: EngineJobSource | undefined;
   readonly #maxTreePages: number;
   readonly #maxParentChildren: number;
   readonly #maxDepth: number;
@@ -280,6 +301,7 @@ export class ProviderJobSource implements JobSource {
     this.#leaseTtlMs = options.leaseTtlMs ?? Math.max(this.#refreshIntervalMs * 3, 60_000);
     this.#algorithmVersion = options.algorithmVersion ?? DEFAULT_ALGORITHM_VERSION;
     this.#scorerReady = options.scorerReady;
+    this.#engine = options.engine;
     const policy = options.parentPolicy ?? {};
     this.#maxTreePages = policy.maxTreePages ?? 16;
     this.#maxParentChildren = policy.maxParentChildren ?? 1;
@@ -886,7 +908,13 @@ export class ProviderJobSource implements JobSource {
     // A restart empties the in-memory cache but not the durable job. Reuse the
     // live job for this identity/lane instead of replacing it; otherwise every
     // share on the previous job is stale for no reason.
-    const reused = await this.#reuseLiveJob(state.context.epoch, seed.identity, identity, lane, now);
+    const reused = await this.#reuseLiveJob(
+      state.context.epoch,
+      seed.identity,
+      identity,
+      lane,
+      now,
+    );
     if (reused) {
       this.#jobCache.set(cacheKey, { job: reused, userId: identity.userId });
       this.#lastJobAt.set(`${state.context.epoch}:${seed.identity}`, now);
@@ -915,7 +943,21 @@ export class ProviderJobSource implements JobSource {
     }
     const anchorDigest = hexToBytes(anchorDigestHex);
 
-    const parent = await this.#selectParent(state, seed, shiftLimit, anchorTick);
+    // The engine may own the search line for this identity; otherwise the
+    // provider tree decides. Durable reuse and the identity spacing check above
+    // already returned, so this only affects genuinely new jobs.
+    const engineSelection = await this.#engineSelection(
+      state,
+      seed,
+      identity,
+      shiftLimit,
+      anchorTick,
+      now,
+    );
+    const parent =
+      engineSelection === null
+        ? await this.#selectParent(state, seed, shiftLimit, anchorTick)
+        : parentFromEngine(engineSelection.parent);
     if (!parent) return null;
 
     const job: MiningJob = {
@@ -950,6 +992,7 @@ export class ProviderJobSource implements JobSource {
         max: BigInt(state.context.nonceRules.kMax),
       },
       algorithm: { id: "bpp9000", version: this.#algorithmVersion },
+      ...(engineSelection?.walk === undefined ? {} : { walk: engineSelection.walk }),
     };
     assertServableJob(job);
 
@@ -1041,6 +1084,41 @@ export class ProviderJobSource implements JobSource {
     this.#lastJobAt.set(identityKey, now);
     this.#jobCache.set(cacheKey, { job, userId: identity.userId });
     return job;
+  }
+
+  /**
+   * Ask the engine for the parent of this identity's next job. A failure or an
+   * unusable answer falls back to provider selection: engine state must never
+   * stop the pool issuing valid work.
+   */
+  async #engineSelection(
+    state: ProviderState,
+    seed: PoolAssignmentSeed,
+    identity: RigIdentity,
+    shiftLimit: number,
+    anchorTick: number,
+    now: number,
+  ): Promise<EngineJobSelection | null> {
+    if (!this.#engine) return null;
+    const request: EngineJobRequest = {
+      epoch: state.context.epoch,
+      identity: seed.identity,
+      userId: identity.userId,
+      rigId: identity.rigId,
+      // One rig runs one GPP session and one job; lanes are wire compatibility
+      // only. The engine never splits a rig across lines.
+      lane: 0,
+      anchorTick,
+      shiftLimit,
+      miningSeed: hexToBytes(state.context.spectrumDigest),
+      initialTick: state.context.initialTick ?? null,
+      now,
+    };
+    try {
+      return normalizeEngineSelection(await this.#engine.parentFor(request), request);
+    } catch {
+      return null;
+    }
   }
 
   /**

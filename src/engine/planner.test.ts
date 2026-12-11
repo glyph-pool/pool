@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { GreedyPlanner, type Design } from "./planner.ts";
+import { type Design, GreedyPlanner } from "./planner.ts";
 
 type Net = { value: number };
 
@@ -16,12 +16,12 @@ const problem = {
 
 describe("greedy planner", () => {
   it("returns an empty plan when no design improves the start", () => {
-    const planner = new GreedyPlanner(
-      { ...problem, candidateDesigns: () => [] },
-      {},
-      () => 0,
-    );
-    expect(planner.plan("n", { value: 10 }, 1000)).toEqual({ startNode: "n", steps: [], predicted: [] });
+    const planner = new GreedyPlanner({ ...problem, candidateDesigns: () => [] }, {}, () => 0);
+    expect(planner.plan("n", { value: 10 }, 1000)).toEqual({
+      startNode: "n",
+      steps: [],
+      predicted: [],
+    });
   });
 
   it("chains improving designs and records each predicted error", () => {

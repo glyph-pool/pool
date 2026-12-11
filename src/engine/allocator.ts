@@ -2,46 +2,70 @@
  * GPU/rig allocator, ported from the pool-engine prototype.
  *
  * The allocator never moves a worker unless the move buys a lane something:
- * every identity gets a floor, spare workers follow priority × weight, every
- * line gets one worker, and the remainder goes to the line with the best tip.
+ * every active identity gets a floor, spare workers follow `priority` then
+ * weight × doctor boost, every line gets one worker, and the remainder goes to
+ * the line with the best tip. A worker is assigned to exactly one logical line
+ * at a time; lanes are the line ids, not separate rig sessions.
+ *
+ * Identity priority comes from the live policy view (`EnginePolicy.priority`),
+ * never from a precomputed field, so a ranking policy can raise an identity
+ * that is close to the seat cutoff.
  */
-import type { EngineIdentity, EngineLine, EngineWorker } from "./types.ts";
+import type { EngineIdentity, EnginePolicy, EngineWorker } from "./types.ts";
 
 export interface AllocatorOptions {
+  /** Workers allowed on a single root line (the first worker is always given). */
   rootLineMax: number;
+  /** Doctor weight boost for an identity; defaults to 1 (no boost). */
+  boost?(identity: string): number;
 }
 
 export const DEFAULT_ALLOCATOR: AllocatorOptions = { rootLineMax: 2 };
 
-function tipKey(line: EngineLine): number {
-  return line.tipError === null ? Number.POSITIVE_INFINITY : line.tipError;
+export interface AllocatorDecision {
+  /** Desired worker count per line id. */
+  targets: Record<string, number>;
+  /** Worker id -> target line id; empty means no move. */
+  moves: Record<string, string>;
 }
 
 /** Desired worker count per lane id. */
 export function laneTargets(
   workerCount: number,
   identities: EngineIdentity[],
+  policy: EnginePolicy,
   options: AllocatorOptions = DEFAULT_ALLOCATOR,
 ): Record<string, number> {
   if (workerCount <= 0) return {};
   const active = identities
     .filter((identity) => identity.lines.length > 0)
+    .map((identity) => ({
+      identity,
+      priority: policy.priority(identity.view),
+      weight: identity.weight * (options.boost?.(identity.name) ?? 1),
+    }))
     .sort((a, b) => b.priority - a.priority || b.weight - a.weight);
+
   const per = new Map<string, number>();
-  for (const identity of active) per.set(identity.name, 0);
-  for (const identity of active.slice(0, workerCount)) per.set(identity.name, 1);
+  for (const { identity } of active) per.set(identity.name, 0);
+  for (const { identity } of active.slice(0, workerCount)) per.set(identity.name, 1);
 
   const spare = workerCount - [...per.values()].reduce((sum, value) => sum + value, 0);
-  const totalWeight = active
-    .filter((identity) => (per.get(identity.name) ?? 0) > 0)
-    .reduce((sum, identity) => sum + identity.weight, 0) || 1;
-  for (const identity of active) {
+  const totalWeight =
+    active.reduce(
+      (sum, entry) => sum + ((per.get(entry.identity.name) ?? 0) > 0 ? entry.weight : 0),
+      0,
+    ) || 1;
+  for (const { identity, weight } of active) {
     if ((per.get(identity.name) ?? 0) > 0) {
-      per.set(identity.name, (per.get(identity.name) ?? 0) + Math.floor((spare * identity.weight) / totalWeight));
+      per.set(
+        identity.name,
+        (per.get(identity.name) ?? 0) + Math.floor((spare * weight) / totalWeight),
+      );
     }
   }
   let left = workerCount - [...per.values()].reduce((sum, value) => sum + value, 0);
-  for (const identity of active) {
+  for (const { identity } of active) {
     if (left <= 0) break;
     if ((per.get(identity.name) ?? 0) > 0) {
       per.set(identity.name, (per.get(identity.name) ?? 0) + 1);
@@ -50,10 +74,14 @@ export function laneTargets(
   }
 
   const targets: Record<string, number> = {};
-  for (const identity of active) {
+  for (const { identity } of active) {
     let remaining = per.get(identity.name) ?? 0;
     if (remaining <= 0) continue;
-    const lines = [...identity.lines].sort((a, b) => tipKey(a) - tipKey(b));
+    const lines = [...identity.lines].sort(
+      (a, b) =>
+        (a.tipError === null ? Number.POSITIVE_INFINITY : a.tipError) -
+        (b.tipError === null ? Number.POSITIVE_INFINITY : b.tipError),
+    );
     for (const line of lines) {
       if (remaining <= 0) break;
       targets[line.id] = 1;
@@ -77,11 +105,12 @@ export function planMoves(
   targets: Record<string, number>,
 ): Record<string, string> {
   const have = new Map<string, string[]>();
+  const laneOf = new Map<string, string>();
   for (const worker of workers) {
-    const lane = worker.lane;
-    const list = have.get(lane) ?? [];
+    laneOf.set(worker.id, worker.lane);
+    const list = have.get(worker.lane) ?? [];
     list.push(worker.id);
-    have.set(lane, list);
+    have.set(worker.lane, list);
   }
   const spare: string[] = [];
   for (const [lane, ids] of have) {
@@ -98,8 +127,18 @@ export function planMoves(
     }
   }
   for (const worker of spare) {
-    const current = workers.find((candidate) => candidate.id === worker)?.lane;
-    if (current !== "idle") moves[worker] = "idle";
+    if (laneOf.get(worker) !== "idle") moves[worker] = "idle";
   }
   return moves;
+}
+
+/** One allocation pass: desired line targets and the moves that reach them. */
+export function allocate(
+  workers: EngineWorker[],
+  identities: EngineIdentity[],
+  policy: EnginePolicy,
+  options: AllocatorOptions = DEFAULT_ALLOCATOR,
+): AllocatorDecision {
+  const targets = laneTargets(workers.length, identities, policy, options);
+  return { targets, moves: planMoves(workers, targets) };
 }

@@ -437,7 +437,9 @@ describe("ProviderSubmissionWorker", () => {
     });
     const anchorTick = job.anchor.tick;
     setAnchor(provider.state, anchorTick + 3);
-    clock += 10;
+    // The durable job is intentionally stable for its TTL; cross-job dedup
+    // requires a genuinely new job, so pass the first deadline.
+    clock += 600_001;
     const secondSnapshot = await jobSource.snapshotFor({ userId, rigId: "rig-worker" });
     if (!secondSnapshot.job) throw new Error("expected second job");
     artifactHashes.add(bytesToHex(secondSnapshot.job.task.artifactSha256));

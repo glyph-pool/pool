@@ -1,7 +1,9 @@
 /** Plan acceptance and execution, ported from `engine/plans.py`. */
+
+import type { CraftQueue } from "./crafter.ts";
 import type { Design, Planner } from "./planner.ts";
 import { planFinal, planIsStashed } from "./planner.ts";
-import type { CraftQueue } from "./crafter.ts";
+import type { DoctorRung } from "./types.ts";
 
 export interface PlanRunnerNode {
   id: string;
@@ -23,14 +25,16 @@ export interface PlanRunnerStore {
     state: string;
     note: string;
   }): Promise<void>;
-  plans(state: string): Promise<{
-    id: string;
-    identity: string;
-    start: string;
-    steps: Design[];
-    final: number | null;
-    state: string;
-  }[]>;
+  plans(state: string): Promise<
+    {
+      id: string;
+      identity: string;
+      start: string;
+      steps: Design[];
+      final: number | null;
+      state: string;
+    }[]
+  >;
   setPlanState(id: string, state: string, note?: string): Promise<void>;
 }
 
@@ -43,12 +47,27 @@ export interface PlanRunnerOptions {
   minGain: number;
   execCap: number;
   replanAfterMs: number;
+  /** Replay budget for a decouple-rung craft, mirroring the craft queue's. */
+  craftBudgetMs: number;
   now(): number;
+}
+
+/** Designs for the doctor's decouple rung, ported from the prototype Decoupler. */
+export interface PlanRunnerDecoupler<P> {
+  designs(payload: P, limit: number): Design[];
+}
+
+export interface PlanRunnerOutcome {
+  /** Plan requests accepted by the replan suppression. */
+  planned: number;
+  /** Node id of a child landed by the decouple rung, if any. */
+  child: string | null;
 }
 
 export class PlanRunner<P> {
   readonly #planner: Planner<P>;
   readonly #crafts: CraftQueue<P>;
+  readonly #decoupler: PlanRunnerDecoupler<P> | null;
   readonly #store: PlanRunnerStore;
   readonly #lines: PlanRunnerLines;
   readonly #options: PlanRunnerOptions;
@@ -60,10 +79,12 @@ export class PlanRunner<P> {
     crafts: CraftQueue<P>;
     store: PlanRunnerStore;
     lines: PlanRunnerLines;
+    decoupler?: PlanRunnerDecoupler<P>;
     options?: Partial<PlanRunnerOptions>;
   }) {
     this.#planner = options.planner;
     this.#crafts = options.crafts;
+    this.#decoupler = options.decoupler ?? null;
     this.#store = options.store;
     this.#lines = options.lines;
     this.#options = {
@@ -71,9 +92,54 @@ export class PlanRunner<P> {
       minGain: 3,
       execCap: 4,
       replanAfterMs: 6 * 3_600_000,
+      craftBudgetMs: 240_000,
       now: Date.now,
       ...options.options,
     };
+  }
+
+  /**
+   * Apply a doctor `plan` or `decouple` rung. Plan starts are queued through
+   * the same replan suppression as `request`; a decouple crafts the decoupler's
+   * designs from each start (best node first, then its ancestors) and starts a
+   * walk line from the first landed child.
+   */
+  async runRung(identity: string, rung: DoctorRung, why: string): Promise<PlanRunnerOutcome> {
+    if (rung.kind === "plan") {
+      let planned = 0;
+      for (const start of rung.starts) {
+        if (await this.request(identity, start, why)) planned += 1;
+      }
+      return { planned, child: null };
+    }
+    if (rung.kind !== "decouple" || this.#decoupler === null || !this.#crafts.available) {
+      return { planned: 0, child: null };
+    }
+    for (const start of rung.starts) {
+      const node = await this.#store.node(start);
+      if (!node) continue;
+      const designs = this.#decoupler.designs(JSON.parse(node.payload) as P, rung.tries);
+      for (const design of designs.slice(0, rung.tries)) {
+        const child = await this.#crafts.craftChild(
+          identity,
+          { id: node.id, payload: node.payload, error: node.error },
+          design,
+          `${identity}-decouple`,
+          8,
+          this.#options.craftBudgetMs,
+          "decoupled",
+        );
+        if (!child) continue;
+        await this.#lines.add(
+          identity,
+          "walk",
+          child.id,
+          `decoupling child (${design.kind}: ${design.note ?? ""})`,
+        );
+        return { planned: 0, child: child.id };
+      }
+    }
+    return { planned: 0, child: null };
   }
 
   async request(identity: string, nodeId: string, why: string): Promise<boolean> {
@@ -92,11 +158,17 @@ export class PlanRunner<P> {
       this.#queued.delete(request.node);
       const node = await this.#store.node(request.node);
       if (!node) continue;
-      const plan = this.#planner.plan(request.node, JSON.parse(node.payload) as P, this.#options.budgetMs);
+      const plan = this.#planner.plan(
+        request.node,
+        JSON.parse(node.payload) as P,
+        this.#options.budgetMs,
+      );
       const best = await this.#store.bestNode(request.identity);
       const final = planFinal(plan);
       const state =
-        best !== null && planIsStashed(plan, best.error, this.#options.minGain) ? "stashed" : "no_gain";
+        best !== null && planIsStashed(plan, best.error, this.#options.minGain)
+          ? "stashed"
+          : "no_gain";
       await this.#store.addPlan({
         id: `${request.identity}:${request.node}:${this.#options.now()}`,
         identity: request.identity,
@@ -148,7 +220,11 @@ export class PlanRunner<P> {
         5,
       );
       if (!child) {
-        await this.#store.setPlanState(plan.id, "stopped", `step ${index + 1} could not be crafted`);
+        await this.#store.setPlanState(
+          plan.id,
+          "stopped",
+          `step ${index + 1} could not be crafted`,
+        );
         return;
       }
       const node = await this.#store.node(child.id);

@@ -61,7 +61,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await db.delete(providerAssignments).where(inArray(providerAssignments.identity, [identities.accepted, identities.pending]));
+  await db
+    .delete(providerAssignments)
+    .where(inArray(providerAssignments.identity, [identities.accepted, identities.pending]));
   await db.delete(providerJobIdentities).where(inArray(providerJobIdentities.userId, userIds));
   await db.delete(shares).where(inArray(shares.userId, userIds));
   await db.delete(jobs).where(inArray(jobs.userId, userIds));

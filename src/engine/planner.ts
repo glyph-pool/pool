@@ -71,7 +71,9 @@ export class GreedyPlanner<P> implements Planner<P> {
 
   plan(startNode: string, payload: P, budgetMs: number): Plan {
     const end = this.#clock() + budgetMs;
-    let beams: Beam<P>[] = [{ error: this.#problem.error(payload), payload, steps: [], predicted: [] }];
+    let beams: Beam<P>[] = [
+      { error: this.#problem.error(payload), payload, steps: [], predicted: [] },
+    ];
     let best = beams[0]!;
     for (let depth = 0; depth < this.#options.depth; depth += 1) {
       const next: Beam<P>[] = [];

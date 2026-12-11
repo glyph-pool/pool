@@ -4,13 +4,14 @@ import {
   assertServableJob,
   clearsRatingFloor,
   evaluateShareRating,
+  jobPayloadHash,
   miningJobFromPayload,
   miningJobToPayload,
   ROOT_PARENT_INDEX,
   ratingBeatsParent,
   shareCreditWeight,
 } from "./job.ts";
-import type { MiningJob } from "./types.ts";
+import type { MiningJob, MiningWalk } from "./types.ts";
 
 function makeJob(overrides: Partial<MiningJob> = {}): MiningJob {
   const now = 1_000;
@@ -217,5 +218,59 @@ describe("job payload shift compatibility", () => {
     expect(() =>
       assertServableJob(makeJob({ parent: { ...makeJob().parent, shift: 169 } })),
     ).toThrow(/parent shift/);
+  });
+});
+
+describe("job payload walk hints", () => {
+  it("round-trips walk params and keeps them out of the durable payload hash", () => {
+    const walk: MiningWalk = {
+      arms: [
+        [10, 36, 50],
+        [1, 0, 50],
+      ],
+      salt: 9_007_199_254_740_993n,
+      cut: [1, 2],
+      cutSteps: 4,
+    };
+    const job = makeJob({ walk });
+    const payload = miningJobToPayload(job);
+    expect(payload.walk).toEqual({
+      arms: [
+        [10, 36, 50],
+        [1, 0, 50],
+      ],
+      salt: "9007199254740993",
+      cut: [1, 2],
+      cutSteps: 4,
+    });
+    expect(miningJobFromPayload(payload).walk).toEqual(walk);
+    // A restart rebuilds the job without its sampling hint; that must not look
+    // like a conflicting re-issue of the same job id.
+    expect(jobPayloadHash(job)).toBe(jobPayloadHash(makeJob()));
+    expect(() => assertServableJob(job)).not.toThrow();
+  });
+
+  it("rejects walk params a rig cannot sample", () => {
+    const rejected: MiningWalk[] = [
+      { arms: [], salt: 1n },
+      { arms: [[0, 0, 1]], salt: 1n },
+      { arms: [[11, 0, 1]], salt: 1n },
+      { arms: [[1, 256, 1]], salt: 1n },
+      { arms: [[1, 0, 0]], salt: 1n },
+      { arms: [[1, 0, 1.5]], salt: 1n },
+      { arms: [[1, 0, 1]], salt: -1n },
+      { arms: [[1, 0, 1]], salt: MAX_UINT64 + 1n },
+      { arms: [[1, 0, 1]], salt: 1n, cut: [1] },
+      { arms: [[1, 0, 1]], salt: 1n, cutSteps: 2 },
+      { arms: [[1, 0, 1]], salt: 1n, cut: [1, 1], cutSteps: 2 },
+      { arms: [[1, 0, 1]], salt: 1n, cut: [3_072], cutSteps: 2 },
+      { arms: [[1, 0, 1]], salt: 1n, cut: [1], cutSteps: 0 },
+    ];
+    for (const [index, walk] of rejected.entries()) {
+      expect(() => assertServableJob(makeJob({ walk })), `walk case ${index}`).toThrow(/walk/);
+    }
+    expect(() =>
+      assertServableJob(makeJob({ walk: { arms: [[10, 0, 1]], salt: 0n } })),
+    ).not.toThrow();
   });
 });

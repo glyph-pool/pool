@@ -9,6 +9,22 @@ export interface EpochState {
   endsAt: number;
 }
 
+/** One GPP/1 walk shape: `[L, K, weight]`, weight a positive relative integer. */
+export type MiningWalkArm = readonly [l: number, k: number, weight: number];
+
+/**
+ * Optional `job.walk` rig hint for crafting and root-cut search. It changes how
+ * a rig samples nonces, never what the pool accepts; legacy jobs omit it.
+ */
+export interface MiningWalk {
+  arms: readonly MiningWalkArm[];
+  /** uint64 per-job nonce salt; carried on the wire as a decimal string. */
+  salt: bigint;
+  /** Slots a root cut walk rewires in its first `cutSteps` steps. */
+  cut?: readonly number[];
+  cutSteps?: number;
+}
+
 export interface MiningJob {
   jobId: string;
   epoch: number;
@@ -34,6 +50,8 @@ export interface MiningJob {
   thresholds: { pool: bigint; network: bigint };
   nonce: { min: bigint; max: bigint };
   algorithm: { id: "bpp9000"; version: string };
+  /** Engine-selected walk parameters; absent for provider-only jobs. */
+  walk?: MiningWalk;
 }
 
 export interface MiningDifficulty {

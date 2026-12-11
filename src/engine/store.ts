@@ -11,7 +11,7 @@ import {
   engineWorkers,
 } from "./schema.ts";
 import type { DoctorEpisode } from "./types.ts";
-import type { WalkerLine, WalkerNode, WalkerStore } from "./walker.ts";
+import type { LineStore, Seed, WalkerLine, WalkerNode } from "./walker.ts";
 
 export interface EngineIdentityRow {
   name: string;
@@ -37,12 +37,32 @@ function tags(value: string): string[] {
   return value.split(",").filter((entry) => entry.length > 0);
 }
 
+/**
+ * Seeds are content addresses over `(identity, parent, seed, params)`, so the
+ * number/string distinction has to survive a reload: `1` and `"1"` replay to
+ * different children. Store the JSON form and read it back typed.
+ */
+function encodeSeed(seed: Seed | null): string | null {
+  return seed === null ? null : JSON.stringify(seed);
+}
+
+function decodeSeed(value: string | null): Seed | null {
+  if (value === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed === "number" || typeof parsed === "string") return parsed;
+  } catch {
+    // Rows written before the seed was typed stored the raw string.
+  }
+  return value;
+}
+
 function mapNode(row: typeof engineNodes.$inferSelect): WalkerNode {
   return {
     id: row.id,
     identity: row.identity,
     parent: row.parent,
-    seed: row.seed,
+    seed: decodeSeed(row.seed),
     params: (row.params ?? {}) as Record<string, unknown>,
     error: row.error,
     line: row.line,
@@ -67,7 +87,7 @@ function mapLine(row: typeof engineLines.$inferSelect): WalkerLine {
   };
 }
 
-export class EngineStore implements WalkerStore {
+export class EngineStore implements LineStore {
   async line(id: string): Promise<WalkerLine | null> {
     const rows = await db.select().from(engineLines).where(eq(engineLines.id, id)).limit(1);
     return rows[0] ? mapLine(rows[0]) : null;
@@ -78,7 +98,7 @@ export class EngineStore implements WalkerStore {
     return rows[0] ? mapNode(rows[0]) : null;
   }
 
-  async addNode(input: Parameters<WalkerStore["addNode"]>[0]): Promise<WalkerNode> {
+  async addNode(input: Parameters<LineStore["addNode"]>[0]): Promise<WalkerNode> {
     const parent = input.parent ? await this.node(input.parent) : null;
     const rows = await db
       .insert(engineNodes)
@@ -86,7 +106,7 @@ export class EngineStore implements WalkerStore {
         id: input.id,
         identity: input.identity,
         parent: input.parent,
-        seed: input.seed === null ? null : String(input.seed),
+        seed: encodeSeed(input.seed),
         params: input.params,
         error: input.error,
         line: input.line,
@@ -97,7 +117,9 @@ export class EngineStore implements WalkerStore {
       })
       .onConflictDoNothing({ target: engineNodes.id })
       .returning();
-    const row = rows[0] ?? (await db.select().from(engineNodes).where(eq(engineNodes.id, input.id)).limit(1))[0];
+    const row =
+      rows[0] ??
+      (await db.select().from(engineNodes).where(eq(engineNodes.id, input.id)).limit(1))[0];
     if (!row) throw new Error(`engine node ${input.id} was not persisted`);
     return mapNode(row);
   }
@@ -122,11 +144,22 @@ export class EngineStore implements WalkerStore {
   async tagNode(id: string, tag: string): Promise<void> {
     await db
       .update(engineNodes)
-      .set({ tags: sql`case when ${engineNodes.tags} = '' then ${tag} else ${engineNodes.tags} || ',' || ${tag} end` })
+      .set({
+        tags: sql`case
+          when (',' || ${engineNodes.tags} || ',') like ${`%,${tag},%`} then ${engineNodes.tags}
+          when ${engineNodes.tags} = '' then ${tag}
+          else ${engineNodes.tags} || ',' || ${tag}
+        end`,
+      })
       .where(eq(engineNodes.id, id));
   }
 
-  async nodesBelow(identity: string, line: string, maxError: number, excludeTag: string): Promise<WalkerNode[]> {
+  async nodesBelow(
+    identity: string,
+    line: string,
+    maxError: number,
+    excludeTag: string,
+  ): Promise<WalkerNode[]> {
     const rows = await db
       .select()
       .from(engineNodes)
@@ -171,15 +204,19 @@ export class EngineStore implements WalkerStore {
         target: engineLines.id,
         set: {
           state: "active",
+          kind: input.kind,
           start: input.start,
           tip: input.start,
           variant: input.variant,
+          note: input.note ?? "",
           createdAt: new Date(),
           lastGainAt: new Date(),
         },
       })
       .returning();
-    return mapLine(rows[0]!);
+    const row = rows[0];
+    if (!row) throw new Error(`engine line ${input.id} was not persisted`);
+    return mapLine(row);
   }
 
   async lines(identity?: string): Promise<WalkerLine[]> {
@@ -197,15 +234,21 @@ export class EngineStore implements WalkerStore {
     return rows.map(mapLine);
   }
 
+  /** Every line for the identity, retired included: the next id's sequence. */
+  async countLines(identity: string): Promise<number> {
+    const rows = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(engineLines)
+      .where(eq(engineLines.identity, identity));
+    return rows[0]?.count ?? 0;
+  }
+
   async bestNode(identity: string, rootOnly = false): Promise<WalkerNode | null> {
     const rows = await db
       .select()
       .from(engineNodes)
       .where(
-        and(
-          eq(engineNodes.identity, identity),
-          ...(rootOnly ? [isNull(engineNodes.parent)] : []),
-        ),
+        and(eq(engineNodes.identity, identity), ...(rootOnly ? [isNull(engineNodes.parent)] : [])),
       )
       .orderBy(asc(engineNodes.error), asc(engineNodes.createdAt))
       .limit(1);
@@ -271,7 +314,11 @@ export class EngineStore implements WalkerStore {
   }
 
   async episode(identity: string): Promise<DoctorEpisode | null> {
-    const rows = await db.select().from(engineEpisodes).where(eq(engineEpisodes.identity, identity)).limit(1);
+    const rows = await db
+      .select()
+      .from(engineEpisodes)
+      .where(eq(engineEpisodes.identity, identity))
+      .limit(1);
     const row = rows[0];
     if (!row) return null;
     return {
@@ -325,7 +372,11 @@ export class EngineStore implements WalkerStore {
 
   async plans(state?: string): Promise<EnginePlanRow[]> {
     const rows = state
-      ? await db.select().from(enginePlans).where(eq(enginePlans.state, state)).orderBy(asc(enginePlans.final))
+      ? await db
+          .select()
+          .from(enginePlans)
+          .where(eq(enginePlans.state, state))
+          .orderBy(asc(enginePlans.final))
       : await db.select().from(enginePlans).orderBy(desc(enginePlans.createdAt));
     return rows.map((row) => ({
       id: row.id,
@@ -341,7 +392,10 @@ export class EngineStore implements WalkerStore {
   }
 
   async setPlanState(id: string, state: string, note?: string): Promise<void> {
-    await db.update(enginePlans).set({ state, ...(note === undefined ? {} : { note }) }).where(eq(enginePlans.id, id));
+    await db
+      .update(enginePlans)
+      .set({ state, ...(note === undefined ? {} : { note }) })
+      .where(eq(enginePlans.id, id));
   }
 
   async workers(): Promise<{ id: string; lane: string }[]> {
@@ -356,7 +410,9 @@ export class EngineStore implements WalkerStore {
       .onConflictDoUpdate({ target: engineWorkers.rigId, set: { lane, updatedAt: new Date() } });
   }
 
-  async recentEvents(limit = 100): Promise<{ at: Date; kind: string; identity: string | null; text: string }[]> {
+  async recentEvents(
+    limit = 100,
+  ): Promise<{ at: Date; kind: string; identity: string | null; text: string }[]> {
     return db.select().from(engineEvents).orderBy(desc(engineEvents.id)).limit(limit);
   }
 

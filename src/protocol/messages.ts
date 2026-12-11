@@ -141,6 +141,34 @@ export const epochPayloadSchema = z
   })
   .refine((value) => value.endsAt > value.startsAt, "epoch.endsAt must be after startsAt");
 
+const walkArmSchema = z.tuple([
+  z.number().int().min(1).max(10),
+  z.number().int().min(0).max(255),
+  z
+    .number()
+    .int()
+    .min(1)
+    .max(2 ** 31 - 1),
+]);
+
+const walkSchema = z
+  .object({
+    arms: z.array(walkArmSchema).min(1).max(32),
+    /** uint64 decimal string, like `nonce`; 62-bit salts exceed JS safe integers. */
+    salt: uint64Decimal,
+    cut: z
+      .array(z.number().int().min(0).max(3_071))
+      .min(1)
+      .max(3_072)
+      .refine((slots) => new Set(slots).size === slots.length, "cut slots must be unique")
+      .optional(),
+    cutSteps: z.number().int().min(1).max(1_000).optional(),
+  })
+  .refine(
+    (walk) => (walk.cut === undefined) === (walk.cutSteps === undefined),
+    "cut and cutSteps must be provided together",
+  );
+
 export const jobPayloadSchema = z
   .object({
     jobId: ulid,
@@ -154,6 +182,8 @@ export const jobPayloadSchema = z
     thresholds: thresholdsSchema,
     nonce: nonceRangeSchema,
     algorithm: algorithmSchema,
+    /** Optional rig sampling hint; absent on legacy/provider-only jobs. */
+    walk: walkSchema.optional(),
   })
   .refine((value) => value.deadline > value.issuedAt, "job.deadline must be after issuedAt");
 

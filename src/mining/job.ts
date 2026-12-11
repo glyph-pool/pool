@@ -2,7 +2,7 @@ import { ANN_BYTES, MAX_UINT64, ULID_PATTERN } from "../protocol/constants.ts";
 import { encodeMessagePack } from "../protocol/framing.ts";
 import type { JobPayload } from "../protocol/messages.ts";
 import { sha256Hex } from "./hash.ts";
-import type { MiningJob } from "./types.ts";
+import type { MiningJob, MiningWalk } from "./types.ts";
 
 /** Root parent sentinel: `(tick=0, index=0xFFFFFFFF)` is the only root ref. */
 export const ROOT_PARENT_TICK = 0;
@@ -102,12 +102,17 @@ export function evaluateShareRating(
   return { ok: true };
 }
 
-/** Canonical payload hash used to detect a conflicting re-issue of a jobId. */
+/**
+ * Canonical payload hash used to detect a conflicting re-issue of a jobId.
+ * `walk` is a rig sampling hint and durable rows do not carry it, so hashing it
+ * would make a restart look like a conflicting re-issue of the same job.
+ */
 export function jobPayloadHash(job: MiningJob): string {
-  return sha256Hex(encodeMessagePack(miningJobToPayload(job)));
+  return sha256Hex(encodeMessagePack(jobPayloadBase(job)));
 }
 
-export function miningJobToPayload(job: MiningJob): JobPayload {
+/** The durable identity of a job: everything acceptance and recovery depend on. */
+function jobPayloadBase(job: MiningJob): Omit<JobPayload, "walk"> {
   return {
     jobId: job.jobId,
     epoch: job.epoch,
@@ -135,6 +140,21 @@ export function miningJobToPayload(job: MiningJob): JobPayload {
     },
     nonce: { min: job.nonce.min.toString(), max: job.nonce.max.toString() },
     algorithm: { id: job.algorithm.id, version: job.algorithm.version },
+  };
+}
+
+export function miningJobToPayload(job: MiningJob): JobPayload {
+  const payload = jobPayloadBase(job);
+  if (job.walk === undefined) return payload;
+  return {
+    ...payload,
+    walk: {
+      arms: job.walk.arms.map(([l, k, weight]) => [l, k, weight] as [number, number, number]),
+      salt: job.walk.salt.toString(),
+      ...(job.walk.cut === undefined
+        ? {}
+        : { cut: [...job.walk.cut], cutSteps: job.walk.cutSteps as number }),
+    },
   };
 }
 
@@ -167,6 +187,19 @@ export function miningJobFromPayload(payload: JobPayload): MiningJob {
     },
     nonce: { min: BigInt(payload.nonce.min), max: BigInt(payload.nonce.max) },
     algorithm: { id: payload.algorithm.id, version: payload.algorithm.version },
+    ...(payload.walk === undefined
+      ? {}
+      : {
+          walk: {
+            arms: payload.walk.arms.map(
+              ([l, k, weight]) => [l, k, weight] as [number, number, number],
+            ),
+            salt: BigInt(payload.walk.salt),
+            ...(payload.walk.cut === undefined
+              ? {}
+              : { cut: payload.walk.cut, cutSteps: payload.walk.cutSteps as number }),
+          },
+        }),
   };
 }
 
@@ -239,6 +272,50 @@ export function assertServableJob(job: MiningJob): void {
     }
     if (job.parent.shift !== 0) {
       throw new Error(`job ${job.jobId} root parent shift must be 0`);
+    }
+  }
+  if (job.walk !== undefined) assertServableWalk(job.jobId, job.walk);
+}
+
+/** Walk parameters a rig can sample; mirrors the GPP `job.walk` schema. */
+function assertServableWalk(jobId: string, walk: MiningWalk): void {
+  if (!Array.isArray(walk.arms) || walk.arms.length === 0 || walk.arms.length > 32) {
+    throw new Error(`job ${jobId} walk arms must be a non-empty array of at most 32 arms`);
+  }
+  for (const arm of walk.arms) {
+    if (!Array.isArray(arm) || arm.length !== 3) {
+      throw new Error(`job ${jobId} walk arm must be [L, K, weight]`);
+    }
+    const [l, k, weight] = arm;
+    if (!Number.isInteger(l) || l < 1 || l > 10) {
+      throw new Error(`job ${jobId} walk arm L must be in 1..10`);
+    }
+    if (!Number.isInteger(k) || k < 0 || k > 255) {
+      throw new Error(`job ${jobId} walk arm K must be in 0..255`);
+    }
+    if (!Number.isInteger(weight) || weight < 1 || weight > 2 ** 31 - 1) {
+      throw new Error(`job ${jobId} walk arm weight must be a positive integer`);
+    }
+  }
+  if (typeof walk.salt !== "bigint" || walk.salt < 0n || walk.salt > MAX_UINT64) {
+    throw new Error(`job ${jobId} walk salt must be a uint64`);
+  }
+  if ((walk.cut === undefined) !== (walk.cutSteps === undefined)) {
+    throw new Error(`job ${jobId} walk cut and cutSteps must be provided together`);
+  }
+  if (walk.cut !== undefined && walk.cutSteps !== undefined) {
+    if (!Array.isArray(walk.cut) || walk.cut.length === 0) {
+      throw new Error(`job ${jobId} walk cut must be a non-empty slot list`);
+    }
+    if (!Number.isInteger(walk.cutSteps) || walk.cutSteps < 1 || walk.cutSteps > 1_000) {
+      throw new Error(`job ${jobId} walk cutSteps must be in 1..1000`);
+    }
+    const seen = new Set<number>();
+    for (const slot of walk.cut) {
+      if (!Number.isInteger(slot) || slot < 0 || slot > 3_071 || seen.has(slot)) {
+        throw new Error(`job ${jobId} walk cut slots must be unique values in 0..3071`);
+      }
+      seen.add(slot);
     }
   }
 }

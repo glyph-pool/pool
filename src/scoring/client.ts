@@ -12,6 +12,11 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 export type Sleep = (milliseconds: number) => Promise<void>;
 
 const SCORE_PATH = "/v1/score";
+const ANN_SHAPE_PATH = "/v1/ann-shape";
+const PROBE_PATH = "/v1/probe";
+const CPROBE_PATH = "/v1/cprobe";
+const MOVES_PATH = "/v1/moves";
+const CRAFT_PATH = "/v1/craft";
 const SCORE_BATCH_PATH = "/v1/score-batch";
 const HEALTH_PATH = "/healthz";
 const READY_PATH = "/readyz";
@@ -94,6 +99,50 @@ export type ScorerReadiness =
       workers: number;
     }
   | { ready: false; reason: string };
+
+export interface ScorerOperationOptions {
+  /** Epoch mining seed; selects the scorer's context. */
+  seed: Uint8Array;
+  deadlineMs?: number;
+  requestId?: string;
+}
+
+export interface AnnShape {
+  control: number;
+  output: number;
+  core: number;
+  cone: number;
+  readers: number;
+  coupled: boolean;
+  free: number;
+}
+
+export interface ScorerMove {
+  slot: number;
+  target: number;
+}
+
+export interface ScorerProbeRow extends ScorerMove {
+  error: number;
+  shift: number;
+}
+
+export interface ScorerMoveResult {
+  error: number;
+  shift: number;
+  rankingKey: number;
+  ann: Uint8Array;
+}
+
+export interface ScorerCraftHit {
+  counter: bigint;
+  k: number;
+}
+
+export interface ScorerCraftResult {
+  hits: ScorerCraftHit[];
+  tries: bigint;
+}
 
 export interface ScorerHttpClientOptions {
   /** Origin (plus optional path prefix) of the scorer service, e.g. `http://scorer:4100`. */
@@ -438,6 +487,132 @@ export class ScorerHttpClient {
     });
   }
 
+  async annShape(options: ScorerOperationOptions, ann: Uint8Array): Promise<AnnShape> {
+    const body = this.#operationBody(options, { ann });
+    const decoded = await this.#operation(ANN_SHAPE_PATH, body, "shaped");
+    return {
+      control: this.#uint(decoded, "control", 1023),
+      output: this.#uint(decoded, "output", 1023),
+      core: this.#uint(decoded, "core", 1024),
+      cone: this.#uint(decoded, "cone", 1024),
+      readers: this.#uint(decoded, "readers", 3072),
+      coupled: decoded.coupled === true,
+      free: this.#uint(decoded, "free", 1024),
+    };
+  }
+
+  async probe(
+    options: ScorerOperationOptions,
+    input: {
+      shiftLimit: number;
+      targets: Uint8Array;
+      parent: { ann: Uint8Array; shift: number };
+      moves?: readonly ScorerMove[];
+      cone?: boolean;
+      readoutOnly?: boolean;
+    },
+  ): Promise<ScorerProbeRow[]> {
+    const body = this.#operationBody(options, {
+      shift_limit: input.shiftLimit,
+      targets: input.targets,
+      parent: { ann: input.parent.ann, shift: input.parent.shift },
+      ...(input.moves === undefined ? {} : { moves: input.moves }),
+      ...(input.cone === undefined ? {} : { cone: input.cone }),
+    });
+    const decoded = await this.#operation(
+      input.readoutOnly ? CPROBE_PATH : PROBE_PATH,
+      body,
+      "probed",
+    );
+    if (!Array.isArray(decoded.results)) {
+      throw new ScorerProtocolError("probe response is missing results");
+    }
+    return decoded.results.map((row) => {
+      if (!isMap(row)) throw new ScorerProtocolError("probe result must be a map");
+      return {
+        slot: this.#uint(row, "slot", 3071),
+        target: this.#uint(row, "target", 1023),
+        error: this.#uint(row, "error", 0xffffffff),
+        shift: this.#uint(row, "shift", 168),
+      };
+    });
+  }
+
+  async moves(
+    options: ScorerOperationOptions,
+    input: {
+      shiftLimit: number;
+      targets: Uint8Array;
+      parent: { ann: Uint8Array; shift: number };
+      moves: readonly ScorerMove[];
+    },
+  ): Promise<ScorerMoveResult> {
+    const body = this.#operationBody(options, {
+      shift_limit: input.shiftLimit,
+      targets: input.targets,
+      parent: { ann: input.parent.ann, shift: input.parent.shift },
+      moves: input.moves,
+    });
+    const decoded = await this.#operation(MOVES_PATH, body, "rated");
+    if (!(decoded.ann instanceof Uint8Array)) {
+      throw new ScorerProtocolError("moves response is missing the child ANN");
+    }
+    return {
+      error: this.#uint(decoded, "error", 0xffffffff),
+      shift: this.#uint(decoded, "shift", 168),
+      rankingKey: this.#uint(decoded, "ranking_key", Number.MAX_SAFE_INTEGER),
+      ann: decoded.ann,
+    };
+  }
+
+  async craft(
+    options: ScorerOperationOptions,
+    input: {
+      publicKey: Uint8Array;
+      anchorDigest: Uint8Array;
+      ann: Uint8Array;
+      shift?: number;
+      l: number;
+      k: number;
+      spec: string;
+      salt?: bigint;
+      want: number;
+      maxTries?: bigint;
+      threads?: number;
+    },
+  ): Promise<ScorerCraftResult> {
+    const body = this.#operationBody(options, {
+      public_key: input.publicKey,
+      anchor_tick_digest: input.anchorDigest,
+      ann: input.ann,
+      ...(input.shift === undefined ? {} : { shift: input.shift }),
+      l: input.l,
+      k: input.k,
+      spec: input.spec,
+      ...(input.salt === undefined ? {} : { salt: input.salt }),
+      want: input.want,
+      ...(input.maxTries === undefined ? {} : { max_tries: input.maxTries }),
+      ...(input.threads === undefined ? {} : { threads: input.threads }),
+    });
+    const decoded = await this.#operation(CRAFT_PATH, body, "crafted");
+    if (!Array.isArray(decoded.hits)) {
+      throw new ScorerProtocolError("craft response is missing hits");
+    }
+    const hits = decoded.hits.map((hit) => {
+      if (!isMap(hit)) throw new ScorerProtocolError("craft hit must be a map");
+      const counter = hit.counter;
+      if (typeof counter !== "bigint" && typeof counter !== "number") {
+        throw new ScorerProtocolError("craft hit counter is invalid");
+      }
+      return { counter: BigInt(counter), k: this.#uint(hit, "k", 255) };
+    });
+    const tries = decoded.tries;
+    if (typeof tries !== "bigint" && typeof tries !== "number") {
+      throw new ScorerProtocolError("craft tries is invalid");
+    }
+    return { hits, tries: BigInt(tries) };
+  }
+
   async health(): Promise<ScorerHealth> {
     const body = await this.#send(HEALTH_PATH, undefined, "GET");
     const decoded = jsonBody(body);
@@ -599,6 +774,50 @@ export class ScorerHttpClient {
       throw new ScorerHttpError(response.status, lastCode);
     }
     throw new ScorerHttpError(lastStatus ?? 0, lastCode);
+  }
+
+  #operationBody(options: ScorerOperationOptions, fields: Record<string, unknown>) {
+    if (!(options.seed instanceof Uint8Array) || options.seed.byteLength !== 32) {
+      throw new ScorerInputError("scorer operation seed must be 32 bytes");
+    }
+    return {
+      schema: SCORER_SCHEMA,
+      request_id: options.requestId ?? crypto.randomUUID(),
+      mining_seed: options.seed,
+      ...(options.deadlineMs === undefined ? {} : { deadline_ms: options.deadlineMs }),
+      ...fields,
+    };
+  }
+
+  async #operation(
+    path: string,
+    body: Record<string, unknown>,
+    expectedStatus: string,
+  ): Promise<Record<string, unknown>> {
+    const responseBody = await this.#send(path, this.#encodeBody(body));
+    let decoded: unknown;
+    try {
+      decoded = decodeMessagePack(responseBody);
+    } catch {
+      throw new ScorerProtocolError("scorer operation response is not valid MessagePack");
+    }
+    if (!isMap(decoded)) throw new ScorerProtocolError("scorer operation response must be a map");
+    if (decoded.schema !== SCORER_SCHEMA) {
+      throw new ScorerProtocolError("scorer operation schema is not 1");
+    }
+    if (decoded.status !== expectedStatus) {
+      const code = readString(decoded, "code") ?? readString(decoded, "status");
+      throw new ScorerHttpError(200, code);
+    }
+    return decoded;
+  }
+
+  #uint(map: Record<string, unknown>, key: string, maximum: number): number {
+    const field = readUint(map, key, maximum);
+    if (!field.ok || field.value === undefined) {
+      throw new ScorerProtocolError(`scorer operation field ${key} is invalid`);
+    }
+    return field.value;
   }
 
   #retryDelay(attempt: number): number {

@@ -1,4 +1,5 @@
 import type { Db } from "../db/client.ts";
+import type { EngineJobSource } from "../engine/job-source.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import type { MiningStore } from "../mining/store.ts";
 import {
@@ -47,6 +48,8 @@ export interface ProviderRuntimeOptions {
   algorithmVersion?: string;
   scorerReady?: () => Promise<boolean>;
   parentPolicy?: ProviderParentPolicy;
+  /** Engine parent selector, or a factory that receives the provider client. */
+  engine?: EngineJobSource | ((client: ProviderJobReader) => EngineJobSource);
   submissionIntervalMs?: number;
   submissionBatchSize?: number;
   /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
@@ -104,6 +107,11 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
       : {}),
     ...(options.scorerReady ? { scorerReady: options.scorerReady } : {}),
     ...(options.parentPolicy ? { parentPolicy: options.parentPolicy } : {}),
+    ...(options.engine
+      ? {
+          engine: typeof options.engine === "function" ? options.engine(client) : options.engine,
+        }
+      : {}),
   };
   const jobSource = createProviderJobSource(jobSourceOptions);
 

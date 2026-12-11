@@ -35,18 +35,18 @@ export {
 export {
   type ProviderAssignmentRow,
   type ProviderEventCursorRow,
-  type RigTelemetryRow,
   type ProviderIdentityLeaseRow,
   type ProviderJobIdentityRow,
   type ProviderParentStateRow,
   type ProviderSubmissionRow,
   providerAssignments,
   providerEventCursors,
-  rigTelemetry,
   providerIdentityLeases,
   providerJobIdentities,
   providerParentStates,
   providerSubmissions,
+  type RigTelemetryRow,
+  rigTelemetry,
 } from "./schema.ts";
 export {
   type ProviderSubmissionClient,
