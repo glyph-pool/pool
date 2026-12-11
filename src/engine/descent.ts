@@ -34,7 +34,7 @@ export interface DescentOptions {
     | "parentAnn"
     | "submitSolution"
   >;
-  scorer: Pick<ScorerHttpClient, "annShape" | "probe" | "moves" | "craft">;
+  scorer: Pick<ScorerHttpClient, "annShape" | "probe" | "moves" | "changes" | "craft">;
   maxIdentities?: number;
   intervalMs?: number;
   craftBudgetMs?: number;
@@ -440,7 +440,25 @@ export class EngineDescent {
     const seed = seeds[0];
     if (seed === undefined) return null;
     const { L, K, counter } = walkShape(seed);
-    const moves = design.moves.map((move) => move as readonly [number, number]);
+    const nonce = nonceHex(L, K, BigInt(counter), salt);
+    let moves = design.moves.map((move) => move as readonly [number, number]);
+    try {
+      const changes = await this.#scorer.changes(
+        { seed: hexToBytes(task.seed), deadlineMs: 30_000 },
+        {
+          publicKey: hexToBytes(task.pub),
+          nonce: hexToBytes(nonce),
+          anchorDigest: hexToBytes(task.anchor),
+          steps: 1_000,
+          maxMutations: 255,
+        },
+      );
+      if (changes.length > 0) {
+        moves = changes.map((change) => [change.slot, change.target] as const);
+      }
+    } catch {
+      // Fall back to the planned design; the provider still verifies the walk.
+    }
     const child = await this.#scorer.moves(
       { seed: hexToBytes(task.seed), deadlineMs: 30_000 },
       {
@@ -451,7 +469,7 @@ export class EngineDescent {
       },
     );
     if (child.error >= parent.err) return null;
-    return { nonce: nonceHex(L, K, BigInt(counter), salt), error: child.error };
+    return { nonce, error: child.error };
   }
 
   async #submit(

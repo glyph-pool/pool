@@ -89,6 +89,9 @@ function scorer() {
     async moves() {
       return { error: 90, shift: 0, rankingKey: 90, ann: Buffer.from(ANN, "hex") };
     },
+    async changes() {
+      return [{ step: 0, index: 0, slot: 1, target: 0 }];
+    },
     async craft() {
       return { hits: [{ counter: 7n, k: 0 }], tries: 10n };
     },

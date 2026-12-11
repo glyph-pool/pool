@@ -17,6 +17,7 @@ const PROBE_PATH = "/v1/probe";
 const CPROBE_PATH = "/v1/cprobe";
 const MOVES_PATH = "/v1/moves";
 const CRAFT_PATH = "/v1/craft";
+const CHANGES_PATH = "/v1/changes";
 const SCORE_BATCH_PATH = "/v1/score-batch";
 const HEALTH_PATH = "/healthz";
 const READY_PATH = "/readyz";
@@ -137,6 +138,13 @@ export interface ScorerMoveResult {
 export interface ScorerCraftHit {
   counter: bigint;
   k: number;
+}
+
+export interface ScorerChange {
+  step: number;
+  index: number;
+  slot: number;
+  target: number;
 }
 
 export interface ScorerCraftResult {
@@ -565,6 +573,38 @@ export class ScorerHttpClient {
       rankingKey: this.#uint(decoded, "ranking_key", Number.MAX_SAFE_INTEGER),
       ann: decoded.ann,
     };
+  }
+
+  async changes(
+    options: ScorerOperationOptions,
+    input: {
+      publicKey: Uint8Array;
+      nonce: Uint8Array;
+      anchorDigest: Uint8Array;
+      steps: number;
+      maxMutations?: number;
+    },
+  ): Promise<ScorerChange[]> {
+    const body = this.#operationBody(options, {
+      public_key: input.publicKey,
+      nonce: input.nonce,
+      anchor_tick_digest: input.anchorDigest,
+      steps: input.steps,
+      ...(input.maxMutations === undefined ? {} : { max_mutations: input.maxMutations }),
+    });
+    const decoded = await this.#operation(CHANGES_PATH, body, "decoded");
+    if (!Array.isArray(decoded.changes)) {
+      throw new ScorerProtocolError("changes response is missing changes");
+    }
+    return decoded.changes.map((row) => {
+      if (!isMap(row)) throw new ScorerProtocolError("change must be a map");
+      return {
+        step: this.#uint(row, "step", 999),
+        index: this.#uint(row, "index", 9),
+        slot: this.#uint(row, "slot", 3071),
+        target: this.#uint(row, "target", 1023),
+      };
+    });
   }
 
   async craft(
