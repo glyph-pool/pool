@@ -331,30 +331,41 @@ export class ProviderJobSource implements JobSource {
       return empty;
     }
 
-    const seed = await this.#leaseIdentity(state, identity, lane, now);
-    if (!seed) return empty;
-
     const artifact = await this.#taskArtifact(state);
     const shiftLimit = state.taskData.shiftLimit;
     if (shiftLimit === undefined) return empty;
-    const job = await this.#jobFor(
-      state,
-      epoch,
-      seed,
-      artifact,
-      identity,
-      lane,
-      shiftLimit,
-      now,
-      state.stale,
-    );
-    return {
-      epoch,
-      job,
-      difficulty,
-      epochMiningSeed: hexToBytes(artifact.bundle.spectrumDigest),
-      shiftLimit,
-    };
+
+    // An identity whose provider tree has no safe parent must not pin the rig
+    // forever. Try a bounded set of identities and release the ones that
+    // cannot produce work, so the next refresh can use a different tree.
+    const excluded = new Set<string>();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const seed = await this.#leaseIdentity(state, identity, lane, now, excluded);
+      if (!seed) return empty;
+      const job = await this.#jobFor(
+        state,
+        epoch,
+        seed,
+        artifact,
+        identity,
+        lane,
+        shiftLimit,
+        now,
+        state.stale,
+      );
+      if (job) {
+        return {
+          epoch,
+          job,
+          difficulty,
+          epochMiningSeed: hexToBytes(artifact.bundle.spectrumDigest),
+          shiftLimit,
+        };
+      }
+      excluded.add(seed.identity);
+      await this.#leaseStore.release(seed.identity, state.context.epoch, identity.rigId);
+    }
+    return empty;
   }
 
   /**
@@ -670,9 +681,11 @@ export class ProviderJobSource implements JobSource {
     identity: RigIdentity,
     lane: number,
     now: number,
+    excluded: ReadonlySet<string> = new Set(),
   ): Promise<PoolAssignmentSeed | null> {
     const epoch = state.context.epoch;
     for (const seed of deterministicIdentityOrder(state.seeds, identity.rigId)) {
+      if (excluded.has(seed.identity)) continue;
       const acquired = await this.#leaseStore.acquire({
         identity: seed.identity,
         epoch,
