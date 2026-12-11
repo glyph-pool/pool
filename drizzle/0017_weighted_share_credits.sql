@@ -1,0 +1,1 @@
+ALTER TABLE "share_credits" ADD COLUMN "weight_details" jsonb;

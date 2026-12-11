@@ -1291,7 +1291,7 @@ export const openApiDocument = {
           amount: { type: ["string", "integer"], description: "Positive integer QU amount." },
           source: { type: "string", maxLength: 200 },
           reference: { type: "string", maxLength: 200 },
-          feeBps: { type: "integer", minimum: 0, maximum: 10000 },
+          feeBps: { type: "integer", minimum: 0, maximum: 10000, default: 600 },
           windowEpochs: { type: "integer", minimum: 1, maximum: 64 },
         },
       },

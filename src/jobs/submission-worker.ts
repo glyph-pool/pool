@@ -88,6 +88,7 @@ interface Candidate {
   mappingParentTick: number | null;
   mappingParentIndex: number | null;
   mappingParentShift: number | null;
+  mappingParentDepth: number | null;
   poolThreshold: string | null;
   taskShiftLimit: number | null;
 }
@@ -307,6 +308,7 @@ export class ProviderSubmissionWorker {
         mappingParentTick: providerJobIdentities.parentTick,
         mappingParentIndex: providerJobIdentities.parentIndex,
         mappingParentShift: providerJobIdentities.parentShift,
+        mappingParentDepth: providerJobIdentities.parentDepth,
         poolThreshold: providerJobIdentities.poolThreshold,
         taskShiftLimit: providerJobIdentities.taskShiftLimit,
       })
@@ -1030,7 +1032,13 @@ export class ProviderSubmissionWorker {
       outcome.providerScore === undefined ? (score === null ? null : score) : outcome.providerScore;
     const credit =
       outcome.status === "accepted" && verdictScore !== null
-        ? shareCreditWeight(verdictScore, shift)
+        ? shareCreditWeight(verdictScore, shift, {
+            poolThreshold:
+              candidate.poolThreshold === null ? FRAME_WIDTH : BigInt(candidate.poolThreshold),
+            parentScore: candidate.parentScore,
+            parentShift: candidate.parentShift ?? 0,
+            parentDepth: candidate.mappingParentDepth ?? 0,
+          })
         : null;
 
     await tx

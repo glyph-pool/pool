@@ -290,7 +290,7 @@ const settlementSchema = z.object({
   amount: amountSchema,
   source: z.string().min(1).max(200),
   reference: z.string().min(1).max(200),
-  feeBps: z.number().int().min(0).max(10_000).optional(),
+  feeBps: z.number().int().min(0).max(10_000).default(600),
   windowEpochs: z.number().int().min(1).max(64).optional(),
 });
 
@@ -509,6 +509,7 @@ ledgerRoutes.get("/me/ledger/credits", async (c) => {
       providerShift: credit.providerShift,
       weight: serializeAmount(credit.weight),
       formula: credit.formula,
+      weightDetails: credit.weightDetails,
       evidence: credit.evidence,
       onchainTick: credit.onchainTick,
       onchainIndex: credit.onchainIndex,

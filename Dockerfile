@@ -14,6 +14,7 @@ RUN bun install --frozen-lockfile
 
 COPY --chown=bun:bun drizzle.config.ts tsconfig.json ./
 COPY --chown=bun:bun src ./src
+COPY --chown=bun:bun scripts ./scripts
 COPY --chown=bun:bun drizzle ./drizzle
 
 USER bun
@@ -29,6 +30,7 @@ WORKDIR /app
 COPY --from=deps --chown=bun:bun /app/node_modules ./node_modules
 COPY --chown=bun:bun package.json bun.lock tsconfig.json ./
 COPY --chown=bun:bun src ./src
+COPY --chown=bun:bun scripts ./scripts
 COPY --chown=bun:bun drizzle ./drizzle
 
 USER bun

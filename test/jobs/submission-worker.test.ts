@@ -221,7 +221,7 @@ describe("ProviderSubmissionWorker", () => {
     expect(providerVerdict).toMatchObject({
       status: "accepted",
       final: true,
-      credit: shareCreditWeight(4_100n, 0).toString(),
+      credit: shareCreditWeight(4_100n, 0, { poolThreshold: 4_350n, parentShift: 0 }).toString(),
       providerReference: `ant-${bytesToHex(bytes).slice(0, 16)}`,
     });
 
@@ -572,7 +572,7 @@ describe("ProviderSubmissionWorker", () => {
     expect(providerVerdict).toMatchObject({
       status: "accepted",
       final: true,
-      credit: shareCreditWeight(4_100n, 0).toString(),
+      credit: shareCreditWeight(4_100n, 0, { poolThreshold: 4_350n, parentShift: 0 }).toString(),
     });
     expect((await submissionRow(shareId))?.state).toBe("accepted");
     expect(provider.submissions).toHaveLength(1);
@@ -644,7 +644,7 @@ describe("ProviderSubmissionWorker", () => {
     const providerVerdict = (await shareVerdicts(shareId)).find(
       (verdict) => verdict.stage === "provider",
     );
-    expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3).toString());
+    expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3, { poolThreshold: 4_350n, parentShift: 0 }).toString());
   });
 
   it("blocks a share whose job has no provider identity mapping", async () => {
@@ -885,7 +885,7 @@ describe("ProviderSubmissionWorker", () => {
       (verdict) => verdict.stage === "provider",
     );
     expect(providerVerdict?.shift).toBe(3);
-    expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3).toString());
+    expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3, { poolThreshold: 4_350n, parentShift: 0 }).toString());
     expect((await submissionRow(shareId))?.providerScore).toBe("4100");
   });
 

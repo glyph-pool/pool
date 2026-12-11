@@ -217,6 +217,8 @@ export const shareCredits = pgTable(
     providerShift: integer("provider_shift").notNull().default(0),
     weight: numeric("weight", { precision: 78, scale: 0 }).notNull(),
     formula: text("formula").notNull(),
+    /** Deterministic factor breakdown for audit and simulation. */
+    weightDetails: jsonb("weight_details"),
     evidence: text("evidence").notNull(),
     evidenceRef: text("evidence_ref").notNull(),
     onchainTick: bigint("onchain_tick", { mode: "number" }),

@@ -1,4 +1,5 @@
 import { ANN_BYTES, MAX_UINT64, ULID_PATTERN } from "../protocol/constants.ts";
+import { shareWeightV2, type WeightInput } from "../ledger/weighting.ts";
 import { encodeMessagePack } from "../protocol/framing.ts";
 import type { JobPayload } from "../protocol/messages.ts";
 import { sha256Hex } from "./hash.ts";
@@ -36,11 +37,19 @@ export function ratingBeatsParent(child: Rating, parent: Rating): boolean {
  * Deterministic PPLNS weight. The raw error count is lower-is-better, so it is
  * inverted before it is used as credit; shift scales the weight. Always > 0.
  */
-export function shareCreditWeight(score: bigint, shift: number): bigint {
-  const error = score < 0n ? 0n : score > FRAME_WIDTH ? FRAME_WIDTH : score;
-  const quality = FRAME_WIDTH - error;
-  const frame = Math.max(shift, 0);
-  return (quality > 0n ? quality : 1n) * BigInt(frame + 1);
+export function shareCreditWeight(
+  score: bigint,
+  shift: number,
+  factors: Omit<Partial<WeightInput>, "score" | "shift"> = {},
+): bigint {
+  return shareWeightV2({
+    score,
+    shift,
+    poolThreshold: factors.poolThreshold ?? FRAME_WIDTH,
+    parentScore: factors.parentScore,
+    parentShift: factors.parentShift,
+    parentDepth: factors.parentDepth,
+  }).weight;
 }
 
 export type ShareRatingRejection =

@@ -102,13 +102,21 @@ an on-chain commit is provisional; the epoch-close path is an operator reconcili
 inference. One `share_id` can be credited once (unique constraint), and the batch idempotency key plus
 the confirmed share-set hash prevent replay with a changed set.
 
-Weight is the published, versioned transform `bpp9000_quality_v1` (the bpp9000 score is an error
+Weight is the published, versioned transform `bpp9000_progress_v2` (the bpp9000 score is an error
 count, lower better):
 
 ```
-quality = max(8760 - providerScore, 1)        // 8760 = full frame error count
-weight  = quality * (providerShift + 1)       // shift in [0, 168]
+quality       = max(poolThreshold - score + 1, 1)
+shiftFactor   = 1 + 4 * shift
+progress      = 1 + floor(max(parentScore - score, 0) / 64)
+shiftProgress = 1 + 8 * max(shift - parentShift, 0)   // neutral when parentShift is unknown
+depthFactor   = 1 + floor(parentDepth / 16)
+weight        = quality * shiftFactor * progress * shiftProgress * depthFactor
 ```
+
+The pool fee is 6% (`600` bps) and is recognized in the treasury. Revenue for work epoch `N`
+settles in epoch `N + 1`; the current epoch is never distributable. The fee breakdown is stored in
+`share_credits.weight_details`, and `weight` alone drives allocation.
 
 It is integer-only and deterministic, strictly decreases with error and strictly increases with
 shift. A perfect score gets the maximum weight; the error ceiling gets weight 1, never zero. The

@@ -13,9 +13,9 @@ import {
   LedgerValidationError,
   MAX_SHIFT,
   parseUnits,
-  shareWeight,
-  WEIGHT_FORMULA,
 } from "./money.ts";
+import { shareWeightV2, WEIGHT_FORMULA_V2 } from "./weighting.ts";
+import { TREASURY_FEE_BPS } from "./economics.ts";
 import { accountBalance, type Executor, LedgerError, postTransactionTx } from "./posting.ts";
 import {
   accountModes,
@@ -63,6 +63,7 @@ export interface ShareCreditView {
   providerShift: number;
   weight: bigint;
   formula: string;
+  weightDetails: unknown;
   evidence: "onchain" | "epoch_close";
   onchainTick: number | null;
   onchainIndex: number | null;
@@ -428,6 +429,10 @@ interface CandidateShare {
   providerReference: string;
   providerScore: bigint;
   shift: number;
+  parentScore: bigint | null;
+  parentShift: number | null;
+  parentDepth: number;
+  poolThreshold: bigint;
   onchainTick: number | null;
   onchainIndex: number | null;
   /** Provider-accepted but uncommitted; finalized by the epoch-close call. */
@@ -489,7 +494,7 @@ export async function creditConfirmedShares(
   // With per-share on-chain proofs or an explicit reconciliation list only the
   // supplied shares can be credited, so the query is narrowed to them. A plain
   // epoch-close batch still reads every provider-final accepted share.
-  const narrowed = input.evidence === "onchain" || reconcileUncommitted;
+  const narrowed = input.shares !== undefined || reconcileUncommitted;
   const rows = await database
     .select({
       shareId: shares.id,
@@ -505,6 +510,11 @@ export async function creditConfirmedShares(
       verdictShift: verdicts.shift,
       shareScore: shares.score,
       shareShift: shares.shift,
+      shareParentScore: shares.parentScore,
+      shareParentShift: shares.parentShift,
+      mappingParentShift: providerJobIdentities.parentShift,
+      poolThreshold: providerJobIdentities.poolThreshold,
+      parentDepth: providerJobIdentities.parentDepth,
       submissionState: providerSubmissions.state,
       submissionVerdict: providerSubmissions.providerVerdict,
       submissionReference: providerSubmissions.providerReference,
@@ -519,6 +529,10 @@ export async function creditConfirmedShares(
         eq(verdicts.stage, "provider"),
         eq(verdicts.status, "accepted"),
         eq(verdicts.final, true),
+        eq(
+          verdicts.revision,
+          sql`(select max(latest.revision) from verdicts latest where latest.share_id = ${shares.id} and latest.stage = 'provider')`,
+        ),
       ),
     )
     .innerJoin(providerJobIdentities, eq(providerJobIdentities.jobId, shares.jobId))
@@ -559,6 +573,16 @@ export async function creditConfirmedShares(
     const score = parseUnits(scoreText, "provider score");
     const shift =
       proof?.shift ?? (uncommitted ? row.shareShift : row.verdictShift) ?? row.shareShift ?? 0;
+    const parentScore =
+      row.shareParentScore === null ? null : BigInt(row.shareParentScore.toString());
+    const parentShift =
+      row.shareParentShift === null
+        ? row.mappingParentShift === null
+          ? null
+          : Number(row.mappingParentShift)
+        : Number(row.shareParentShift);
+    const parentDepth = row.parentDepth === null ? 0 : row.parentDepth;
+    const poolThreshold = BigInt(row.poolThreshold.toString());
     if (!Number.isSafeInteger(shift) || shift < 0 || shift > MAX_SHIFT) {
       throw new LedgerValidationError(
         `shift for share ${row.shareId} must be in [0, ${MAX_SHIFT}]`,
@@ -590,13 +614,17 @@ export async function creditConfirmedShares(
       providerReference: reference,
       providerScore: score,
       shift,
+      parentScore,
+      parentShift,
+      parentDepth,
+      poolThreshold,
       onchainTick: proof?.onchainTick ?? null,
       onchainIndex: proof?.onchainIndex ?? null,
       reconcile: uncommitted,
     });
   }
 
-  if (input.evidence === "onchain" || reconcileUncommitted) {
+  if (input.shares !== undefined) {
     const found = new Set(candidates.map((candidate) => candidate.shareId));
     for (const shareId of supplied.keys()) {
       if (!found.has(shareId)) {
@@ -620,6 +648,11 @@ export async function creditConfirmedShares(
         providerReference: candidate.providerReference,
         score: candidate.providerScore.toString(10),
         shift: candidate.shift,
+        parentScore: candidate.parentScore?.toString(10) ?? null,
+        parentShift: candidate.parentShift,
+        parentDepth: candidate.parentDepth,
+        poolThreshold: candidate.poolThreshold.toString(10),
+        formula: WEIGHT_FORMULA_V2,
       }))
       .sort((left, right) => (left.shareId < right.shareId ? -1 : 1)),
   );
@@ -692,7 +725,14 @@ export async function creditConfirmedShares(
         );
       }
       if (!share.final) {
-        const weight = shareWeight(candidate.providerScore, candidate.shift);
+        const { weight } = shareWeightV2({
+          score: candidate.providerScore,
+          shift: candidate.shift,
+          poolThreshold: candidate.poolThreshold,
+          parentScore: candidate.parentScore,
+          parentShift: candidate.parentShift,
+          parentDepth: candidate.parentDepth,
+        });
         await tx
           .insert(verdicts)
           .values({
@@ -776,8 +816,23 @@ export async function creditConfirmedShares(
             providerReference: candidate.providerReference,
             providerScore: candidate.providerScore.toString(10),
             providerShift: candidate.shift,
-            weight: shareWeight(candidate.providerScore, candidate.shift).toString(10),
-            formula: WEIGHT_FORMULA,
+            weight: shareWeightV2({
+              score: candidate.providerScore,
+              shift: candidate.shift,
+              poolThreshold: candidate.poolThreshold,
+              parentScore: candidate.parentScore,
+              parentShift: candidate.parentShift,
+              parentDepth: candidate.parentDepth,
+            }).weight.toString(10),
+            formula: WEIGHT_FORMULA_V2,
+            weightDetails: shareWeightV2({
+              score: candidate.providerScore,
+              shift: candidate.shift,
+              poolThreshold: candidate.poolThreshold,
+              parentScore: candidate.parentScore,
+              parentShift: candidate.parentShift,
+              parentDepth: candidate.parentDepth,
+            }).breakdown,
             evidence: input.evidence,
             evidenceRef: input.evidenceRef,
             onchainTick: candidate.onchainTick,
@@ -882,8 +937,8 @@ export async function importSettlement(
 ): Promise<SettlementView> {
   assertEpoch(input.revenueEpoch, "revenueEpoch");
   assertEpoch(input.workEpoch, "workEpoch");
-  if (input.revenueEpoch <= input.workEpoch) {
-    throw new LedgerValidationError("revenueEpoch must be later than workEpoch");
+  if (input.revenueEpoch !== input.workEpoch + 1) {
+    throw new LedgerValidationError("revenueEpoch must be exactly workEpoch + 1");
   }
   const amount = parseUnits(input.amount, "amount");
   if (amount <= 0n) throw new LedgerValidationError("amount must be positive");
@@ -896,7 +951,7 @@ export async function importSettlement(
   }
   assertText(input.source, "source", 200);
   assertText(input.reference, "reference", 200);
-  const feeBps = input.feeBps ?? 0;
+  const feeBps = input.feeBps ?? TREASURY_FEE_BPS;
   if (!Number.isSafeInteger(feeBps) || feeBps < 0 || feeBps > 10_000) {
     throw new LedgerValidationError("feeBps must be an integer in [0, 10000]");
   }
@@ -959,7 +1014,7 @@ export async function importSettlement(
         feeBps,
         status: "open",
         config: {
-          weightFormula: WEIGHT_FORMULA,
+          weightFormula: WEIGHT_FORMULA_V2,
           windowWidth: "8760",
           maxShift: MAX_SHIFT,
         },
@@ -1506,6 +1561,7 @@ export async function listUserCredits(
     providerShift: row.providerShift,
     weight: BigInt(row.weight),
     formula: row.formula,
+    weightDetails: row.weightDetails,
     evidence: row.evidence as "onchain" | "epoch_close",
     onchainTick: row.onchainTick,
     onchainIndex: row.onchainIndex,

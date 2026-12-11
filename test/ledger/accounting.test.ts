@@ -95,9 +95,9 @@ describe("confirmed share credit", () => {
     expect(credits).toHaveLength(1);
     expect(credits[0]?.shareId).toBe(accepted.shareId);
     expect(credits[0]?.providerScore).toBe(1000n);
-    expect(credits[0]?.weight).toBe((BPP9000_WINDOW_WIDTH - 1000n) * 3n);
+    expect(credits[0]?.weight).toBe((8760n - 1000n + 1n) * 9n);
     expect(credits[0]?.mode).toBe("pplns");
-    expect(credits[0]?.formula).toBe("bpp9000_quality_v1");
+    expect(credits[0]?.formula).toBe("bpp9000_progress_v2");
 
     const stored = await db
       .select({ shareId: shareCredits.shareId })
@@ -285,7 +285,7 @@ describe("solo settlement and distribution", () => {
       {
         userId: user,
         mode: "solo",
-        weight: (BPP9000_WINDOW_WIDTH - 1000n) * 3n,
+        weight: (BPP9000_WINDOW_WIDTH - 1000n + 1n) * 9n,
         grossAmount: 1000n,
         feeAmount: 10n,
         netAmount: 990n,
@@ -343,7 +343,7 @@ describe("PPLNS distribution", () => {
     const creditsA = await listUserCredits(userA, { workEpoch });
     const creditsB = await listUserCredits(userB, { workEpoch });
     expect(creditsA[0]?.weight).toBe(1n);
-    expect(creditsB[0]?.weight).toBe(2n);
+    expect(creditsB[0]?.weight).toBe(5n);
 
     await importSettlement(
       {
@@ -358,8 +358,8 @@ describe("PPLNS distribution", () => {
     );
     const distribution = await distributeEpoch(revenueEpoch, admin);
     const byUser = new Map(distribution.allocations.map((row) => [row.userId, row]));
-    expect(byUser.get(userA)?.netAmount).toBe(33n);
-    expect(byUser.get(userB)?.netAmount).toBe(67n);
+    expect(byUser.get(userA)?.netAmount).toBe(16n);
+    expect(byUser.get(userB)?.netAmount).toBe(78n);
     expect(distribution.unallocated).toBe(0n);
     const total = distribution.allocations.reduce((sum, row) => sum + row.netAmount, 0n);
     expect(total).toBe(94n);
@@ -461,8 +461,8 @@ describe("PPLNS distribution", () => {
     );
     const distribution = await distributeEpoch(revenueEpoch, admin);
     expect(distribution.allocations).toEqual([]);
-    expect(distribution.unallocated).toBe(50n);
-    expect(await accountBalance("equity:treasury")).toBe(treasuryBefore + 50n);
+    expect(distribution.unallocated).toBe(47n);
+    expect(await accountBalance("equity:treasury")).toBe(treasuryBefore + 47n);
     expect(distribution.allocations.map((row) => formatUnits(row.netAmount))).toEqual([]);
   });
 });
@@ -556,7 +556,7 @@ describe("epoch-close reconciliation of accepted-uncommitted shares", () => {
       shareId: uncommitted.shareId,
       providerScore: 900n,
       providerShift: 1,
-      weight: (BPP9000_WINDOW_WIDTH - 900n) * 2n,
+      weight: (BPP9000_WINDOW_WIDTH - 900n + 1n) * 5n,
       evidence: "epoch_close",
     });
 
@@ -622,10 +622,10 @@ describe("epoch-close reconciliation of accepted-uncommitted shares", () => {
       {
         userId: user,
         mode: "pplns",
-        weight: (BPP9000_WINDOW_WIDTH - 900n) * 2n,
-        grossAmount: 100n,
+        weight: (BPP9000_WINDOW_WIDTH - 900n + 1n) * 5n,
+        grossAmount: 94n,
         feeAmount: 0n,
-        netAmount: 100n,
+        netAmount: 94n,
       },
     ]);
     expect(await accountBalance(`liability:miner:${user}:payable`)).toBe(94n);
@@ -672,7 +672,7 @@ describe("share accounting cardinality", () => {
     expect(oneBatch).toMatchObject({ shareCount: 1, creditedCount: 1 });
     const oneCredits = await listUserCredits(user, { workEpoch: oneEpoch });
     expect(oneCredits).toHaveLength(1);
-    expect(oneCredits[0]?.weight).toBe((BPP9000_WINDOW_WIDTH - 1_000n) * 3n);
+    expect(oneCredits[0]?.weight).toBe((BPP9000_WINDOW_WIDTH - 1_000n + 1n) * 9n);
 
     const manyEpoch = epoch();
     const manyInputs = [
@@ -705,7 +705,9 @@ describe("share accounting cardinality", () => {
     const manyCredits = await listUserCredits(user, { workEpoch: manyEpoch });
     expect(manyCredits).toHaveLength(3);
     const expectedWeight = manyInputs.reduce(
-      (sum, input) => sum + (BPP9000_WINDOW_WIDTH - input.score) * BigInt(input.shift + 1),
+      (sum, input) =>
+        sum +
+        (BPP9000_WINDOW_WIDTH - input.score + 1n) * (1n + BigInt(input.shift) * 4n),
       0n,
     );
     expect(manyCredits.reduce((sum, credit) => sum + credit.weight, 0n)).toBe(expectedWeight);
