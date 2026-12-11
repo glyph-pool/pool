@@ -245,7 +245,8 @@ export class EngineDescent {
     nodes = nodes
       .filter((node) => node.shift <= task.shiftLimit)
       .sort((a, b) => a.score - 100_000 * a.shift - (b.score - 100_000 * b.shift));
-    for (const node of nodes.slice(0, 4)) {
+    let coupledFallback: ParentPayload | null = null;
+    for (const node of nodes.slice(0, 6)) {
       try {
         const parent = await this.#client.parentAnn(node.selfTick, node.selfIndex);
         if (parent.status !== "ok" || parent.annHex === undefined) continue;
@@ -257,11 +258,15 @@ export class EngineDescent {
           index: node.selfIndex,
         };
         const structure = await this.#shape(task, candidate.ann);
-        if (!structure.coupled || structure.readers.length > 0) return candidate;
+        if (!structure.coupled) return candidate;
+        if (coupledFallback === null && structure.readers.length > 0) {
+          coupledFallback = candidate;
+        }
       } catch {
         // Try the next candidate.
       }
     }
+    if (coupledFallback !== null) return coupledFallback;
     const root = await this.#client.rootAnn(identity);
     if (root.status !== "ok") return null;
     return {
