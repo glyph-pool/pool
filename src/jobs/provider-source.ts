@@ -58,6 +58,9 @@ import {
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const UINT32_MAX = 4_294_967_295n;
+// Rotate before the deadline so a ready session receives its successor while
+// the current walk is still valid. The old job is cancelled as replaced.
+const JOB_ROTATION_LEAD_MS = 15_000;
 const DEFAULT_ALGORITHM_VERSION = "1.0.0";
 const ROOT_SENTINEL = { tick: 0, index: ROOT_PARENT_INDEX } as const;
 
@@ -948,7 +951,7 @@ export class ProviderJobSource implements JobSource {
           eq(providerJobIdentities.lane, lane),
           eq(providerJobIdentities.userId, identity.userId),
           isNull(jobs.cancelledAt),
-          gt(jobs.deadlineAt, new Date(now)),
+          gt(jobs.deadlineAt, new Date(now + JOB_ROTATION_LEAD_MS)),
         ),
       )
       .orderBy(desc(jobs.issuedAt))
@@ -1084,7 +1087,11 @@ export class ProviderJobSource implements JobSource {
     const cached = this.#jobCache.get(cacheKey);
     // The identity lease can be taken over by another rig after it expires; a
     // job persisted for the previous user must not be served to a new one.
-    if (cached && cached.userId === identity.userId && cached.job.deadline > now) {
+    if (
+      cached &&
+      cached.userId === identity.userId &&
+      cached.job.deadline > now + JOB_ROTATION_LEAD_MS
+    ) {
       return cached.job;
     }
     // A restart empties the in-memory cache but not the durable job. Reuse the
