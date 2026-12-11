@@ -565,6 +565,31 @@ describeWithBun("GPP/1 gateway session", () => {
     expect(lanes).toContain(1);
   });
 
+  it("auto-assigns one lane per GPU session", async () => {
+    const identity = await createIdentity();
+    const lane0 = makeJob();
+    const lane1 = makeJob();
+    const lanes: number[] = [];
+    const jobSource: JobSource = {
+      async snapshotFor(_identity, lane = 0) {
+        lanes.push(lane);
+        return makeSnapshot(lane === 0 ? lane0 : lane1);
+      },
+    };
+    const harness = await startHarness({
+      jobSource,
+      scorer: new CountingScorer(),
+    });
+
+    const first = await openReady(harness.port, identity.token);
+    const second = await openReady(harness.port, identity.token);
+
+    expect(first.jobId).toBe(lane0.jobId);
+    expect(second.jobId).toBe(lane1.jobId);
+    expect(lanes).toContain(0);
+    expect(lanes).toContain(1);
+  });
+
   it("keeps two rigs for the same user connected on lane 0", async () => {
     const identity = await createIdentity();
     const second = await createRig(identity.userId, "second-rig");

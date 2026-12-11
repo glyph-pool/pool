@@ -1107,11 +1107,20 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       userId: state.userId,
       rigId: state.rigId,
       sessionId: state.sessionId,
+      lane: state.lane,
       clientName: client.name,
       clientPlatform: client.platform,
       clientVersion: client.version,
       capabilities: [...state.capabilities],
     }).token;
+  }
+
+  /** Server-assigned lane: the lowest free lane for this rig's live sessions. */
+  function nextLane(identity: RigIdentity): number {
+    for (let lane = 0; lane < 64; lane += 1) {
+      if (!liveByUser.has(`${identity.userId}:${identity.rigId}:${lane}`)) return lane;
+    }
+    return 0;
   }
 
   function installSession(state: SessionState, identity: RigIdentity, userId: string): void {
@@ -1246,6 +1255,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     let granted: string[];
     let sessionId: string;
     let resumed = false;
+    let resumeLane: number | undefined;
 
     if (payload.resume) {
       if (!requested.includes("gpp/resume-1")) {
@@ -1273,6 +1283,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         return;
       }
       sessionId = record.sessionId;
+      resumeLane = record.lane;
       resumed = true;
       const previous = new Set(record.capabilities);
       granted = requested.filter(
@@ -1308,7 +1319,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       if (state.phase !== "authenticating") return;
     }
 
-    state.lane = payload.lane ?? 0;
+    state.lane = payload.lane ?? resumeLane ?? nextLane(identity);
     installSession(state, identity, identity.userId);
     state.sessionId = sessionId;
     state.negotiatedVersion = negotiatedVersion;

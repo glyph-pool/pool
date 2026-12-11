@@ -14,7 +14,7 @@ function binding(overrides: Partial<ResumeClientBinding> = {}): ResumeClientBind
 }
 
 function issue(store: ResumeTokenStore, sessionId = "session-1") {
-  return store.issue({ ...binding(), sessionId, capabilities: ["gpp/resume-1"] });
+  return store.issue({ ...binding(), sessionId, lane: 0, capabilities: ["gpp/resume-1"] });
 }
 
 describe("resume token store", () => {

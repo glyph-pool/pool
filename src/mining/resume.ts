@@ -14,6 +14,7 @@ export interface ResumeClientBinding {
 
 export interface ResumeBinding extends ResumeClientBinding {
   sessionId: string;
+  lane: number;
   capabilities: string[];
 }
 
