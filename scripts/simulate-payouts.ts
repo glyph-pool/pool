@@ -51,6 +51,8 @@ const rows = await db
     identity: providerJobIdentities.identity,
     score: shares.score,
     shift: shares.shift,
+    verdictScore: verdicts.score,
+    verdictShift: verdicts.shift,
     parentScore: shares.parentScore,
     parentShift: shares.parentShift,
     poolThreshold: providerJobIdentities.poolThreshold,
@@ -77,11 +79,13 @@ const identities = new Set<string>();
 const perUser = new Map<string, { shares: number; weight: bigint; best: bigint | null }>();
 let totalWeight = 0n;
 for (const row of rows) {
-  if (row.score === null) continue;
+  const scoreText = row.verdictScore ?? row.score;
+  if (scoreText === null) continue;
   identities.add(row.identity);
+  const score = BigInt(scoreText);
   const { weight } = shareWeightV2({
-    score: BigInt(row.score),
-    shift: row.shift ?? 0,
+    score,
+    shift: row.verdictShift ?? row.shift ?? 0,
     poolThreshold: BigInt(row.poolThreshold ?? "8760"),
     parentScore: row.parentScore === null ? null : BigInt(row.parentScore),
     parentShift: row.parentShift ?? 0,
@@ -91,7 +95,6 @@ for (const row of rows) {
   const current = perUser.get(row.userId) ?? { shares: 0, weight: 0n, best: null };
   current.shares += 1;
   current.weight += weight;
-  const score = BigInt(row.score);
   if (current.best === null || score < current.best) current.best = score;
   perUser.set(row.userId, current);
   totalWeight += weight;
