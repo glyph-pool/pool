@@ -8,6 +8,7 @@ import {
   PostgresAssignmentLeaseStore,
   type ProviderRuntime,
 } from "../jobs/index.ts";
+import type { ProviderJobReader } from "../jobs/provider-source.ts";
 import {
   createMiningGateway,
   EmptyJobSource,
@@ -247,7 +248,12 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     ...(dependencies.database ? { database: dependencies.database } : {}),
     clock,
     scorerReady,
-    engine: (client) => new NeuronJobSource({ client, scorer: engineScorer }),
+    ...(process.env.GLYPH_ENGINE_NEURON_PARENTS === "1"
+      ? {
+          engine: (client: ProviderJobReader) =>
+            new NeuronJobSource({ client, scorer: engineScorer }),
+        }
+      : {}),
     uncommittedTimeoutMs: config.uncommittedTimeoutMs,
     onSubmissionError: ({ shareId, message }) => {
       logError("provider_submission_failed", { shareId, message });
