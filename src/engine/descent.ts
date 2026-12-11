@@ -378,7 +378,7 @@ export class EngineDescent {
             shiftLimit: query.task.shiftLimit,
             targets: bitsToBytes(query.task.targets),
             parent: { ann: hexToBytes(query.ann), shift: query.shift },
-            moves: query.moves.map(([slot, target]) => ({ slot, target })),
+            moves: query.moves.slice(0, 64).map(([slot, target]) => ({ slot, target })),
           },
         );
         return {
@@ -430,7 +430,7 @@ export class EngineDescent {
             shiftLimit: queryTask.shiftLimit,
             targets: bitsToBytes(queryTask.targets),
             parent: { ann: hexToBytes(ann), shift },
-            moves: moves.map(([slot, target]) => ({ slot, target })),
+            moves: moves.slice(0, 64).map(([slot, target]) => ({ slot, target })),
           },
         );
         return {
