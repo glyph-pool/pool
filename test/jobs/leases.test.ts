@@ -89,12 +89,12 @@ describe("provider identity leases", () => {
 
   it("leases the top provider priority first", async () => {
     const candidates = [
-      { identity: "C", priority: 9 },
-      { identity: "A", priority: 1 },
-      { identity: "B", priority: 4 },
+      { identity: "C", priority: 0, effectiveBcScore: 10, qualified: true },
+      { identity: "A", priority: 0, effectiveBcScore: 90, qualified: true },
+      { identity: "B", priority: 0, effectiveBcScore: 50, qualified: false },
     ];
     const first = deterministicIdentityOrder(candidates, "rig-one");
-    expect(first.map((candidate) => candidate.identity)).toEqual(["A", "B", "C"]);
+    expect(first.map((candidate) => candidate.identity)).toEqual(["A", "C", "B"]);
     const again = deterministicIdentityOrder(candidates, "rig-two");
     expect(again).toEqual(first);
     expect(deterministicIdentityOrder([], "rig-one")).toEqual([]);

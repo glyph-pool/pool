@@ -122,14 +122,17 @@ export class InMemoryAssignmentLeaseStore implements AssignmentLeaseStore {
  * the same identities in a fixed order and the losers receive no job (they
  * queue) instead of sharing an identity concurrently.
  */
-export function deterministicIdentityOrder<T extends { identity: string; priority?: number }>(
-  candidates: readonly T[],
-  _rigId: string,
-): T[] {
-  // Top IDs first: the provider's priority is ascending (lower is better).
-  // Leases, not a per-rig offset, decide who gets the next identity, so every
-  // lane competes for the same head of the queue and the best IDs stay busy.
+export function deterministicIdentityOrder<
+  T extends { identity: string; priority?: number; effectiveBcScore?: number; qualified?: boolean },
+>(candidates: readonly T[], _rigId: string): T[] {
+  // Top IDs first: qualified identities, then the provider's effective BC
+  // score (higher is better), then ascending priority. Leases, not a per-rig
+  // offset, decide who gets the next identity, so every lane competes for the
+  // same head of the queue and the best IDs stay busy.
   return [...candidates].sort((left, right) => {
+    if (left.qualified !== right.qualified) return left.qualified ? -1 : 1;
+    const score = (right.effectiveBcScore ?? 0) - (left.effectiveBcScore ?? 0);
+    if (score !== 0) return score;
     const priority = (left.priority ?? 0) - (right.priority ?? 0);
     if (priority !== 0) return priority;
     return left.identity.localeCompare(right.identity);

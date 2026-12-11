@@ -151,9 +151,11 @@ export class EngineDescent {
       const seeds = (assignments.data.seeds ?? [])
         .filter((seed) => seed.live && seed.shouldMineFor)
         .sort((left, right) => {
-          if (left.priority !== right.priority) return left.priority - right.priority;
           if (left.qualified !== right.qualified) return left.qualified ? -1 : 1;
-          return right.effectiveBcScore - left.effectiveBcScore;
+          const score = right.effectiveBcScore - left.effectiveBcScore;
+          if (score !== 0) return score;
+          if (left.priority !== right.priority) return left.priority - right.priority;
+          return left.identity.localeCompare(right.identity);
         })
         .slice(0, this.#maxIdentities);
       let next = 0;

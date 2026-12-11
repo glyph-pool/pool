@@ -214,9 +214,10 @@ The owning rig refreshes the lease on each snapshot; an abandoned lease expires
 after `leaseTtlMs` and can be taken over.
 
 Eligible seeds are `live && shouldMineFor` with a valid 32-byte `publicKey`,
-ordered by `priority` (ascending, lower is better) then identity. Every lane
-starts at the head of that queue; the lease store serializes acquisition, so
-the best IDs stay leased and later rigs queue rather than sharing an identity.
+ordered by `qualified`, then `effectiveBcScore` (higher is better), then
+`priority` (ascending) and identity. Every lane starts at the head of that
+queue; the lease store serializes acquisition, so the best IDs stay leased and
+later rigs queue rather than sharing an identity.
 Fewer identities than lanes therefore produce deterministic queueing, not
 double assignment.
 
