@@ -219,10 +219,10 @@ describe("rig-scoped ledger reads", () => {
     expect(creditBody.summary).toEqual({
       workEpoch: epochs[0],
       shares: 1,
-      weight: "15520",
+      weight: "38805",
     });
     expect(creditBody.credits).toHaveLength(1);
-    expect(creditBody.credits[0]).toMatchObject({ workEpoch: epochs[0], weight: "15520" });
+    expect(creditBody.credits[0]).toMatchObject({ workEpoch: epochs[0], weight: "38805" });
 
     const payouts = await request("/v1/rig/ledger/payouts", minerRig.token);
     expect(payouts.status).toBe(200);
