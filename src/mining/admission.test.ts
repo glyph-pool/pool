@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   type AdmissionRedisClient,
+  HANDSHAKE_IP_RULE,
+  HANDSHAKE_USER_RULE,
   createMemoryHandshakeAdmission,
   createRedisHandshakeAdmission,
 } from "./admission.ts";
@@ -9,7 +11,7 @@ describe("GPP/1 handshake admission", () => {
   it("limits handshakes per IP and resets after the window", async () => {
     let current = 0;
     const limiter = createMemoryHandshakeAdmission(() => current);
-    for (let attempt = 1; attempt <= 10; attempt += 1) {
+    for (let attempt = 1; attempt <= HANDSHAKE_IP_RULE.limit; attempt += 1) {
       await expect(limiter.consume("ip", "203.0.113.9")).resolves.toMatchObject({
         allowed: true,
       });
@@ -24,7 +26,7 @@ describe("GPP/1 handshake admission", () => {
 
   it("keeps the per-user budget separate from the per-IP budget", async () => {
     const limiter = createMemoryHandshakeAdmission();
-    for (let attempt = 1; attempt <= 30; attempt += 1) {
+    for (let attempt = 1; attempt <= HANDSHAKE_USER_RULE.limit; attempt += 1) {
       await expect(limiter.consume("user", "user-1")).resolves.toMatchObject({ allowed: true });
     }
     await expect(limiter.consume("user", "user-1")).resolves.toMatchObject({ allowed: false });
@@ -49,7 +51,7 @@ describe("GPP/1 handshake admission", () => {
 
     const limited: AdmissionRedisClient = {
       async eval() {
-        return [31, 45_000];
+        return [HANDSHAKE_USER_RULE.limit + 1, 45_000];
       },
     };
     await expect(createRedisHandshakeAdmission(limited).consume("user", "u")).resolves.toEqual({

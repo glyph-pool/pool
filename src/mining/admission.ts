@@ -35,8 +35,11 @@ export interface AdmissionRule {
   windowMs: number;
 }
 
-export const HANDSHAKE_IP_RULE: Readonly<AdmissionRule> = { limit: 10, windowMs: 60_000 };
-export const HANDSHAKE_USER_RULE: Readonly<AdmissionRule> = { limit: 30, windowMs: 60_000 };
+// A single GPU rig legitimately opens one lane per GPU plus reconnects. The
+// old 10/min IP budget rejected the seventh lane with HTTP 429 and sent the
+// whole rig into a reconnect loop.
+export const HANDSHAKE_IP_RULE: Readonly<AdmissionRule> = { limit: 120, windowMs: 60_000 };
+export const HANDSHAKE_USER_RULE: Readonly<AdmissionRule> = { limit: 240, windowMs: 60_000 };
 
 const KEY_PREFIX = "glyph:rate:gpp:handshake:";
 const MAX_MEMORY_WINDOWS = 4_096;
