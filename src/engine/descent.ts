@@ -52,6 +52,7 @@ interface DescentTask {
   anchor: string;
   anchorTick: number;
   epoch: number;
+  threshold: number;
 }
 
 interface ParentPayload {
@@ -188,6 +189,7 @@ export class EngineDescent {
       anchor: anchor.digest,
       anchorTick: anchor.tick,
       epoch: context.epoch,
+      threshold: context.threshold,
     };
     const parent = await this.#selectParent(identity, task);
     if (parent === null) return "no_design";
@@ -202,12 +204,13 @@ export class EngineDescent {
       }
     }
     if (designs.length === 0) return "no_design";
-    const design = designs[0];
-    if (design === undefined) return "no_design";
-    const child = await this.#craftChild(task, workParent, design);
-    if (child === null) return "no_design";
-    await this.#submit(identity, context.epoch, workParent, task, child);
-    return "submitted";
+    for (const design of designs.slice(0, 3)) {
+      const child = await this.#craftChild(task, workParent, design);
+      if (child === null) continue;
+      await this.#submit(identity, context.epoch, workParent, task, child);
+      return "submitted";
+    }
+    return "no_design";
   }
 
   async #rootParent(identity: string): Promise<ParentPayload | null> {
@@ -298,7 +301,16 @@ export class EngineDescent {
       task,
       compensate: true,
     });
-    return await decoupler.designs(parent, 3);
+    const designs = await decoupler.designs(parent, 3);
+    if (structure.readers.length > 1) {
+      designs.push({
+        kind: "cutset",
+        moves: structure.readers.map((slot) => [slot, 0] as const),
+        predictedError: null,
+        note: "cut all readers",
+      });
+    }
+    return designs;
   }
 
   #decouplerShape(structure: Shape): QubicDecouplerShape {
@@ -465,6 +477,7 @@ export class EngineDescent {
       deadline_ms: 30_000,
     });
     if (scored.status !== "scored" || scored.score === undefined) return null;
+    if (scored.score > task.threshold) return null;
     if (scored.score >= parent.err) return null;
     return { nonce, error: scored.score };
   }
