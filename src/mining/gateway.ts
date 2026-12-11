@@ -1825,6 +1825,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     for (const device of payload.devices) devices.set(device.id, device);
     let anyRunning = payload.state === "running";
     let anyError = payload.errorCode !== null;
+    let jobId = payload.jobId ?? null;
+    let jobIdsDiffer = false;
     for (const peer of peers) {
       const sample = peer.lastHashrate;
       if (sample === null) continue;
@@ -1837,9 +1839,17 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       for (const device of sample.devices) devices.set(device.id, device);
       anyRunning ||= sample.state === "running";
       anyError ||= sample.errorCode !== null;
+      const peerJob = sample.jobId ?? null;
+      if (peerJob !== null) {
+        if (jobId === null) jobId = peerJob;
+        else if (jobId !== peerJob) jobIdsDiffer = true;
+      }
     }
     return {
       ...payload,
+      // A rig has one job per lane. Showing whichever lane wrote last makes the
+      // id flicker every telemetry tick; report it only when every lane agrees.
+      jobId: jobIdsDiffer ? null : jobId,
       hashesPerSecond: hashes.toFixed(1),
       threads: threads > 0 ? threads : undefined,
       devices: Array.from(devices.values()),
