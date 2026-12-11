@@ -1,6 +1,7 @@
 import type { Env } from "../config.ts";
 import { env } from "../config.ts";
 import type { Db } from "../db/client.ts";
+import { EngineDescent } from "../engine/descent.ts";
 import { NeuronJobSource } from "../engine/neuron-source.ts";
 import {
   type AssignmentLeaseStore,
@@ -288,6 +289,17 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     ...(dependencies.authenticate ? { authenticate: dependencies.authenticate } : {}),
   });
 
+  const descent =
+    process.env.GLYPH_ENGINE_DESCENT === "1"
+      ? new EngineDescent({
+          client: provider.client,
+          scorer: engineScorer,
+          maxIdentities: Number(process.env.GLYPH_ENGINE_DESCENT_IDENTITIES ?? "2"),
+          intervalMs: Number(process.env.GLYPH_ENGINE_DESCENT_INTERVAL_MS ?? "60000"),
+          log: (event, fields) => log(event, fields),
+        })
+      : null;
+
   // SSE phase/anchor changes push the refreshed snapshot to live sessions at
   // once instead of waiting for the next refresh timer. The feed keeps at most
   // a handful of subscribers and awaits each, so a slow push is backpressure.
@@ -304,6 +316,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     start: () => {
       stopped = false;
       provider.start();
+      descent?.start();
       // Establish the public scorer state at boot instead of waiting for the
       // first job-issue probe; jobs still re-check the cached readiness gate.
       void scorerReady();
@@ -321,6 +334,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       stopped = true;
       const feed = provider.events?.status();
       provider.stop();
+      descent?.stop();
       gateway.closeAll();
       setMiningObservabilitySource(null);
       updateMiningRuntimeStatus({

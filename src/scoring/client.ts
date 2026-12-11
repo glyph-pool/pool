@@ -508,6 +508,7 @@ export class ScorerHttpClient {
       targets: Uint8Array;
       parent: { ann: Uint8Array; shift: number };
       moves?: readonly ScorerMove[];
+      slots?: readonly number[];
       cone?: boolean;
       readoutOnly?: boolean;
     },
@@ -517,6 +518,7 @@ export class ScorerHttpClient {
       targets: input.targets,
       parent: { ann: input.parent.ann, shift: input.parent.shift },
       ...(input.moves === undefined ? {} : { moves: input.moves }),
+      ...(input.slots === undefined ? {} : { slots: input.slots }),
       ...(input.cone === undefined ? {} : { cone: input.cone }),
     });
     const decoded = await this.#operation(
