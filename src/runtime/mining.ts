@@ -239,8 +239,9 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     maxAttempts: 1,
   });
 
+  const policyName = process.env.GLYPH_POLICY_ALLOCATION;
   const allocationPolicy =
-    process.env.GLYPH_POLICY_ALLOCATION === "coverage" ? "coverage" : "greedy";
+    policyName === "coverage" || policyName === "focus" ? policyName : "greedy";
   const parentAbSplit = process.env.GLYPH_POLICY_AB === "split";
   const allocationAbSplit = process.env.GLYPH_POLICY_ALLOCATION_AB === "split";
   const focusJobs = Number(process.env.GLYPH_POLICY_FOCUS_JOBS ?? "20");
