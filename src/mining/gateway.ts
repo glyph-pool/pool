@@ -507,6 +507,13 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   const budgets = normalizeBudgets(options.sessionBudgets);
   const allowedOrigins = options.allowedOrigins ?? [env.WEB_ORIGIN, env.BETTER_AUTH_URL];
   const liveByUser = new Map<string, SessionState>();
+  // Keep recently reported devices across session/lane reconnects. Without
+  // this, a rolling miner update makes the dashboard grow its GPU list one
+  // lane at a time as each new socket sends its first hashrate frame.
+  const retainedDevices = new Map<
+    string,
+    Map<string, { device: NonNullable<HashratePayload["devices"]>[number]; at: number }>
+  >();
   const connections = new Set<SessionState>();
   let api: MiningGateway | null = null;
   let refreshing = false;
@@ -1845,6 +1852,18 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         else if (jobId !== peerJob) jobIdsDiffer = true;
       }
     }
+    const retained = retainedDevices.get(state.rigId) ?? new Map();
+    const cutoff = now() - 300_000;
+    for (const [id, entry] of retained) {
+      if (entry.at < cutoff) retained.delete(id);
+    }
+    for (const [id, device] of devices) {
+      retained.set(id, { device, at: now() });
+    }
+    for (const [id, entry] of retained) {
+      if (!devices.has(id)) devices.set(id, entry.device);
+    }
+    retainedDevices.set(state.rigId, retained);
     return {
       ...payload,
       // A rig has one job per lane. Showing whichever lane wrote last makes the
