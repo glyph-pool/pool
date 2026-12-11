@@ -25,7 +25,6 @@ import {
   isMiningPath,
   type MiningGatewayOptions,
 } from "./gateway.ts";
-import { sha256 } from "./hash.ts";
 import { jobs, shares, verdicts } from "./schema.ts";
 import { miningStore } from "./store.ts";
 import {
@@ -783,20 +782,6 @@ describeWithBun("GPP/1 shares", () => {
     });
     expect(stale.payload).not.toHaveProperty("score");
     expect(stale.payload).not.toHaveProperty("credit");
-  });
-
-  it("rejects an out-of-range nonce without recording a share", async () => {
-    const { client, jobId } = await readyWithJob();
-    const shareSolution = solution(6);
-    client.send("share", {
-      shareId: uuidv7(),
-      jobId,
-      nonce: "999",
-      solution: shareSolution,
-    });
-    const error = await client.nextType("error");
-    expect(error.payload).toMatchObject({ code: "NONCE_OUT_OF_RANGE" });
-    expect(await miningStore.findShareBySolution(jobId, sha256(shareSolution))).toBeNull();
   });
 
   it("rejects a solution whose error count exceeds the pool threshold", async () => {

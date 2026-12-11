@@ -1562,13 +1562,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       });
       return;
     }
-    if (nonce < job.nonce.min || nonce > job.nonce.max) {
-      sendError(state, "NONCE_OUT_OF_RANGE", "nonce is outside the job's inclusive range", {
-        ref: envelope.id,
-      });
-      return;
-    }
-
+    // `nonce` is the uint64 search-hint counter, not the canonical K budget.
+    // Canonicality is checked from the 32-byte solution by the share scorer.
     // Dedup is on the full solution bytes; the uint64 nonce is only a
     // search-index hint and may collide between distinct solutions.
     const solutionHash = sha256(payload.solution);
@@ -1797,6 +1792,62 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
   }
 
+  type HashratePayload = Extract<Envelope, { type: "hashrate" }>["payload"];
+  type AggregateHashrate = Omit<HashratePayload, "devices"> & {
+    devices: Array<NonNullable<HashratePayload["devices"]>[number]>;
+  };
+
+  function aggregateRigTelemetry(state: SessionState): AggregateHashrate {
+    const payload = state.lastHashrate;
+    if (payload === null || state.userId === null || state.rigId === null) {
+      return {
+        sampledAt: Date.now(),
+        windowMs: 1000,
+        hashesPerSecond: "0.0",
+        devices: [],
+      };
+    }
+    const peers = [...liveByUser.values()].filter(
+      (peer) =>
+        peer !== state &&
+        peer.userId === state.userId &&
+        peer.rigId === state.rigId &&
+        peer.lastHashrate !== null,
+    );
+    if (peers.length === 0) return payload as unknown as AggregateHashrate;
+    let hashes = Number(payload.hashesPerSecond);
+    if (!Number.isFinite(hashes)) hashes = 0;
+    let submitted = payload.shares?.submitted ?? 0;
+    let accepted = payload.shares?.accepted ?? 0;
+    let rejected = payload.shares?.rejected ?? 0;
+    let threads = payload.threads ?? 0;
+    const devices = new Map<string, (typeof payload.devices)[number]>();
+    for (const device of payload.devices) devices.set(device.id, device);
+    let anyRunning = payload.state === "running";
+    let anyError = payload.errorCode !== null;
+    for (const peer of peers) {
+      const sample = peer.lastHashrate;
+      if (sample === null) continue;
+      const value = Number(sample.hashesPerSecond);
+      if (Number.isFinite(value)) hashes += value;
+      submitted += sample.shares?.submitted ?? 0;
+      accepted += sample.shares?.accepted ?? 0;
+      rejected += sample.shares?.rejected ?? 0;
+      threads = Math.max(threads, sample.threads ?? 0);
+      for (const device of sample.devices) devices.set(device.id, device);
+      anyRunning ||= sample.state === "running";
+      anyError ||= sample.errorCode !== null;
+    }
+    return {
+      ...payload,
+      hashesPerSecond: hashes.toFixed(1),
+      threads: threads > 0 ? threads : undefined,
+      devices: Array.from(devices.values()),
+      shares: { submitted, accepted, rejected },
+      state: anyError ? "error" : anyRunning ? "running" : undefined,
+    } as unknown as AggregateHashrate;
+  }
+
   function handleHashrate(
     state: SessionState,
     envelope: Extract<Envelope, { type: "hashrate" }>,
@@ -1871,22 +1922,23 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     if (state.rigId) {
       const rigId = state.rigId;
       const epoch = state.epoch?.epoch ?? 0;
+      const aggregate = aggregateRigTelemetry(state);
       void store
         .saveTelemetry({
           rigId,
           epoch,
-          sampledAt: new Date(envelope.payload.sampledAt),
-          windowMs: envelope.payload.windowMs,
-          hashesPerSecond: envelope.payload.hashesPerSecond,
-          devices: envelope.payload.devices ?? [],
-          details: envelope.payload.details,
-          backend: envelope.payload.backend,
-          threads: envelope.payload.threads,
-          jobId: envelope.payload.jobId,
-          shares: envelope.payload.shares,
-          state: envelope.payload.state,
-          errorCode: envelope.payload.errorCode,
-          errorMessage: envelope.payload.errorMessage,
+          sampledAt: new Date(aggregate.sampledAt),
+          windowMs: aggregate.windowMs,
+          hashesPerSecond: aggregate.hashesPerSecond,
+          devices: [...(aggregate.devices ?? [])],
+          details: aggregate.details,
+          backend: aggregate.backend,
+          threads: aggregate.threads ?? undefined,
+          jobId: aggregate.jobId ?? undefined,
+          shares: aggregate.shares,
+          state: aggregate.state ?? undefined,
+          errorCode: aggregate.errorCode,
+          errorMessage: aggregate.errorMessage,
         })
         .catch((error: unknown) => {
           // Telemetry is advisory, but a persistent write failure must be
