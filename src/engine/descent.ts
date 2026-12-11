@@ -49,6 +49,7 @@ interface DescentTask {
   targets: string;
   shiftLimit: number;
   anchor: string;
+  anchorTick: number;
 }
 
 interface ParentPayload {
@@ -183,6 +184,7 @@ export class EngineDescent {
       targets: taskData.targets,
       shiftLimit: taskData.shiftLimit,
       anchor: anchor.digest,
+      anchorTick: anchor.tick,
     };
     const parent = await this.#selectParent(identity, task);
     if (parent === null) return "no_design";
@@ -268,7 +270,7 @@ export class EngineDescent {
       return plan.steps.slice(0, 1);
     }
     const decoupler = new QubicDecoupler({
-      scorer: this.#decouplerScorer(),
+      scorer: this.#decouplerScorer(structure),
       shape: () => this.#decouplerShape(structure),
       task,
       compensate: true,
@@ -332,7 +334,7 @@ export class EngineDescent {
     };
   }
 
-  #decouplerScorer() {
+  #decouplerScorer(structure: Shape) {
     return {
       probe: async (
         queryTask: DescentTask,
@@ -347,7 +349,13 @@ export class EngineDescent {
             shiftLimit: queryTask.shiftLimit,
             targets: bitsToBytes(queryTask.targets),
             parent: { ann: hexToBytes(ann), shift },
-            ...(slots === "cone" ? { cone: true } : { slots }),
+            ...(slots === "cone"
+              ? { cone: true }
+              : {
+                  moves: slots.flatMap((slot) =>
+                    [...structure.core].slice(0, 32).map((target) => ({ slot, target })),
+                  ),
+                }),
             ...(options?.readoutOnly === undefined ? {} : { readoutOnly: options.readoutOnly }),
             ...(options?.threads === undefined ? {} : { threads: options.threads }),
           },
@@ -438,7 +446,7 @@ export class EngineDescent {
       identity,
       parentTick: parent.tick,
       parentIndex: parent.index,
-      anchorTick: Number(task.anchor),
+      anchorTick: task.anchorTick,
       claimedScore: child.error,
       nonce: child.nonce,
     });

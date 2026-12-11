@@ -82,8 +82,8 @@ function scorer() {
     async annShape() {
       return { control: 0, output: 1, core: 3, cone: 0, readers: 1, coupled: true, free: 1021 };
     },
-    async probe(_options: unknown, input: { slots?: readonly number[] }) {
-      expect(input.slots).toEqual([1]);
+    async probe(_options: unknown, input: { moves?: readonly { slot: number; target: number }[] }) {
+      expect(input.moves?.some((move) => move.slot === 1 && move.target === 0)).toBe(true);
       return [{ slot: 1, target: 0, error: 100, shift: 0 }];
     },
     async moves() {
