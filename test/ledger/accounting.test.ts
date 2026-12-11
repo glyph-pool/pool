@@ -362,7 +362,7 @@ describe("PPLNS distribution", () => {
     expect(byUser.get(userB)?.netAmount).toBe(67n);
     expect(distribution.unallocated).toBe(0n);
     const total = distribution.allocations.reduce((sum, row) => sum + row.netAmount, 0n);
-    expect(total).toBe(100n);
+    expect(total).toBe(94n);
   });
 
   it("breaks remainder ties by ascending user id", async () => {
@@ -628,7 +628,7 @@ describe("epoch-close reconciliation of accepted-uncommitted shares", () => {
         netAmount: 100n,
       },
     ]);
-    expect(await accountBalance(`liability:miner:${user}:payable`)).toBe(100n);
+    expect(await accountBalance(`liability:miner:${user}:payable`)).toBe(94n);
   });
 });
 

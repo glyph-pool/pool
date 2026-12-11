@@ -1,7 +1,7 @@
 import { and, asc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import { bytesToHex } from "../mining/hash.ts";
-import { evaluateShareRating, isRootParent, MAX_SHIFT, shareCreditWeight } from "../mining/job.ts";
+import { evaluateShareRating, FRAME_WIDTH, isRootParent, MAX_SHIFT, shareCreditWeight } from "../mining/job.ts";
 import { jobs, shares, verdicts } from "../mining/schema.ts";
 import { submissionIdempotencyKey } from "../provider/idempotency.ts";
 import type {
