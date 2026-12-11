@@ -206,6 +206,8 @@ interface SessionState {
   finalVerdictKeys: Set<string>;
   finalVerdictInFlight: boolean;
   lastSeenAt: number;
+  lastTelemetryState: string | null;
+  lastTelemetryError: string | null;
   pingNonce: number;
   handshakeTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
@@ -395,6 +397,8 @@ function createState(now: () => number): SessionState {
     finalVerdictKeys: new Set<string>(),
     finalVerdictInFlight: false,
     lastSeenAt: now(),
+    lastTelemetryState: null,
+    lastTelemetryError: null,
     pingNonce: 0,
     handshakeTimer: null,
     heartbeatTimer: null,
@@ -1822,6 +1826,20 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       errorCode: envelope.payload.errorCode ?? null,
       errorMessage: envelope.payload.errorMessage ?? null,
     };
+    const reportedState = envelope.payload.state ?? null;
+    const reportedError = envelope.payload.errorCode ?? null;
+    if (reportedState !== state.lastTelemetryState || reportedError !== state.lastTelemetryError) {
+      state.lastTelemetryState = reportedState;
+      state.lastTelemetryError = reportedError;
+      log("gpp_worker_state", {
+        ...(state.rigId === null ? {} : { rigId: state.rigId }),
+        lane: state.lane,
+        state: reportedState ?? "",
+        backend: envelope.payload.backend ?? "",
+        errorCode: reportedError ?? "",
+        errorMessage: envelope.payload.errorMessage ?? "",
+      });
+    }
     if (state.rigId) {
       const rigId = state.rigId;
       const epoch = state.epoch?.epoch ?? 0;
