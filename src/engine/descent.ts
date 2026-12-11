@@ -189,14 +189,34 @@ export class EngineDescent {
     const parent = await this.#selectParent(identity, task);
     if (parent === null) return "no_design";
     const parentShape = await this.#shape(task, parent.ann);
-    const designs = await this.#designs(task, parent, parentShape);
+    let designs = await this.#designs(task, parent, parentShape);
+    let workParent = parent;
+    if (designs.length === 0 && parent.tick !== 0) {
+      const root = await this.#rootParent(identity);
+      if (root !== null) {
+        workParent = root;
+        designs = await this.#designs(task, root, await this.#shape(task, root.ann));
+      }
+    }
     if (designs.length === 0) return "no_design";
     const design = designs[0];
     if (design === undefined) return "no_design";
-    const child = await this.#craftChild(task, parent, design);
+    const child = await this.#craftChild(task, workParent, design);
     if (child === null) return "no_design";
-    await this.#submit(identity, context.epoch, parent, task, child);
+    await this.#submit(identity, context.epoch, workParent, task, child);
     return "submitted";
+  }
+
+  async #rootParent(identity: string): Promise<ParentPayload | null> {
+    const root = await this.#client.rootAnn(identity);
+    if (root.status !== "ok") return null;
+    return {
+      ann: root.annHex,
+      shift: root.rootRecordShift,
+      err: root.rootRecordScore,
+      tick: 0,
+      index: ROOT_INDEX,
+    };
   }
 
   async #selectParent(identity: string, task: DescentTask): Promise<ParentPayload | null> {
