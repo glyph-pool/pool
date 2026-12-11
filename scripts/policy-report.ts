@@ -28,7 +28,7 @@ const rows = await db.execute<{
   join shares s on s.job_id = p.job_id
   join jobs j on j.id = p.job_id
   where p.epoch = ${epoch}
-    and p.allocation_policy in ('coverage','focus')
+    and p.allocation_policy in ('coverage','focus','cohort','explore')
     and s.status = 'accepted'
     and s.final = true
   group by p.parent_policy, p.allocation_policy, p.lane
@@ -48,7 +48,7 @@ const totals = await db.execute<{
   from provider_job_identities p
   join shares s on s.job_id = p.job_id
   where p.epoch = ${epoch}
-    and p.allocation_policy in ('coverage','focus')
+    and p.allocation_policy in ('coverage','focus','cohort','explore')
     and s.status = 'accepted'
     and s.final = true
   group by p.parent_policy

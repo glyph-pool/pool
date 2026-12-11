@@ -1,6 +1,6 @@
 /** Job-selection policy shared by the provider source and the engine. */
 
-export type AllocationPolicy = "greedy" | "coverage" | "focus";
+export type AllocationPolicy = "greedy" | "coverage" | "focus" | "cohort" | "explore";
 export type ParentPolicy = "best" | "easy";
 
 export interface IdentityCandidate {

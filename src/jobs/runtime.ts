@@ -52,6 +52,10 @@ export interface ProviderRuntimeOptions {
   allocationPolicy?: AllocationPolicy;
   allocationAbSplit?: boolean;
   focusJobs?: number;
+  cohortSize?: number;
+  cohortSharePercent?: number;
+  targetScore?: number;
+  workerLanes?: number;
   parentAbSplit?: boolean;
   /** Engine parent selector, or a factory that receives the provider client. */
   engine?: EngineJobSource | ((client: ProviderJobReader) => EngineJobSource);
@@ -117,6 +121,12 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
       ? { allocationAbSplit: options.allocationAbSplit }
       : {}),
     ...(options.focusJobs !== undefined ? { focusJobs: options.focusJobs } : {}),
+    ...(options.cohortSize !== undefined ? { cohortSize: options.cohortSize } : {}),
+    ...(options.cohortSharePercent !== undefined
+      ? { cohortSharePercent: options.cohortSharePercent }
+      : {}),
+    ...(options.targetScore !== undefined ? { targetScore: options.targetScore } : {}),
+    ...(options.workerLanes !== undefined ? { workerLanes: options.workerLanes } : {}),
     ...(options.parentAbSplit !== undefined ? { parentAbSplit: options.parentAbSplit } : {}),
     ...(options.engine
       ? {

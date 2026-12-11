@@ -10,7 +10,7 @@ import {
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
 import { assertServableJob, MAX_SHIFT, ROOT_PARENT_INDEX } from "../mining/job.ts";
-import { jobs } from "../mining/schema.ts";
+import { jobs, shares } from "../mining/schema.ts";
 import { type MiningStore, miningStore } from "../mining/store.ts";
 import {
   type EpochState,
@@ -44,6 +44,12 @@ import {
   parentPolicyForIdentity,
 } from "./policy.ts";
 import { providerAssignments, providerJobIdentities, providerParentStates } from "./schema.ts";
+import {
+  orderCohortCandidates,
+  orderExploreCandidates,
+  planCohort,
+  type ScoreView,
+} from "./strategy.ts";
 import {
   providerHashBytes,
   type StoredGlyphTaskArtifact,
@@ -119,6 +125,14 @@ export interface ProviderJobSourceOptions {
   allocationAbSplit?: boolean;
   /** Consecutive jobs one focus identity receives before rotation. */
   focusJobs?: number;
+  /** Dynamic cohort size; only scored identities above target enter it. */
+  cohortSize?: number;
+  /** Percentage of worker lanes assigned to the cohort. */
+  cohortSharePercent?: number;
+  /** Target best score for cohort completion. */
+  targetScore?: number;
+  /** Number of worker lanes used to compute the cohort/explore split. */
+  workerLanes?: number;
   /** Split lanes into best/easy parent policies for an A/B experiment. */
   parentAbSplit?: boolean;
   /**
@@ -281,10 +295,17 @@ export class ProviderJobSource implements JobSource {
   readonly #allocationPolicy: AllocationPolicy;
   readonly #allocationAbSplit: boolean;
   readonly #focusJobs: number;
+  readonly #cohortSize: number;
+  readonly #cohortSharePercent: number;
+  readonly #targetScore: number;
+  readonly #workerLanes: number;
   readonly #parentAbSplit: boolean;
 
   #state: ProviderState | null = null;
   #usageEpoch = -1;
+  #scoreEpoch = -1;
+  #scoresAt = 0;
+  readonly #identityBest = new Map<string, number>();
   readonly #identityUsage = new Map<string, number>();
   readonly #laneLineage = new Map<string, { identity: string; jobs: number; deadline: number }>();
   #refreshPromise: Promise<ProviderState> | null = null;
@@ -329,6 +350,13 @@ export class ProviderJobSource implements JobSource {
     this.#allocationPolicy = options.allocationPolicy ?? "greedy";
     this.#allocationAbSplit = options.allocationAbSplit ?? false;
     this.#focusJobs = Math.max(1, Math.floor(options.focusJobs ?? 20));
+    this.#cohortSize = Math.max(1, Math.floor(options.cohortSize ?? 20));
+    this.#cohortSharePercent = Math.min(
+      100,
+      Math.max(1, Math.floor(options.cohortSharePercent ?? 70)),
+    );
+    this.#targetScore = Math.max(0, Math.floor(options.targetScore ?? 3800));
+    this.#workerLanes = Math.max(1, Math.floor(options.workerLanes ?? 7));
     this.#parentAbSplit = options.parentAbSplit ?? false;
     if (this.#refreshIntervalMs <= 0 || this.#jobTtlMs <= 0 || this.#leaseTtlMs <= 0) {
       throw new JobSourceUnavailableError("job source durations must be positive");
@@ -741,8 +769,47 @@ export class ProviderJobSource implements JobSource {
   }
 
   #allocationForLane(lane: number): AllocationPolicy {
+    if (this.#allocationPolicy === "cohort") {
+      const cohortLanes = Math.max(
+        1,
+        Math.round((this.#workerLanes * this.#cohortSharePercent) / 100),
+      );
+      return lane < cohortLanes ? "cohort" : "explore";
+    }
     if (!this.#allocationAbSplit) return this.#allocationPolicy;
     return lane < 3 ? "focus" : "coverage";
+  }
+
+  #parentPolicy(lane: number, identityValue: string): ParentPolicy {
+    const allocation = this.#allocationForLane(lane);
+    if (allocation === "cohort") return "best";
+    if (allocation === "explore") return "easy";
+    return parentPolicyForIdentity(identityValue, this.#parentAbSplit);
+  }
+
+  async #refreshIdentityScores(identityEpoch: number, now: number): Promise<void> {
+    if (this.#scoreEpoch === identityEpoch && now - this.#scoresAt < 15_000) return;
+    const rows = await this.#database
+      .select({
+        identity: providerJobIdentities.identity,
+        best: sql<number | null>`min(${shares.score})::int`,
+      })
+      .from(providerJobIdentities)
+      .innerJoin(shares, eq(shares.jobId, providerJobIdentities.jobId))
+      .where(
+        and(
+          eq(providerJobIdentities.epoch, identityEpoch),
+          eq(shares.status, "accepted"),
+          eq(shares.final, true),
+        ),
+      )
+      .groupBy(providerJobIdentities.identity);
+    this.#identityBest.clear();
+    for (const row of rows) {
+      if (row.best !== null) this.#identityBest.set(row.identity, Number(row.best));
+    }
+    this.#scoreEpoch = identityEpoch;
+    this.#scoresAt = now;
   }
 
   #recordIdentityUse(identityValue: string, rigId: string, lane: number, deadline: number): void {
@@ -765,35 +832,62 @@ export class ProviderJobSource implements JobSource {
   ): Promise<PoolAssignmentSeed | null> {
     const epoch = state.context.epoch;
     const laneAllocation = this.#allocationForLane(lane);
-    if (laneAllocation === "coverage" || laneAllocation === "focus") {
+    if (laneAllocation !== "greedy") {
       await this.#refreshIdentityUsage(epoch);
-      const key = this.#laneKey(identity.rigId, lane);
-      const current = this.#laneLineage.get(key);
-      if (current !== undefined) {
-        const keepForQuota =
-          laneAllocation === "focus" &&
-          (this.#identityUsage.get(current.identity) ?? 0) < this.#focusJobs;
-        if (now > current.deadline && !keepForQuota) {
-          this.#laneLineage.delete(key);
-        } else {
-          const seed = state.seeds.find((item) => item.identity === current.identity);
-          if (seed !== undefined && !excluded.has(seed.identity)) {
-            const acquired = await this.#leaseStore.acquire({
-              identity: seed.identity,
-              epoch,
-              rigId: identity.rigId,
-              lane,
-              userId: identity.userId,
-              now,
-              ttlMs: this.#leaseTtlMs,
-            });
-            if (acquired) return seed;
+      if (laneAllocation === "cohort" || laneAllocation === "explore") {
+        await this.#refreshIdentityScores(epoch, now);
+      }
+      {
+        const key = this.#laneKey(identity.rigId, lane);
+        const current = this.#laneLineage.get(key);
+        if (current !== undefined) {
+          const best = this.#identityBest.get(current.identity);
+          const keepForCohort =
+            laneAllocation === "cohort" &&
+            best !== undefined &&
+            best > this.#targetScore &&
+            (this.#identityUsage.get(current.identity) ?? 0) < this.#focusJobs;
+          const keepForQuota =
+            laneAllocation === "focus" &&
+            (this.#identityUsage.get(current.identity) ?? 0) < this.#focusJobs;
+          if (now > current.deadline && !keepForQuota && !keepForCohort) {
+            this.#laneLineage.delete(key);
+          } else {
+            const seed = state.seeds.find((item) => item.identity === current.identity);
+            if (seed !== undefined && !excluded.has(seed.identity)) {
+              const acquired = await this.#leaseStore.acquire({
+                identity: seed.identity,
+                epoch,
+                rigId: identity.rigId,
+                lane,
+                userId: identity.userId,
+                now,
+                ttlMs: this.#leaseTtlMs,
+              });
+              if (acquired) return seed;
+            }
+            this.#laneLineage.delete(key);
           }
-          this.#laneLineage.delete(key);
         }
       }
     }
-    const ordered = orderIdentityCandidates(state.seeds, laneAllocation, this.#identityUsage);
+    let ordered: typeof state.seeds;
+    if (laneAllocation === "cohort" || laneAllocation === "explore") {
+      const scoreRows: ScoreView[] = state.seeds.map((seed) => ({
+        identity: seed.identity,
+        bestScore: this.#identityBest.get(seed.identity) ?? null,
+      }));
+      const plan = planCohort(scoreRows, this.#cohortSize, this.#targetScore);
+      ordered =
+        laneAllocation === "cohort"
+          ? orderCohortCandidates(state.seeds, plan.cohort, this.#identityBest)
+          : orderExploreCandidates(state.seeds, plan.cohort, this.#identityUsage);
+      if (ordered.length === 0 && laneAllocation === "cohort") {
+        ordered = orderExploreCandidates(state.seeds, plan.cohort, this.#identityUsage);
+      }
+    } else {
+      ordered = orderIdentityCandidates(state.seeds, laneAllocation, this.#identityUsage);
+    }
     for (const seed of ordered) {
       if (excluded.has(seed.identity)) continue;
       const acquired = await this.#leaseStore.acquire({
@@ -1045,7 +1139,7 @@ export class ProviderJobSource implements JobSource {
     );
     const parent =
       engineSelection === null
-        ? await this.#selectParent(state, seed, shiftLimit, anchorTick)
+        ? await this.#selectParent(state, seed, lane, shiftLimit, anchorTick)
         : parentFromEngine(engineSelection.parent);
     if (!parent) return null;
 
@@ -1139,7 +1233,7 @@ export class ProviderJobSource implements JobSource {
         parentDepth: parent.depth,
         taskShiftLimit: shiftLimit,
         allocationPolicy: this.#allocationForLane(lane),
-        parentPolicy: this.#parentPolicyForIdentity(seed.identity),
+        parentPolicy: this.#parentPolicy(lane, seed.identity),
         parentAnnSha256: Buffer.from(sha256Hex(job.parent.ann), "hex"),
       })
       .onConflictDoNothing({ target: providerJobIdentities.jobId })
@@ -1168,7 +1262,7 @@ export class ProviderJobSource implements JobSource {
       row.parentIndex !== job.parent.index ||
       row.parentShift !== job.parent.shift ||
       row.allocationPolicy !== this.#allocationForLane(lane) ||
-      row.parentPolicy !== this.#parentPolicyForIdentity(seed.identity)
+      row.parentPolicy !== this.#parentPolicy(lane, seed.identity)
     ) {
       throw new JobSourceUnavailableError(
         `job ${job.jobId} identity mapping could not be persisted`,
@@ -1187,9 +1281,6 @@ export class ProviderJobSource implements JobSource {
    * unusable answer falls back to provider selection: engine state must never
    * stop the pool issuing valid work.
    */
-  #parentPolicyForIdentity(identityValue: string): ParentPolicy {
-    return parentPolicyForIdentity(identityValue, this.#parentAbSplit);
-  }
 
   async #engineSelection(
     state: ProviderState,
@@ -1207,7 +1298,7 @@ export class ProviderJobSource implements JobSource {
       userId: identity.userId,
       rigId: identity.rigId,
       lane,
-      parentPolicy: this.#parentPolicyForIdentity(seed.identity),
+      parentPolicy: this.#parentPolicy(lane, seed.identity),
       anchorTick,
       shiftLimit,
       threshold: BigInt(state.context.threshold),
@@ -1231,6 +1322,7 @@ export class ProviderJobSource implements JobSource {
   async #selectParent(
     state: ProviderState,
     seed: PoolAssignmentSeed,
+    lane: number,
     shiftLimit: number,
     anchorTick: number,
   ): Promise<SelectedParent | null> {
@@ -1256,7 +1348,7 @@ export class ProviderJobSource implements JobSource {
       providerCap > 0 ? Math.min(this.#maxParentChildren, providerCap) : this.#maxParentChildren;
 
     const candidates: TreeCandidate[] = [];
-    const easy = this.#parentPolicyForIdentity(seed.identity) === "easy";
+    const easy = this.#parentPolicy(lane, seed.identity) === "easy";
     for (const node of nodes) {
       if (node.selfTick < initialTick || node.selfTick > anchorTick) continue;
       if (node.shift > shiftLimit || node.shift > MAX_SHIFT) continue;
@@ -1275,7 +1367,7 @@ export class ProviderJobSource implements JobSource {
       });
     }
 
-    const comparator = parentComparator(this.#parentPolicyForIdentity(seed.identity));
+    const comparator = parentComparator(this.#parentPolicy(lane, seed.identity));
     candidates.sort((left, right) => {
       // Headroom remains a validity preference for both policies.
       if (left.headroom !== right.headroom) return left.headroom ? -1 : 1;
