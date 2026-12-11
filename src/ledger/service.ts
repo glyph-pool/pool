@@ -5,6 +5,7 @@ import { user } from "../db/schema.ts";
 import { providerJobIdentities, providerSubmissions } from "../jobs/schema.ts";
 import { jobs, shares, verdicts } from "../mining/schema.ts";
 import { rigs } from "../rigs/schema.ts";
+import { TREASURY_FEE_BPS } from "./economics.ts";
 import {
   distributeProportional,
   formatUnits,
@@ -14,8 +15,6 @@ import {
   MAX_SHIFT,
   parseUnits,
 } from "./money.ts";
-import { shareWeightV2, WEIGHT_FORMULA_V2 } from "./weighting.ts";
-import { TREASURY_FEE_BPS } from "./economics.ts";
 import { accountBalance, type Executor, LedgerError, postTransactionTx } from "./posting.ts";
 import {
   accountModes,
@@ -30,6 +29,7 @@ import {
   shareCreditBatches,
   shareCredits,
 } from "./schema.ts";
+import { shareWeightV2, WEIGHT_FORMULA_V2 } from "./weighting.ts";
 
 export type AccountingMode = "solo" | "pplns";
 export type ModeSubjectType = "user" | "rig";

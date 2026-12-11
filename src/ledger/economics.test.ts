@@ -17,8 +17,10 @@ describe("epoch economics", () => {
   });
 
   it("never counts a future route as active", () => {
-    expect(seatRevenue(100, 1_000_000n, 1, [
-      { destination: "supply_watcher", millionthAmount: 500_000, firstEpoch: 200 },
-    ])).toBe(1_000_000n);
+    expect(
+      seatRevenue(100, 1_000_000n, 1, [
+        { destination: "supply_watcher", millionthAmount: 500_000, firstEpoch: 200 },
+      ]),
+    ).toBe(1_000_000n);
   });
 });

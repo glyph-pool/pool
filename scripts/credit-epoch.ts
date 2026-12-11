@@ -24,7 +24,8 @@ function arg(name: string, fallback?: string): string {
 const dryRun = process.argv.includes("--dry-run");
 const epoch = Number(arg("epoch"));
 const evidenceRef = arg("evidence-ref");
-if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("--epoch must be a non-negative integer");
+if (!Number.isSafeInteger(epoch) || epoch < 0)
+  throw new Error("--epoch must be a non-negative integer");
 if (evidenceRef.trim().length === 0) throw new Error("--evidence-ref must not be empty");
 
 const rows = await db
@@ -43,7 +44,9 @@ const rows = await db
   .where(and(eq(jobs.epoch, epoch), eq(shares.final, true), eq(shares.status, "accepted")));
 
 if (dryRun) {
-  console.log(JSON.stringify({ mode: "dry-run", workEpoch: epoch, evidenceRef, acceptedShares: rows.length }));
+  console.log(
+    JSON.stringify({ mode: "dry-run", workEpoch: epoch, evidenceRef, acceptedShares: rows.length }),
+  );
 } else {
   const result = await creditConfirmedShares(
     {
@@ -54,8 +57,10 @@ if (dryRun) {
     },
     { type: "admin", id: "epoch-close-cli" },
   );
-  console.log(JSON.stringify({ mode: "committed", ...result }, (_key, value) =>
-    typeof value === "bigint" ? value.toString(10) : value,
-  ));
+  console.log(
+    JSON.stringify({ mode: "committed", ...result }, (_key, value) =>
+      typeof value === "bigint" ? value.toString(10) : value,
+    ),
+  );
 }
 await closeDatabase();

@@ -1,5 +1,5 @@
-import { ANN_BYTES, MAX_UINT64, ULID_PATTERN } from "../protocol/constants.ts";
 import { shareWeightV2, type WeightInput } from "../ledger/weighting.ts";
+import { ANN_BYTES, MAX_UINT64, ULID_PATTERN } from "../protocol/constants.ts";
 import { encodeMessagePack } from "../protocol/framing.ts";
 import type { JobPayload } from "../protocol/messages.ts";
 import { sha256Hex } from "./hash.ts";

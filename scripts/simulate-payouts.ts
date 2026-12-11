@@ -34,7 +34,8 @@ const feeBps = Number(arg("fee-bps", String(TREASURY_FEE_BPS)));
 const explicitRevenue = process.argv.includes("--revenue");
 const overrideRevenue = explicitRevenue ? parseUnits(arg("revenue"), "revenue") : null;
 const seatsArg = arg("seats", "");
-if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("--epoch must be a non-negative integer");
+if (!Number.isSafeInteger(epoch) || epoch < 0)
+  throw new Error("--epoch must be a non-negative integer");
 if (!Number.isSafeInteger(feeBps) || feeBps < 0 || feeBps > 10_000) {
   throw new Error("--fee-bps must be an integer in [0, 10000]");
 }

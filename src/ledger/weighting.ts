@@ -54,7 +54,9 @@ export function shareWeightV2(input: WeightInput): {
   weight: bigint;
   breakdown: WeightBreakdown;
 } {
-  const score = input.score < 0n ? 0n : input.score > BPP9000_WINDOW_WIDTH ? BPP9000_WINDOW_WIDTH : input.score;
+  let score = input.score;
+  if (score < 0n) score = 0n;
+  if (score > BPP9000_WINDOW_WIDTH) score = BPP9000_WINDOW_WIDTH;
   const shift = nonNegativeInteger(input.shift, "shift", MAX_SHIFT);
   const threshold = input.poolThreshold > 0n ? input.poolThreshold : BPP9000_WINDOW_WIDTH;
   const quality = threshold >= score ? threshold - score + 1n : 1n;

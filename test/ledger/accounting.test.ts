@@ -706,8 +706,7 @@ describe("share accounting cardinality", () => {
     expect(manyCredits).toHaveLength(3);
     const expectedWeight = manyInputs.reduce(
       (sum, input) =>
-        sum +
-        (BPP9000_WINDOW_WIDTH - input.score + 1n) * (1n + BigInt(input.shift) * 4n),
+        sum + (BPP9000_WINDOW_WIDTH - input.score + 1n) * (1n + BigInt(input.shift) * 4n),
       0n,
     );
     expect(manyCredits.reduce((sum, credit) => sum + credit.weight, 0n)).toBe(expectedWeight);
