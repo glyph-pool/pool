@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { orderCohortCandidates, orderExploreCandidates, planCohort } from "./strategy.ts";
 
 describe("dynamic cohort strategy", () => {
-  it("replaces finished identities with the next closest score", () => {
+  it("replaces finished identities with the next easiest score", () => {
     const scores = [
       { identity: "A", bestScore: 3900 },
       { identity: "B", bestScore: 3800 },
@@ -11,12 +11,12 @@ describe("dynamic cohort strategy", () => {
       { identity: "E", bestScore: 3700 },
     ];
     const plan = planCohort(scores, 2, 3800);
-    expect([...plan.cohort]).toEqual(["A", "C"]);
+    expect([...plan.cohort]).toEqual(["C", "A"]);
     expect(plan.explore.has("E")).toBe(true);
     expect(plan.explore.has("D")).toBe(true);
   });
 
-  it("works the closest cohort identity first", () => {
+  it("works the easiest cohort identity first", () => {
     const scores = new Map([
       ["A", 3900],
       ["C", 4000],
@@ -26,7 +26,7 @@ describe("dynamic cohort strategy", () => {
       new Set(["A", "C"]),
       scores,
     );
-    expect(ordered.map((row) => row.identity)).toEqual(["A", "C"]);
+    expect(ordered.map((row) => row.identity)).toEqual(["C", "A"]);
   });
 
   it("keeps explore on the least-used outside identity", () => {

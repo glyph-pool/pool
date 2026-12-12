@@ -10,7 +10,7 @@ export interface ScoreView {
 }
 
 export interface CohortPlan {
-  /** Identities currently above the target, closest first. */
+  /** Identities currently above the target, easiest (highest error) first. */
   cohort: ReadonlySet<string>;
   /** Identities outside the cohort, including unscored ones. */
   explore: ReadonlySet<string>;
@@ -27,7 +27,7 @@ export function planCohort(scores: readonly ScoreView[], size: number, target: n
   const cohort = new Set(
     scores
       .filter((row) => row.bestScore !== null && row.bestScore > target)
-      .sort((left, right) => (left.bestScore ?? 0) - (right.bestScore ?? 0))
+      .sort((left, right) => (right.bestScore ?? 0) - (left.bestScore ?? 0))
       .slice(0, size)
       .map((row) => row.identity),
   );
@@ -41,7 +41,7 @@ export interface CandidateLike {
   identity: string;
 }
 
-/** Cohort order: lower best score first, then identity for determinism. */
+/** Cohort order: higher best score first (larger record headroom), then identity. */
 export function orderCohortCandidates<T extends CandidateLike>(
   candidates: readonly T[],
   cohort: ReadonlySet<string>,
@@ -51,8 +51,8 @@ export function orderCohortCandidates<T extends CandidateLike>(
     .filter((candidate) => cohort.has(candidate.identity))
     .sort((left, right) => {
       const score =
-        (scores.get(left.identity) ?? Number.MAX_SAFE_INTEGER) -
-        (scores.get(right.identity) ?? Number.MAX_SAFE_INTEGER);
+        (scores.get(right.identity) ?? Number.MAX_SAFE_INTEGER) -
+        (scores.get(left.identity) ?? Number.MAX_SAFE_INTEGER);
       if (score !== 0) return score;
       return left.identity.localeCompare(right.identity);
     });

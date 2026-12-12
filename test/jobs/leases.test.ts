@@ -25,7 +25,7 @@ afterEach(async () => {
 });
 
 describe("provider identity leases", () => {
-  it("keeps one rig per identity per epoch until the lease expires", async () => {
+  it("keeps one lease per rig/lane and lets another lane share the tree", async () => {
     const identity = newIdentity();
     const store = new PostgresAssignmentLeaseStore();
     const epoch = 243;
@@ -43,25 +43,30 @@ describe("provider identity leases", () => {
     expect(await store.acquire(request("rig-a", now))).toBe(true);
     // The owning rig refreshes its own lease.
     expect(await store.acquire(request("rig-a", now + 1_000))).toBe(true);
-    // A second rig is refused while the lease is live.
-    expect(await store.acquire(request("rig-b", now + 1_000))).toBe(false);
+    // A second rig/lane may share the identity's tree.
+    expect(await store.acquire(request("rig-b", now + 1_000))).toBe(true);
 
     const leases = await db
       .select()
       .from(providerIdentityLeases)
       .where(eq(providerIdentityLeases.identity, identity));
-    expect(leases).toHaveLength(1);
-    expect(leases[0]?.rigId).toBe("rig-a");
+    expect(leases).toHaveLength(2);
+    expect(leases.map((lease) => lease.rigId).sort()).toEqual(["rig-a", "rig-b"]);
 
-    // An abandoned lease is taken over after expiry, not before.
-    expect(await store.acquire(request("rig-b", now + ttlMs - 1))).toBe(false);
-    expect(await store.acquire(request("rig-b", now + ttlMs + 2_000))).toBe(true);
-
-    // A non-owner cannot release the lease; the owner can.
+    // Each owner can release its own lease; the other stays.
     await store.release(identity, epoch, "rig-a");
-    expect(await store.acquire(request("rig-a", now + ttlMs + 3_000))).toBe(false);
+    const remaining = await db
+      .select()
+      .from(providerIdentityLeases)
+      .where(eq(providerIdentityLeases.identity, identity));
+    expect(remaining.map((lease) => lease.rigId)).toEqual(["rig-b"]);
     await store.release(identity, epoch, "rig-b");
-    expect(await store.acquire(request("rig-a", now + ttlMs + 4_000))).toBe(true);
+    expect(
+      await db
+        .select()
+        .from(providerIdentityLeases)
+        .where(eq(providerIdentityLeases.identity, identity)),
+    ).toHaveLength(0);
   });
 
   it("scopes leases to the epoch", async () => {
@@ -109,7 +114,7 @@ describe("provider identity leases", () => {
       ttlMs: 1,
     };
     expect(await memory.acquire(lease)).toBe(true);
-    expect(await memory.acquire({ ...lease, rigId: "other", now: 0 })).toBe(false);
+    expect(await memory.acquire({ ...lease, rigId: "other", now: 0 })).toBe(true);
     expect(await memory.acquire({ ...lease, rigId: "other", now: 2 })).toBe(true);
   });
 });

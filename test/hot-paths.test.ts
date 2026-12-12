@@ -114,7 +114,7 @@ describe("hot-path round-trip budgets", () => {
       expect(recorder.statements).toHaveLength(1);
 
       recorder.reset();
-      await expect(store.acquire(request("rig-b", 1_010_000))).resolves.toBe(false);
+      await expect(store.acquire(request("rig-b", 1_010_000))).resolves.toBe(true);
       expect(recorder.statements).toHaveLength(1);
     } finally {
       await recorder.close();
