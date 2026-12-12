@@ -327,18 +327,16 @@ export function createShareQueueWorker(options: ShareQueueWorkerOptions): ShareQ
       return;
     }
 
-    // Record admission: a child that cannot beat the job parent cannot become
-    // a new identity record. The miner rating is advisory only (it is not used
-    // for credit); it keeps non-improving bursts out of the CPU scorer.
+    // Defense in depth: the gateway already filters, but a queued task may be
+    // replayed after a policy change. Do not spend a scorer walk on a child
+    // that cannot beat its parent.
     if (
       !isRootParent(job.parent) &&
       task.claimedScore !== undefined &&
       task.claimedShift !== undefined
     ) {
       const claimed = BigInt(task.claimedScore);
-      const parentScore = job.parent.score;
-      const parentShift = job.parent.shift;
-      if (task.claimedShift <= parentShift && claimed >= parentScore) {
+      if (task.claimedShift <= job.parent.shift && claimed >= job.parent.score) {
         await recordVerdict(task, task.shareId, nonce, solution, {
           status: "rejected",
           final: true,

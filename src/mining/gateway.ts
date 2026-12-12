@@ -1482,9 +1482,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
 
-    // Drop non-improving candidates before they occupy the scoring queue.
-    // The miner rating is advisory; the worker re-checks the record gate and
-    // the scorer remains authoritative for anything that is admitted.
+    // Only a child that can beat the record tip is worth the CPU scorer. The
+    // miner rating is advisory; admitted shares are still re-scored.
     if (
       !isRootParent(job.parent) &&
       payload.score !== undefined &&
