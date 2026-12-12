@@ -985,6 +985,7 @@ export const openApiDocument = {
           "jobs",
           "shares",
           "qualifiedIdentities",
+          "revenue",
           "miners",
           "generatedAt",
         ],
@@ -1008,6 +1009,18 @@ export const openApiDocument = {
             },
           },
           qualifiedIdentities: { type: "integer", minimum: 0 },
+          revenue: {
+            type: "object",
+            required: ["epoch", "qualifiedSeats", "gross", "fee", "net", "formula"],
+            properties: {
+              epoch: { type: ["integer", "null"], minimum: 0 },
+              qualifiedSeats: { type: "integer", minimum: 0 },
+              gross: { type: "string", pattern: "^[0-9]+$" },
+              fee: { type: "string", pattern: "^[0-9]+$" },
+              net: { type: "string", pattern: "^[0-9]+$" },
+              formula: { type: "string" },
+            },
+          },
           miners: {
             type: "object",
             required: ["profiles", "rigs"],

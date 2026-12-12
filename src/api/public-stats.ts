@@ -1,5 +1,6 @@
 import { sql } from "../db/client.ts";
 import { readMiningMetrics } from "../mining/admin.ts";
+import { applyTreasuryFee, epochRevenue } from "../ledger/economics.ts";
 
 export interface PublicPoolStats {
   /** Newest persisted job epoch, or null when the pool has never issued a job. */
@@ -13,6 +14,15 @@ export interface PublicPoolStats {
     blocked: number;
   };
   qualifiedIdentities: number;
+  /** Epoch revenue projection at the current qualified-seat count. */
+  revenue: {
+    epoch: number | null;
+    qualifiedSeats: number;
+    gross: string;
+    fee: string;
+    net: string;
+    formula: string;
+  };
   /** Persisted profile and non-revoked rig counts; never a live-session guess. */
   miners: {
     profiles: number;
@@ -55,9 +65,20 @@ export async function readPublicStats(now = new Date()): Promise<PublicPoolStats
         }
       : await readMiningMetrics(epoch);
 
+  const qualifiedSeats = counts.qualifiedIdentities;
+  const gross = epoch === null ? 0n : epochRevenue(epoch, qualifiedSeats);
+  const { fee, net } = applyTreasuryFee(gross);
   return {
     epoch,
     jobs: counts.jobs,
+    revenue: {
+      epoch,
+      qualifiedSeats,
+      gross: gross.toString(),
+      fee: fee.toString(),
+      net: net.toString(),
+      formula: "epochRevenue(epoch, qualifiedSeats) - 600 bps treasury fee",
+    },
     shares: {
       total: counts.shares,
       accepted: counts.accepted,
