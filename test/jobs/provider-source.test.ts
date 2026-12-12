@@ -481,7 +481,7 @@ describe("ProviderJobSource", () => {
     expect(oldRow[0]?.cancelledAt).not.toBeNull();
   });
 
-  it("leases one identity per rig and queues deterministically when identities run out", async () => {
+  it("leases one lane per identity and lets another lane share the tree", async () => {
     clock = 5_000_000;
     const instance = await provider();
     const onlySeed = instance.state.assignments.seeds?.[0];
@@ -496,7 +496,8 @@ describe("ProviderJobSource", () => {
 
     clock += 10;
     const second = await jobSource.snapshotFor({ userId, rigId: "rig-two" });
-    expect(second.job).toBeNull();
+    expect(second.job).not.toBeNull();
+    if (second.job) rememberJob(second.job);
     expect(second.epoch?.phase).toBe("mining");
 
     clock += 10;
@@ -507,8 +508,8 @@ describe("ProviderJobSource", () => {
       .select()
       .from(providerIdentityLeases)
       .where(eq(providerIdentityLeases.identity, TEST_IDENTITY));
-    expect(leases).toHaveLength(1);
-    expect(leases[0]?.rigId).toBe("rig-one");
+    expect(leases).toHaveLength(2);
+    expect(leases.map((lease) => lease.rigId).sort()).toEqual(["rig-one", "rig-two"]);
   });
 
   it("returns no job (but keeps the epoch) when the provider is not mining", async () => {

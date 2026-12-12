@@ -58,6 +58,7 @@ export interface ProviderRuntimeOptions {
   workerLanes?: number;
   parentAbSplit?: boolean;
   pinnedIdentities?: readonly string[];
+  allowUnpinnedRoot?: boolean;
   /** Engine parent selector, or a factory that receives the provider client. */
   engine?: EngineJobSource | ((client: ProviderJobReader) => EngineJobSource);
   submissionIntervalMs?: number;
@@ -131,6 +132,9 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
     ...(options.parentAbSplit !== undefined ? { parentAbSplit: options.parentAbSplit } : {}),
     ...(options.pinnedIdentities !== undefined
       ? { pinnedIdentities: options.pinnedIdentities }
+      : {}),
+    ...(options.allowUnpinnedRoot !== undefined
+      ? { allowUnpinnedRoot: options.allowUnpinnedRoot }
       : {}),
     ...(options.engine
       ? {

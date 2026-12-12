@@ -314,6 +314,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     targetScore,
     workerLanes,
     pinnedIdentities,
+    allowUnpinnedRoot: process.env.GLYPH_ALLOW_UNPINNED_ROOT === "1",
     parentAbSplit,
     parentPolicy: {
       ...(Number.isSafeInteger(maxParentChildren) && maxParentChildren > 0

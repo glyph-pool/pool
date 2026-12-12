@@ -1,0 +1,2 @@
+ALTER TABLE "provider_identity_leases" DROP CONSTRAINT "provider_identity_leases_identity_epoch_pk";--> statement-breakpoint
+ALTER TABLE "provider_identity_leases" ADD CONSTRAINT "provider_identity_leases_identity_epoch_rig_id_lane_pk" PRIMARY KEY("identity","epoch","rig_id","lane");

@@ -143,6 +143,8 @@ export interface ProviderJobSourceOptions {
   parentAbSplit?: boolean;
   /** Identities to lease first on every lane (operator pin list). */
   pinnedIdentities?: readonly string[];
+  /** Allow unpinned empty-tree identities to bootstrap from the virtual root. */
+  allowUnpinnedRoot?: boolean;
   /**
    * Optional engine hook that picks the parent for an identity's next job.
    * When it has no selection (or fails/returns something unverifiable) the
@@ -309,6 +311,7 @@ export class ProviderJobSource implements JobSource {
   readonly #workerLanes: number;
   readonly #parentAbSplit: boolean;
   readonly #pinnedIdentities: ReadonlySet<string>;
+  readonly #allowUnpinnedRoot: boolean;
 
   #state: ProviderState | null = null;
   #usageEpoch = -1;
@@ -329,6 +332,7 @@ export class ProviderJobSource implements JobSource {
   readonly #lastJobAt = new Map<string, number>();
   readonly #treeScans = new Map<string, TreeScanState>();
   readonly #treeKnown = new Set<string>();
+  readonly #identityLocks = new Map<string, Promise<void>>();
   readonly #artifacts = new Map<string, StoredGlyphTaskArtifact>();
   readonly #jobCache = new Map<string, { job: MiningJob; userId: string }>();
   readonly #epochFingerprints = new Map<number, EpochFingerprint>();
@@ -371,6 +375,7 @@ export class ProviderJobSource implements JobSource {
     this.#pinnedIdentities = new Set(
       (options.pinnedIdentities ?? []).filter((identity) => identity.length === 60),
     );
+    this.#allowUnpinnedRoot = options.allowUnpinnedRoot ?? true;
     if (this.#refreshIntervalMs <= 0 || this.#jobTtlMs <= 0 || this.#leaseTtlMs <= 0) {
       throw new JobSourceUnavailableError("job source durations must be positive");
     }
@@ -401,6 +406,23 @@ export class ProviderJobSource implements JobSource {
     return await snapshot;
   }
 
+  async #withIdentityLock<T>(identityValue: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.#identityLocks.get(identityValue) ?? Promise.resolve();
+    const current = previous.then(work, work);
+    const barrier = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#identityLocks.set(identityValue, barrier);
+    try {
+      return await current;
+    } finally {
+      if (this.#identityLocks.get(identityValue) === barrier) {
+        this.#identityLocks.delete(identityValue);
+      }
+    }
+  }
+
   async #snapshotFor(identity: RigIdentity, lane: number): Promise<JobSnapshot> {
     const now = this.#clock();
     const state = await this.#refresh(now);
@@ -427,16 +449,18 @@ export class ProviderJobSource implements JobSource {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const seed = await this.#leaseIdentity(state, identity, lane, now, excluded);
       if (!seed) return empty;
-      const job = await this.#jobFor(
-        state,
-        epoch,
-        seed,
-        artifact,
-        identity,
-        lane,
-        shiftLimit,
-        now,
-        state.stale,
+      const job = await this.#withIdentityLock(seed.identity, () =>
+        this.#jobFor(
+          state,
+          epoch,
+          seed,
+          artifact,
+          identity,
+          lane,
+          shiftLimit,
+          now,
+          state.stale,
+        ),
       );
       if (job) {
         return {
@@ -938,6 +962,23 @@ export class ProviderJobSource implements JobSource {
       );
       ordered = [...pinned, ...known, ...rest];
     }
+    // Lanes may share an identity, so rotate the non-pinned order per lane.
+    // Without this every lane acquires the same head identity and the rest of
+    // the tree set is never touched.
+    if (ordered.length > 1) {
+      const pinned = ordered.filter((seed) => this.#pinnedIdentities.has(seed.identity));
+      const rest = ordered.filter((seed) => !this.#pinnedIdentities.has(seed.identity));
+      if (rest.length > 1) {
+        let hash = 0x811c9dc5;
+        const key = `${identity.rigId}:${lane}`;
+        for (let index = 0; index < key.length; index += 1) {
+          hash ^= key.charCodeAt(index);
+          hash = Math.imul(hash, 0x01000193);
+        }
+        const offset = (hash >>> 0) % rest.length;
+        ordered = [...pinned, ...rest.slice(offset), ...rest.slice(0, offset)];
+      }
+    }
     for (const seed of ordered) {
       const acquired = await trySeed(seed);
       if (acquired) return acquired;
@@ -1438,10 +1479,10 @@ export class ProviderJobSource implements JobSource {
     const nodes = await this.#treeNodes(state, seed, anchorTick);
     if (nodes === null) return null;
     if (nodes.length === 0) {
-      // Known-tree identities are leased first. A lane that cannot get one
-      // still bootstraps an empty identity from the virtual root: leaving the
-      // GPU idle is strictly worse than a low-probability root job. Once the
-      // identity has a tree it descends normally.
+      // Root jobs produced zero provider-accepted shares in the last 20
+      // minutes while occupying most lanes. Only the operator-pinned identity
+      // may bootstrap; all other lanes must lease a known tree identity.
+      if (!this.#pinnedIdentities.has(seed.identity) && !this.#allowUnpinnedRoot) return null;
       return {
         tick: ROOT_SENTINEL.tick,
         index: ROOT_SENTINEL.index,

@@ -31,6 +31,7 @@ import {
   isGppError,
 } from "../protocol/errors.ts";
 import { ulid } from "../protocol/ids.ts";
+import { isRootParent } from "./job.ts";
 import type {
   ClosePayload,
   ErrorPayload,
@@ -1479,6 +1480,30 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         reasonCode: "SHARE_DUPLICATE",
       });
       return;
+    }
+
+    // Drop non-improving candidates before they occupy the scoring queue.
+    // The miner rating is advisory; the worker re-checks the record gate and
+    // the scorer remains authoritative for anything that is admitted.
+    if (
+      !isRootParent(job.parent) &&
+      payload.score !== undefined &&
+      payload.shift !== undefined
+    ) {
+      const claimed = BigInt(payload.score);
+      if (payload.shift <= job.parent.shift && claimed >= job.parent.score) {
+        sendVerdictPayload(state, {
+          shareId: payload.shareId,
+          status: "rejected",
+          stage: "pool",
+          final: true,
+          duplicate: false,
+          reasonCode: "PARENT_NOT_BEATEN",
+          score: claimed.toString(),
+          shift: payload.shift,
+        });
+        return;
+      }
     }
 
     const task: ShareQueueTask = {

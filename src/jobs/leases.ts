@@ -52,7 +52,12 @@ export class PostgresAssignmentLeaseStore implements AssignmentLeaseStore {
         expiresAt,
       })
       .onConflictDoUpdate({
-        target: [providerIdentityLeases.identity, providerIdentityLeases.epoch],
+        target: [
+          providerIdentityLeases.identity,
+          providerIdentityLeases.epoch,
+          providerIdentityLeases.rigId,
+          providerIdentityLeases.lane,
+        ],
         set: {
           rigId: request.rigId,
           lane: request.lane ?? 0,
@@ -88,7 +93,7 @@ export class InMemoryAssignmentLeaseStore implements AssignmentLeaseStore {
   readonly #leases = new Map<string, { rigId: string; lane: number; expiresAt: number }>();
 
   async acquire(request: LeaseRequest): Promise<boolean> {
-    const key = `${request.epoch}:${request.identity}`;
+    const key = `${request.epoch}:${request.identity}:${request.rigId}:${request.lane ?? 0}`;
     const existing = this.#leases.get(key);
     if (
       existing &&
@@ -106,14 +111,8 @@ export class InMemoryAssignmentLeaseStore implements AssignmentLeaseStore {
   }
 
   async release(identity: string, epoch: number, rigId: string, lane?: number): Promise<void> {
-    const key = `${epoch}:${identity}`;
-    const existing = this.#leases.get(key);
-    if (
-      existing?.rigId === rigId &&
-      (lane === undefined || existing.lane === lane)
-    ) {
-      this.#leases.delete(key);
-    }
+    const key = `${epoch}:${identity}:${rigId}:${lane ?? 0}`;
+    this.#leases.delete(key);
   }
 }
 

@@ -30,10 +30,9 @@ const bytea = customType<{ data: Uint8Array; driverData: Buffer }>({
 /**
  * Epoch-scoped identity leases.
  *
- * A provider identity may be mined by at most one rig at a time. The primary
- * key makes that a database guarantee, not an application convention. A lease
- * is refreshed by the owning rig and expires when the rig stops asking, so a
- * restarted process can take it over without operator action.
+ * A provider identity may be mined by several lanes of the same or different
+ * rigs; each GPU lane owns its own lease. Parent selection is serialized per
+ * identity in the job source so two lanes do not issue the same parent child.
  */
 export const providerIdentityLeases = pgTable(
   "provider_identity_leases",
@@ -46,7 +45,9 @@ export const providerIdentityLeases = pgTable(
     leasedAt: timestamp("leased_at", { withTimezone: true }).notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
-  (table) => [primaryKey({ columns: [table.identity, table.epoch] })],
+  (table) => [
+    primaryKey({ columns: [table.identity, table.epoch, table.rigId, table.lane] }),
+  ],
 );
 
 /**
