@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, gt, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import {
   type EngineJobParent,
@@ -35,6 +35,7 @@ import type {
   ConditionalResponse,
   PoolAssignmentSeed,
 } from "../provider/index.ts";
+import { metrics } from "../observability/metrics.ts";
 import { type AssignmentLeaseStore, PostgresAssignmentLeaseStore } from "./leases.ts";
 import {
   type AllocationPolicy,
@@ -59,8 +60,10 @@ import {
 const HEX64 = /^[0-9a-f]{64}$/;
 const UINT32_MAX = 4_294_967_295n;
 // Rotate before the deadline so a ready session receives its successor while
-// the current walk is still valid. The old job is cancelled as replaced.
+// the current walk is still valid. The old job keeps accepting shares for a
+// short grace window instead of being cancelled the moment a successor exists.
 const JOB_ROTATION_LEAD_MS = 15_000;
+const JOB_GRACE_MS = 15_000;
 const DEFAULT_ALGORITHM_VERSION = "1.0.0";
 const ROOT_SENTINEL = { tick: 0, index: ROOT_PARENT_INDEX } as const;
 
@@ -964,13 +967,17 @@ export class ProviderJobSource implements JobSource {
           eq(providerJobIdentities.lane, lane),
           eq(providerJobIdentities.userId, identity.userId),
           isNull(jobs.cancelledAt),
+          isNull(jobs.supersededAt),
+          // Retention nulls the ANN of completed jobs; such a row can never be
+          // served or reused even if its deadline is still in the future.
+          isNotNull(jobs.parentAnn),
           gt(jobs.deadlineAt, new Date(now + JOB_ROTATION_LEAD_MS)),
         ),
       )
       .orderBy(desc(jobs.issuedAt))
       .limit(1);
     const row = rows[0];
-    if (!row) return null;
+    if (!row || row.parentAnn === null) return null;
     if (row.algorithmId !== "bpp9000") return null;
     const job: MiningJob = {
       jobId: row.id,
@@ -1103,7 +1110,9 @@ export class ProviderJobSource implements JobSource {
     if (
       cached &&
       cached.userId === identity.userId &&
-      cached.job.deadline > now + JOB_ROTATION_LEAD_MS
+      // While provider state is stale no successor can be issued, so keep the
+      // current walk until its own deadline; otherwise rotate ahead of it.
+      cached.job.deadline > now + (staleState ? 0 : JOB_ROTATION_LEAD_MS)
     ) {
       return cached.job;
     }
@@ -1200,14 +1209,53 @@ export class ProviderJobSource implements JobSource {
     assertServableJob(job);
 
     await this.#miningStore.saveJob(job, identity.userId, epoch);
-    // Retire any previous job for this identity at the same anchor, including
-    // jobs issued before a process restart (the in-memory cache is then empty).
-    await this.#database
+    // Retire the previous live job for this identity/lane, including jobs
+    // issued before a process restart (the in-memory cache is then empty).
+    // The superseded job keeps accepting shares for a bounded grace window;
+    // cancelling it immediately would turn a valid old-job share into a false
+    // stale whenever a miner crosses the successor boundary.
+    const previousJobIds = (
+      await this.#database
+        .select({ id: providerJobIdentities.jobId })
+        .from(providerJobIdentities)
+        .innerJoin(jobs, eq(jobs.id, providerJobIdentities.jobId))
+        .where(
+          and(
+            eq(providerJobIdentities.identity, seed.identity),
+            eq(providerJobIdentities.epoch, job.epoch),
+            eq(providerJobIdentities.lane, lane),
+            isNull(jobs.cancelledAt),
+            isNull(jobs.supersededAt),
+          ),
+        )
+    ).map((row) => row.id);
+    if (previousJobIds.length > 0) {
+      await this.#database
+        .update(jobs)
+        .set({
+          supersededAt: new Date(now),
+          // Never extend a job past its own deadline.
+          graceUntil: sql`least(${new Date(now + JOB_GRACE_MS).toISOString()}::timestamptz, ${jobs.deadlineAt})`,
+          cancelReason: "replaced",
+        })
+        .where(
+          and(
+            inArray(jobs.id, previousJobIds),
+            isNull(jobs.cancelledAt),
+            isNull(jobs.supersededAt),
+          ),
+        );
+    }
+    // One grace slot per identity/lane: an older superseded job still inside
+    // its window is expired when another replacement arrives, and counted so
+    // the overlap is observable instead of silently accumulating.
+    const expiredGrace = await this.#database
       .update(jobs)
       .set({ cancelledAt: new Date(now), cancelReason: "replaced" })
       .where(
         and(
           isNull(jobs.cancelledAt),
+          gt(jobs.graceUntil, new Date(now)),
           inArray(
             jobs.id,
             this.#database
@@ -1217,12 +1265,24 @@ export class ProviderJobSource implements JobSource {
                 and(
                   eq(providerJobIdentities.identity, seed.identity),
                   eq(providerJobIdentities.epoch, job.epoch),
-                  eq(providerJobIdentities.anchorTick, anchorTick),
+                  eq(providerJobIdentities.lane, lane),
+                  previousJobIds.length > 0
+                    ? notInArray(providerJobIdentities.jobId, previousJobIds)
+                    : undefined,
                 ),
               ),
           ),
         ),
+      )
+      .returning({ id: jobs.id });
+    if (expiredGrace.length > 0) {
+      metrics.incrementCounter(
+        "glyph_pool_job_grace_expired_total",
+        "Superseded jobs whose grace window was cut short by a later replacement.",
+        {},
+        expiredGrace.length,
       );
+    }
     const mappingColumns = {
       identity: providerJobIdentities.identity,
       lane: providerJobIdentities.lane,

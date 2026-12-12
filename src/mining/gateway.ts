@@ -147,6 +147,8 @@ export interface MiningGatewayOptions {
   sessionBudgets?: SessionBudgetOptions;
   /** Cadence for pushing provider snapshot changes to live sessions; 0 disables it. */
   refreshIntervalMs?: number;
+  /** Lane telemetry coalescing window; defaults to 1000 ms (at most one write/s). */
+  telemetryFlushMs?: number;
   now?: () => number;
 }
 
@@ -209,6 +211,10 @@ interface SessionState {
   lastTelemetryState: string | null;
   lastTelemetryError: string | null;
   lastTelemetryLogAt: number;
+  /** Lane telemetry changed since the last coalesced write. */
+  telemetryDirty: boolean;
+  /** Coalescing timer; writes at most once per second per lane. */
+  telemetryTimer: ReturnType<typeof setTimeout> | null;
   pingNonce: number;
   handshakeTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
@@ -401,6 +407,8 @@ function createState(now: () => number): SessionState {
     lastTelemetryState: null,
     lastTelemetryError: null,
     lastTelemetryLogAt: 0,
+    telemetryDirty: false,
+    telemetryTimer: null,
     pingNonce: 0,
     handshakeTimer: null,
     heartbeatTimer: null,
@@ -505,6 +513,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   const refreshIntervalMs = normalizeRefreshInterval(options.refreshIntervalMs);
   const admission = options.admission ?? createHandshakeAdmission();
   const budgets = normalizeBudgets(options.sessionBudgets);
+  const telemetryFlushMs = boundedInteger(options.telemetryFlushMs, 1_000, 10, 60_000);
   const allowedOrigins = options.allowedOrigins ?? [env.WEB_ORIGIN, env.BETTER_AUTH_URL];
   const liveByUser = new Map<string, SessionState>();
   // Keep recently reported devices across session/lane reconnects. Without
@@ -599,6 +608,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
 
   function markClosed(state: SessionState, code: number, reason: string): void {
     if (state.phase === "closed") return;
+    // Persist the last lane snapshot before the session registry forgets it.
+    flushLane(state);
     state.phase = "closed";
     if (state.resumeToken !== null) {
       resumeTokens.extendOnClose(state.resumeToken);
@@ -1516,7 +1527,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
 
-    const storedJob = await store.getJob(state.userId, payload.jobId);
+    const storedJob = await store.getJob(state.userId, payload.jobId, now());
     if (!storedJob) {
       sendError(state, "JOB_UNKNOWN", "jobId is not known to this session", {
         ref: envelope.id,
@@ -1541,16 +1552,22 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
     if (state.currentJobId !== job.jobId) {
-      // An expired job retired by the pool is reported as a deadline miss; any
-      // other retired job is simply stale for this session.
-      const retiredExpired =
-        state.cancelledJobId === job.jobId && state.cancelledJobReason === "expired";
-      await recordAndSendVerdict(state, payload, nonce, {
-        status: "stale",
-        final: true,
-        reasonCode: retiredExpired ? "DEADLINE_PASSED" : "JOB_STALE",
-      });
-      return;
+      // A successor replaced this job. Shares are still valid until the grace
+      // window closes, so accept them instead of reporting a false stale.
+      const inGrace =
+        storedJob.graceUntil !== null && now() <= storedJob.graceUntil.getTime();
+      if (!inGrace) {
+        // An expired job retired by the pool is reported as a deadline miss;
+        // any other retired job is simply stale for this session.
+        const retiredExpired =
+          state.cancelledJobId === job.jobId && state.cancelledJobReason === "expired";
+        await recordAndSendVerdict(state, payload, nonce, {
+          status: "stale",
+          final: true,
+          reasonCode: retiredExpired ? "DEADLINE_PASSED" : "JOB_STALE",
+        });
+        return;
+      }
     }
     const epoch = state.epoch;
     if (epoch?.phase !== "mining" || epoch.epoch !== job.epoch) {
@@ -1800,59 +1817,21 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   }
 
   type HashratePayload = Extract<Envelope, { type: "hashrate" }>["payload"];
-  type AggregateHashrate = Omit<HashratePayload, "devices"> & {
-    devices: Array<NonNullable<HashratePayload["devices"]>[number]>;
-  };
 
-  function aggregateRigTelemetry(state: SessionState): AggregateHashrate {
-    const payload = state.lastHashrate;
-    if (payload === null || state.userId === null || state.rigId === null) {
-      return {
-        sampledAt: Date.now(),
-        windowMs: 1000,
-        hashesPerSecond: "0.0",
-        devices: [],
-      };
-    }
-    const peers = [...liveByUser.values()].filter(
-      (peer) =>
-        peer !== state &&
-        peer.userId === state.userId &&
-        peer.rigId === state.rigId &&
-        peer.lastHashrate !== null,
-    );
-    if (peers.length === 0) return payload as unknown as AggregateHashrate;
-    let hashes = Number(payload.hashesPerSecond);
-    if (!Number.isFinite(hashes)) hashes = 0;
-    let submitted = payload.shares?.submitted ?? 0;
-    let accepted = payload.shares?.accepted ?? 0;
-    let rejected = payload.shares?.rejected ?? 0;
-    let threads = payload.threads ?? 0;
-    const devices = new Map<string, (typeof payload.devices)[number]>();
-    for (const device of payload.devices) devices.set(device.id, device);
-    let anyRunning = payload.state === "running";
-    let anyError = payload.errorCode !== null;
-    let jobId = payload.jobId ?? null;
-    let jobIdsDiffer = false;
-    for (const peer of peers) {
-      const sample = peer.lastHashrate;
-      if (sample === null) continue;
-      const value = Number(sample.hashesPerSecond);
-      if (Number.isFinite(value)) hashes += value;
-      submitted += sample.shares?.submitted ?? 0;
-      accepted += sample.shares?.accepted ?? 0;
-      rejected += sample.shares?.rejected ?? 0;
-      threads = Math.max(threads, sample.threads ?? 0);
-      for (const device of sample.devices) devices.set(device.id, device);
-      anyRunning ||= sample.state === "running";
-      anyError ||= sample.errorCode !== null;
-      const peerJob = sample.jobId ?? null;
-      if (peerJob !== null) {
-        if (jobId === null) jobId = peerJob;
-        else if (jobId !== peerJob) jobIdsDiffer = true;
-      }
-    }
-    const retained = retainedDevices.get(state.rigId) ?? new Map();
+  /**
+   * Devices seen on this rig in the last five minutes. The rig API unions lane
+   * rows, so a rolling miner update does not drop a GPU between frames.
+   */
+  function retainedLaneDevices(
+    state: SessionState,
+    payload: { devices?: readonly HashrateDevice[] | undefined },
+  ): HashrateDevice[] {
+    const rigId = state.rigId;
+    const devices = new Map<string, HashrateDevice>();
+    for (const device of payload.devices ?? []) devices.set(device.id, device);
+    if (rigId === null) return [...devices.values()];
+
+    const retained = retainedDevices.get(rigId) ?? new Map();
     const cutoff = now() - 300_000;
     for (const [id, entry] of retained) {
       if (entry.at < cutoff) retained.delete(id);
@@ -1863,18 +1842,63 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     for (const [id, entry] of retained) {
       if (!devices.has(id)) devices.set(id, entry.device);
     }
-    retainedDevices.set(state.rigId, retained);
-    return {
-      ...payload,
-      // A rig has one job per lane. Showing whichever lane wrote last makes the
-      // id flicker every telemetry tick; report it only when every lane agrees.
-      jobId: jobIdsDiffer ? null : jobId,
-      hashesPerSecond: hashes.toFixed(1),
-      threads: threads > 0 ? threads : undefined,
-      devices: Array.from(devices.values()),
-      shares: { submitted, accepted, rejected },
-      state: anyError ? "error" : anyRunning ? "running" : undefined,
-    } as unknown as AggregateHashrate;
+    retainedDevices.set(rigId, retained);
+    return [...devices.values()];
+  }
+
+  /** Flush the latest frame for this lane; called by the timer and on close. */
+  function flushLane(state: SessionState): void {
+    if (state.telemetryTimer !== null) {
+      clearTimeout(state.telemetryTimer);
+      state.telemetryTimer = null;
+    }
+    if (!state.telemetryDirty) return;
+    state.telemetryDirty = false;
+
+    const payload = state.lastHashrate;
+    const rigId = state.rigId;
+    if (payload === null || rigId === null) return;
+    const lane = state.lane;
+    const sessionId = state.sessionId;
+    const epoch = state.epoch?.epoch ?? 0;
+    const devices = retainedLaneDevices(state, payload);
+    void store
+      .saveTelemetry({
+        rigId,
+        lane,
+        sessionId,
+        epoch,
+        sampledAt: new Date(payload.sampledAt),
+        windowMs: payload.windowMs,
+        hashesPerSecond: payload.hashesPerSecond,
+        devices,
+        details: payload.details ?? undefined,
+        backend: payload.backend ?? undefined,
+        threads: payload.threads ?? undefined,
+        jobId: payload.jobId ?? undefined,
+        shares: payload.shares ?? undefined,
+        state: payload.state ?? undefined,
+        errorCode: payload.errorCode ?? undefined,
+        errorMessage: payload.errorMessage ?? undefined,
+      })
+      .catch((error: unknown) => {
+        // Telemetry is advisory, but a persistent write failure must be
+        // visible to an operator instead of silently erasing live data.
+        log("rig_telemetry_write_failed", {
+          rigId,
+          lane,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+
+  function queueLaneFlush(state: SessionState): void {
+    state.telemetryDirty = true;
+    if (state.telemetryTimer !== null) return;
+    state.telemetryTimer = setTimeout(() => {
+      state.telemetryTimer = null;
+      flushLane(state);
+    }, telemetryFlushMs);
   }
 
   function handleHashrate(
@@ -1948,36 +1972,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
         errorCode: envelope.payload.errorCode ?? "",
       });
     }
-    if (state.rigId) {
-      const rigId = state.rigId;
-      const epoch = state.epoch?.epoch ?? 0;
-      const aggregate = aggregateRigTelemetry(state);
-      void store
-        .saveTelemetry({
-          rigId,
-          epoch,
-          sampledAt: new Date(aggregate.sampledAt),
-          windowMs: aggregate.windowMs,
-          hashesPerSecond: aggregate.hashesPerSecond,
-          devices: [...(aggregate.devices ?? [])],
-          details: aggregate.details,
-          backend: aggregate.backend,
-          threads: aggregate.threads ?? undefined,
-          jobId: aggregate.jobId ?? undefined,
-          shares: aggregate.shares,
-          state: aggregate.state ?? undefined,
-          errorCode: aggregate.errorCode,
-          errorMessage: aggregate.errorMessage,
-        })
-        .catch((error: unknown) => {
-          // Telemetry is advisory, but a persistent write failure must be
-          // visible to an operator instead of silently erasing live data.
-          log("rig_telemetry_write_failed", {
-            rigId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-    }
+    if (state.rigId) queueLaneFlush(state);
   }
 
   function handlePing(state: SessionState, envelope: Extract<Envelope, { type: "ping" }>): void {
@@ -2163,6 +2158,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     },
     close(ws, code, reason) {
       const state = ws.data.state;
+      flushLane(state);
       clearTimers(state);
       state.phase = "closed";
       if (state.resumeToken !== null) {

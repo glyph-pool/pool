@@ -189,8 +189,8 @@ Indexes: `(status, opened_at)`; unique `epoch_index` supports lookup and close l
 | `parent_index` | bigint not null | |
 | `parent_score` | numeric(78,0) not null | Recorded parent error count; advisory only |
 | `parent_shift` | integer not null default 0 | Parent achieved shift; 0 for root/legacy |
-| `parent_ann` | bytea not null | Canonical 34,816-byte provider ANN; never logged or hex-encoded |
-| `ann_sha256` | bytea not null | Hash of `parent_ann` |
+| `parent_ann` | bytea null | Canonical 34,816-byte provider ANN; never logged or hex-encoded. Nulled by retention after 7 days; the job row is kept |
+| `ann_sha256` | bytea not null | Hash of `parent_ann`, retained after the ANN is nulled |
 | `ann_size` | integer not null | Bytes |
 | `task_id` | text not null | |
 | `task_topology_hash` | bytea not null | 32 bytes |
@@ -204,6 +204,8 @@ Indexes: `(status, opened_at)`; unique `epoch_index` supports lookup and close l
 | `nonce_max` | numeric(20,0) not null | Inclusive uint64 search-index hint bound |
 | `issued_at`, `deadline_at` | timestamptz not null | Pool clock |
 | `payload_hash` | bytea not null | Hash of the canonical job message |
+| `cancelled_at`, `cancel_reason` | timestamptz, text | Retired job; shares are stale |
+| `superseded_at`, `grace_until` | timestamptz null | Set when a successor replaces the job; old-job shares are accepted through `grace_until` (15 s or the deadline, whichever is first) |
 | `snapshot` | jsonb not null | Sanitized audit copy; **no ANN or artifact bytes** |
 | `created_at` | timestamptz not null | |
 
@@ -214,10 +216,13 @@ Constraints: unique `(epoch_id, job_seq)`; unique GPP/1 `id`; check `deadline_at
 The implemented `jobs` table differs from the target shape above: it keys the epoch as a
 `user_id` + bigint `epoch` pair instead of an `epochs` FK, stores `parent_ann` without a separate
 `ann_size` column, and adds the GPP/1 snapshot fields `algorithm_id`, `algorithm_version`,
-`epoch_phase`, `epoch_starts_at`, `epoch_ends_at`, `cancelled_at` and `cancel_reason`. `parent_index`
-is `bigint` (migration `0005_parent_index_bigint`). The implemented checks are
-`deadline_at > issued_at` and `nonce_max >= nonce_min`; indexes are `(user_id, epoch)`, `(epoch)`
-for ledger scans, and `(deadline_at)`.
+`epoch_phase`, `epoch_starts_at`, `epoch_ends_at`, `cancelled_at` and `cancel_reason`.
+`parent_ann` is nullable and retention sets it to `NULL` for completed jobs older than seven days;
+`ann_sha256` stays. `superseded_at`/`grace_until` implement the old-job grace window, so a
+replacement does not cancel valid in-flight work immediately. `parent_index` is `bigint` (migration
+`0005_parent_index_bigint`). The implemented checks are `deadline_at > issued_at` and
+`nonce_max >= nonce_min`; indexes are `(user_id, epoch)`, `(epoch)` for ledger scans, and
+`(deadline_at)`.
 
 ### `shares`
 
@@ -275,7 +280,8 @@ The implemented `shares` table differs from the target shape above: it keys idem
 `(user_id, client_share_id)`, stores the non-null full `solution` and `solution_hash`, adds the
 `final` boolean flag, and has no `worker_id` or `provider_dedup_id`. A check enforces
 `octet_length(solution) = 32`, and the submission worker's global scan of unresolved shares is
-served by the partial index `(received_at) WHERE final = false`. Provider submission state and the
+served by the partial index `(received_at) WHERE final = false`; the plain `(received_at)` index
+serves the retention age predicate. Provider submission state and the
 provider's returned dedup reference live in `provider_submissions` below. The target columns
 describe later slices.
 
@@ -319,7 +325,48 @@ Other implemented provider tables:
   missing row or null cursor is valid and causes one fresh provider snapshot.
 
 `task_artifacts` is a content-addressed store (`sha256` text PK, `size_bytes`, `content` bytea,
-`created_at`) serving `GET /v1/tasks/:sha256`.
+`created_at`) serving `GET /v1/tasks/:sha256`; index `(created_at)` for the retention sweep.
+
+### `rig_telemetry`
+
+Latest advisory hashrate snapshot per rig lane; not a time series.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `rig_id` | uuid not null FK → rigs | `ON DELETE CASCADE` |
+| `lane` | integer not null default 0 | Server-assigned GPU slot (`SessionState.lane`), 0–63 |
+| `session_id` | text null | Session that produced this snapshot; null on pre-lane rows |
+| `epoch` | integer not null | Provider epoch |
+| `sampled_at`, `window_ms` | timestamptz, integer | Miner-reported sample |
+| `hashes_per_second`, `devices` | text | Decimal rate and JSON device array |
+| `details`, `backend`, `threads`, `job_id`, `state`, `error_*` | text/integer | Advisory diagnostics |
+| `shares_submitted`, `shares_accepted`, `shares_rejected` | bigint | Miner counters |
+| `updated_at` | timestamptz not null | Pool write time used for lane liveness |
+
+PK `(rig_id, lane)`; indexes `(epoch)` and `(updated_at)`. The gateway coalesces frames per lane
+and writes at most once per second (and on close). The rig API aggregates lanes: rates and share
+counters sum over lanes updated within 10 s, devices union over 5 minutes, and `jobId` is reported
+only when every live lane agrees (otherwise the literal `multiple`, which the web parser treats as
+an ordinary string).
+
+### Retention
+
+The hourly sweep in `src/maintenance/retention.ts` is bounded to 1,000 candidates and uses
+`FOR UPDATE SKIP LOCKED`, deleting children before parents:
+
+- parent ANN nulled on completed jobs older than 7 days (job row and `ann_sha256` kept);
+- verdicts and non-audit shares older than the job window, or unresolved shares older than 7 days;
+- finalized provider submissions before their shares;
+- task artifacts older than 7 days and unreferenced by any job;
+- provider identity mappings older than 30 days for cancelled jobs, and old provider parent
+  states (`PROVIDER_IDENTITY_RETENTION_DAYS`);
+- jobs with `deadline_at` older than 180 days only when no accepted share and no `share_credits`
+  row references them.
+
+A foreign-key violation rolls the batch back and increments
+`glyph_pool_retention_fk_abort_total`; deletion counts are exported as
+`glyph_pool_retention_deleted_total{table=...}` and ANN nulling as
+`glyph_pool_retention_ann_nulled_total`.
 
 ### `verdicts`
 
@@ -342,9 +389,9 @@ append-only; the latest revision is authoritative. A revision change writes an a
 
 The implemented `verdicts` table stores `stage` (`pool` or `provider`) with a unique
 `(share_id, stage, revision)` index, plus `status`, `final`, `score`, `shift`, `credit`,
-`provider_status`, `provider_reference` and `duplicate`. The target `raw`/`attestation` columns and
-the revision audit event are later-slice behavior; the withdrawal path in `provider_submissions`
-prevents in-place verdict rewrites.
+`provider_status`, `provider_reference` and `duplicate`; index `(created_at)` serves the retention
+sweep. The target `raw`/`attestation` columns and the revision audit event are later-slice
+behavior; the withdrawal path in `provider_submissions` prevents in-place verdict rewrites.
 
 ### `credits`
 

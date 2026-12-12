@@ -52,7 +52,8 @@ export const jobs = pgTable(
     parentScore: numeric("parent_score", { precision: 78, scale: 0 }).notNull(),
     /** Parent's achieved shift; 0 for the virtual root and legacy rows. */
     parentShift: integer("parent_shift").notNull().default(0),
-    parentAnn: bytea("parent_ann").notNull(),
+    /** Nulled by retention after `ANN_RETENTION_DAYS`; the job row is kept. */
+    parentAnn: bytea("parent_ann"),
     annSha256: bytea("ann_sha256").notNull(),
     taskTopologyHash: bytea("task_topology_hash").notNull(),
     taskDataHash: bytea("task_data_hash").notNull(),
@@ -71,6 +72,10 @@ export const jobs = pgTable(
     payloadHash: bytea("payload_hash").notNull(),
     cancelledAt: timestamp("cancelled_at", { withTimezone: true }),
     cancelReason: text("cancel_reason"),
+    /** When a successor replaced this job; shares are still accepted through grace. */
+    supersededAt: timestamp("superseded_at", { withTimezone: true }),
+    /** End of the old-job grace window; `min(superseded_at + grace, deadline_at)`. */
+    graceUntil: timestamp("grace_until", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -120,6 +125,8 @@ export const shares = pgTable(
     // Dedup is by the full solution bytes, not the uint64 search-index hint.
     uniqueIndex("shares_job_solution_unique").on(table.jobId, table.solutionHash),
     index("shares_user_received_idx").on(table.userId, table.receivedAt),
+    // Retention scans by receipt age independent of user/final state.
+    index("shares_received_at_idx").on(table.receivedAt),
     // The submission worker scans unresolved shares in receipt order; the
     // per-user index cannot serve that global scan.
     index("shares_unresolved_received_idx").on(table.receivedAt).where(sql`${table.final} = false`),
@@ -159,16 +166,21 @@ export const verdicts = pgTable(
       table.revision,
     ),
     index("verdicts_share_created_idx").on(table.shareId, table.createdAt),
+    index("verdicts_created_at_idx").on(table.createdAt),
   ],
 );
 
 /** Content-addressed task artifacts served by `GET /v1/tasks/:sha256`. */
-export const taskArtifacts = pgTable("task_artifacts", {
-  sha256: text("sha256").primaryKey(),
-  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
-  content: bytea("content").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const taskArtifacts = pgTable(
+  "task_artifacts",
+  {
+    sha256: text("sha256").primaryKey(),
+    sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+    content: bytea("content").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("task_artifacts_created_at_idx").on(table.createdAt)],
+);
 
 export type JobRow = typeof jobs.$inferSelect;
 export type ShareRow = typeof shares.$inferSelect;

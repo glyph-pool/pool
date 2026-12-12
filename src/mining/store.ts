@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, gte, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { type Db, db } from "../db/client.ts";
 import { rigTelemetry } from "../jobs/schema.ts";
@@ -19,6 +19,9 @@ export interface StoredJob {
   payloadHash: string;
   cancelledAt: Date | null;
   cancelReason: string | null;
+  /** Set when a successor replaced this job; old-job shares are accepted until grace. */
+  supersededAt: Date | null;
+  graceUntil: Date | null;
 }
 
 export interface StoredVerdict {
@@ -98,9 +101,12 @@ export interface VerdictCursor {
   id: string;
 }
 
-/** Latest GPP/1 hashrate snapshot reported by a rig. */
+/** Latest GPP/1 hashrate snapshot reported by a rig lane. */
 export interface RigTelemetryInput {
   rigId: string;
+  /** Server-assigned GPU slot for the reporting session. */
+  lane: number;
+  sessionId?: string | null;
   epoch: number;
   sampledAt: Date;
   windowMs: number;
@@ -124,7 +130,11 @@ export interface FinalVerdictRecord {
 /** Durable access used by the session gateway. Implemented on Postgres here. */
 export interface MiningStore {
   saveJob(job: MiningJob, userId: string, epoch: EpochState): Promise<void>;
-  getJob(userId: string, jobId: string): Promise<StoredJob | null>;
+  /**
+   * `now` lets the gateway use its own clock for grace expiry; when absent the
+   * store cancels a job whose grace already lapsed at read time.
+   */
+  getJob(userId: string, jobId: string, now?: number): Promise<StoredJob | null>;
   findShareByClientId(userId: string, clientShareId: string): Promise<StoredShare | null>;
   findShareBySolution(jobId: string, solutionHash: Uint8Array): Promise<StoredShare | null>;
   recordShare(input: RecordShareInput): Promise<StoredShare>;
@@ -157,7 +167,9 @@ function mapJob(row: JobRow): StoredJob {
         index: row.parentIndex,
         score: row.parentScore,
         shift: row.parentShift,
-        ann: row.parentAnn,
+        // Retention nulls the ANN after its retention window; such a job is
+        // never served or reused, but a still-valid share may be processed.
+        ann: row.parentAnn ?? new Uint8Array(0),
       },
       task: {
         topologyHash: row.taskTopologyHash,
@@ -183,6 +195,8 @@ function mapJob(row: JobRow): StoredJob {
     payloadHash: bytesToHex(row.payloadHash),
     cancelledAt: row.cancelledAt,
     cancelReason: row.cancelReason,
+    supersededAt: row.supersededAt,
+    graceUntil: row.graceUntil,
   };
 }
 
@@ -304,14 +318,33 @@ export class PostgresMiningStore implements MiningStore {
     }
   }
 
-  async getJob(userId: string, jobId: string): Promise<StoredJob | null> {
+  async getJob(userId: string, jobId: string, now?: number): Promise<StoredJob | null> {
+    const at = now ?? Date.now();
     const rows = await this.#database
       .select()
       .from(jobs)
       .where(and(eq(jobs.id, jobId), eq(jobs.userId, userId)))
       .limit(1);
     const row = rows[0];
-    return row ? mapJob(row) : null;
+    if (!row) return null;
+    // A superseded job accepts shares only through its grace window. Once the
+    // window lapses, cancel it here so processShare reports the normal reason
+    // instead of relying on a later provider refresh.
+    if (
+      row.cancelledAt === null &&
+      row.graceUntil !== null &&
+      row.graceUntil.getTime() < at
+    ) {
+      const cancelReason = row.deadlineAt.getTime() <= at ? "expired" : "replaced";
+      const cancelledAt = new Date(at);
+      await this.#database
+        .update(jobs)
+        .set({ cancelledAt, cancelReason })
+        .where(and(eq(jobs.id, jobId), isNull(jobs.cancelledAt)));
+      row.cancelledAt = cancelledAt;
+      row.cancelReason = cancelReason;
+    }
+    return mapJob(row);
   }
 
   async findShareByClientId(userId: string, clientShareId: string): Promise<StoredShare | null> {
@@ -444,47 +477,33 @@ export class PostgresMiningStore implements MiningStore {
   }
 
   async saveTelemetry(input: RigTelemetryInput): Promise<void> {
+    const values = {
+      rigId: input.rigId,
+      lane: input.lane,
+      sessionId: input.sessionId ?? null,
+      epoch: input.epoch,
+      sampledAt: input.sampledAt,
+      windowMs: input.windowMs,
+      hashesPerSecond: input.hashesPerSecond,
+      devices: JSON.stringify(input.devices),
+      details: input.details === undefined ? null : JSON.stringify(input.details),
+      backend: input.backend ?? null,
+      threads: input.threads ?? null,
+      jobId: input.jobId ?? null,
+      sharesSubmitted: input.shares?.submitted ?? null,
+      sharesAccepted: input.shares?.accepted ?? null,
+      sharesRejected: input.shares?.rejected ?? null,
+      state: input.state ?? null,
+      errorCode: input.errorCode ?? null,
+      errorMessage: input.errorMessage ?? null,
+      updatedAt: new Date(),
+    };
     await this.#database
       .insert(rigTelemetry)
-      .values({
-        rigId: input.rigId,
-        epoch: input.epoch,
-        sampledAt: input.sampledAt,
-        windowMs: input.windowMs,
-        hashesPerSecond: input.hashesPerSecond,
-        devices: JSON.stringify(input.devices),
-        details: input.details === undefined ? null : JSON.stringify(input.details),
-        backend: input.backend ?? null,
-        threads: input.threads ?? null,
-        jobId: input.jobId ?? null,
-        sharesSubmitted: input.shares?.submitted ?? null,
-        sharesAccepted: input.shares?.accepted ?? null,
-        sharesRejected: input.shares?.rejected ?? null,
-        state: input.state ?? null,
-        errorCode: input.errorCode ?? null,
-        errorMessage: input.errorMessage ?? null,
-        updatedAt: new Date(),
-      })
+      .values(values)
       .onConflictDoUpdate({
-        target: rigTelemetry.rigId,
-        set: {
-          epoch: input.epoch,
-          sampledAt: input.sampledAt,
-          windowMs: input.windowMs,
-          hashesPerSecond: input.hashesPerSecond,
-          devices: JSON.stringify(input.devices),
-          details: input.details === undefined ? null : JSON.stringify(input.details),
-          backend: input.backend ?? null,
-          threads: input.threads ?? null,
-          jobId: input.jobId ?? null,
-          sharesSubmitted: input.shares?.submitted ?? null,
-          sharesAccepted: input.shares?.accepted ?? null,
-          sharesRejected: input.shares?.rejected ?? null,
-          state: input.state ?? null,
-          errorCode: input.errorCode ?? null,
-          errorMessage: input.errorMessage ?? null,
-          updatedAt: new Date(),
-        },
+        target: [rigTelemetry.rigId, rigTelemetry.lane],
+        set: values,
       });
   }
 

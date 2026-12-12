@@ -134,6 +134,13 @@
       "when": 1797016711670,
       "tag": "0018_mining_policy_labels",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797034768349,
+      "tag": "0019_early_redwing",
+      "breakpoints": true
     }
   ]
 }

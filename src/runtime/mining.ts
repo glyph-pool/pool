@@ -11,6 +11,10 @@ import {
 } from "../jobs/index.ts";
 import type { ProviderJobReader } from "../jobs/provider-source.ts";
 import {
+  type RetentionWorker,
+  startRetentionWorker,
+} from "../maintenance/retention.ts";
+import {
   createMiningGateway,
   EmptyJobSource,
   type MiningGateway,
@@ -139,6 +143,8 @@ export interface MiningRuntimeDependencies {
   authenticate?: (token: string) => Promise<RigIdentity | null>;
   clock?: () => number;
   scorerClient?: Pick<ScorerHttpClient, "ready">;
+  /** Start the hourly retention/ANN sweep; default true. */
+  retention?: boolean;
 }
 
 export interface MiningRuntimeOptions {
@@ -162,6 +168,18 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   const artifactStore = dependencies.artifactStore ?? new PostgresTaskArtifactStore();
   const clock = dependencies.clock ?? Date.now;
   const enabled = missing.length === 0;
+  let retention: RetentionWorker | null = null;
+
+  const startRetention = (): void => {
+    if (dependencies.retention === false || retention !== null) return;
+    retention = startRetentionWorker(
+      dependencies.database ? { database: dependencies.database } : {},
+    );
+  };
+  const stopRetention = (): void => {
+    retention?.stop();
+    retention = null;
+  };
 
   updateMiningRuntimeStatus({
     mode: "degraded",
@@ -193,9 +211,11 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       provider: null,
       scorerReady: async () => false,
       start: () => {
+        startRetention();
         log("mining_runtime_degraded", { reasons: missing, phase: "start_skipped" });
       },
       stop: () => {
+        stopRetention();
         gateway.closeAll();
         updateMiningRuntimeStatus({
           mode: "stopped",
@@ -336,6 +356,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     scorerReady,
     start: () => {
       stopped = false;
+      startRetention();
       provider.start();
       descent?.start();
       // Establish the public scorer state at boot instead of waiting for the
@@ -353,6 +374,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     },
     stop: () => {
       stopped = true;
+      stopRetention();
       const feed = provider.events?.status();
       provider.stop();
       descent?.stop();

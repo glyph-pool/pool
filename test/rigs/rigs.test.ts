@@ -192,6 +192,7 @@ describe("rig credentials", () => {
 
     await miningStore.saveTelemetry({
       rigId: body.rig.id,
+      lane: 0,
       epoch: 42,
       sampledAt,
       windowMs: 1_000,

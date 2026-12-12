@@ -1155,7 +1155,11 @@ export const openApiDocument = {
           },
           backend: { type: ["string", "null"], enum: ["cpu", "gpu", "auto", null] },
           threads: { type: ["integer", "null"] },
-          jobId: { type: ["string", "null"] },
+          jobId: {
+            type: ["string", "null"],
+            description:
+              "Job id when every live lane agrees; the literal `multiple` otherwise; null with no live lane.",
+          },
           shares: {
             type: ["object", "null"],
             required: ["submitted", "accepted", "rejected"],

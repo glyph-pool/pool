@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/client.ts";
-import { rigTelemetry } from "../jobs/schema.ts";
+import { type RigTelemetryRow, rigTelemetry } from "../jobs/schema.ts";
 import { type AccountingMode, resolveRigModes } from "../ledger/service.ts";
 import {
   type HashrateDevice,
@@ -96,6 +96,102 @@ export async function createRig(userId: string, name: string): Promise<IssuedRig
   return { rig, token: credential.token };
 }
 
+const TELEMETRY_LIVE_MS = 10_000;
+const TELEMETRY_DEVICE_MS = 300_000;
+
+function aggregateShares(
+  rows: readonly RigTelemetryRow[],
+): RigTelemetrySummary["shares"] {
+  let submitted = 0;
+  let accepted = 0;
+  let rejected = 0;
+  let present = false;
+  for (const row of rows) {
+    if (
+      row.sharesSubmitted === null &&
+      row.sharesAccepted === null &&
+      row.sharesRejected === null
+    ) {
+      continue;
+    }
+    present = true;
+    submitted += row.sharesSubmitted ?? 0;
+    accepted += row.sharesAccepted ?? 0;
+    rejected += row.sharesRejected ?? 0;
+  }
+  return present ? { submitted, accepted, rejected } : null;
+}
+
+/**
+ * Collapse per-lane rows into the rig-level snapshot the API and dashboard
+ * expect. Rates and share counters only include lanes seen in the last 10 s;
+ * devices linger for five minutes so a rolling GPU update does not flicker.
+ * A job id is reported only when every live lane agrees; otherwise the literal
+ * `multiple` keeps the web parser's string contract intact.
+ */
+export function aggregateRigTelemetryRows(
+  rows: readonly RigTelemetryRow[],
+  at: number = Date.now(),
+): RigTelemetrySummary | null {
+  if (rows.length === 0) return null;
+  const candidates = rows.filter((row) => row.updatedAt.getTime() >= at - TELEMETRY_DEVICE_MS);
+  if (candidates.length === 0) return null;
+  const live = candidates.filter((row) => row.updatedAt.getTime() >= at - TELEMETRY_LIVE_MS);
+  const latest =
+    (live.length > 0 ? live : candidates).reduce((left, right) =>
+      right.updatedAt > left.updatedAt ? right : left,
+    );
+
+  let hashes = 0;
+  for (const row of live) {
+    const value = Number(row.hashesPerSecond);
+    if (Number.isFinite(value)) hashes += value;
+  }
+  const threads = live.reduce((maximum, row) => Math.max(maximum, row.threads ?? 0), 0);
+
+  const devices = new Map<string, RigTelemetrySummary["devices"][number]>();
+  for (const row of [...candidates].sort(
+    (left, right) => left.updatedAt.getTime() - right.updatedAt.getTime(),
+  )) {
+    for (const device of parseDevices(row.devices)) devices.set(device.id, device);
+  }
+
+  const liveJobIds = live.map((row) => row.jobId);
+  const firstJobId = liveJobIds[0] ?? null;
+  const jobId =
+    live.length === 0
+      ? null
+      : liveJobIds.every((value) => value === firstJobId)
+        ? firstJobId
+        : "multiple";
+  const liveError = live.find(
+    (row) => row.errorCode !== null || row.errorMessage !== null,
+  );
+  const latestError = candidates.find(
+    (row) => row.errorCode !== null || row.errorMessage !== null,
+  );
+  const anyError = liveError !== undefined;
+  const anyRunning = live.some((row) => row.state === "running");
+
+  return {
+    epoch: latest.epoch,
+    // No live lane still leaves a device-retention snapshot; report zero rate
+    // rather than a stale number the dashboard would label live.
+    sampledAt: latest.sampledAt,
+    windowMs: latest.windowMs,
+    hashesPerSecond: (live.length === 0 ? 0 : hashes).toFixed(1),
+    devices: [...devices.values()],
+    details: parseDetails(latest.details),
+    backend: latest.backend,
+    threads: threads > 0 ? threads : null,
+    jobId,
+    shares: aggregateShares(live),
+    state: anyError ? "error" : anyRunning ? "running" : latest.state,
+    errorCode: (anyError ? liveError : latestError)?.errorCode ?? null,
+    errorMessage: (anyError ? liveError : latestError)?.errorMessage ?? null,
+  };
+}
+
 /** List a user's rigs with effective modes, newest first. Hashes never leave the database. */
 export async function listRigs(userId: string): Promise<RigListing[]> {
   const rows = await db
@@ -109,37 +205,17 @@ export async function listRigs(userId: string): Promise<RigListing[]> {
   const telemetry = ids.length
     ? await db.select().from(rigTelemetry).where(inArray(rigTelemetry.rigId, ids))
     : [];
-  const telemetryByRig = new Map(
-    telemetry.map((row) => [
-      row.rigId,
-      {
-        epoch: row.epoch,
-        sampledAt: row.sampledAt,
-        windowMs: row.windowMs,
-        hashesPerSecond: row.hashesPerSecond,
-        devices: parseDevices(row.devices),
-        details: parseDetails(row.details),
-        backend: row.backend,
-        threads: row.threads,
-        jobId: row.jobId,
-        state: row.state,
-        errorCode: row.errorCode,
-        errorMessage: row.errorMessage,
-        shares:
-          row.sharesSubmitted === null && row.sharesAccepted === null && row.sharesRejected === null
-            ? null
-            : {
-                submitted: row.sharesSubmitted ?? 0,
-                accepted: row.sharesAccepted ?? 0,
-                rejected: row.sharesRejected ?? 0,
-              },
-      } satisfies RigTelemetrySummary,
-    ]),
-  );
+  const telemetryByRig = new Map<string, RigTelemetryRow[]>();
+  for (const row of telemetry) {
+    const list = telemetryByRig.get(row.rigId) ?? [];
+    list.push(row);
+    telemetryByRig.set(row.rigId, list);
+  }
+  const at = Date.now();
   return rows.map((row) => ({
     ...row,
     mode: modes.get(row.id) ?? "pplns",
-    telemetry: telemetryByRig.get(row.id) ?? null,
+    telemetry: aggregateRigTelemetryRows(telemetryByRig.get(row.id) ?? [], at),
   }));
 }
 

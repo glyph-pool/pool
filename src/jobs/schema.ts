@@ -160,15 +160,19 @@ export const providerAssignments = pgTable(
 );
 
 /**
- * Latest miner-reported telemetry for one rig. The GPP/1 hashrate frame is
- * rate-limited and advisory; this row is a snapshot, not a time series.
+ * Latest miner-reported telemetry for one rig lane. The GPP/1 hashrate frame
+ * is rate-limited and advisory; this row is a snapshot, not a time series.
+ * A lane is the server-assigned GPU slot; one rig may report several.
  */
 export const rigTelemetry = pgTable(
   "rig_telemetry",
   {
     rigId: uuid("rig_id")
-      .primaryKey()
+      .notNull()
       .references(() => rigs.id, { onDelete: "cascade" }),
+    lane: integer("lane").notNull().default(0),
+    /** Session that produced the snapshot; null for pre-lane rows. */
+    sessionId: text("session_id"),
     epoch: integer("epoch").notNull(),
     sampledAt: timestamp("sampled_at", { withTimezone: true }).notNull(),
     windowMs: integer("window_ms").notNull(),
@@ -187,7 +191,12 @@ export const rigTelemetry = pgTable(
     errorMessage: text("error_message"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
   },
-  (table) => [index("rig_telemetry_epoch_idx").on(table.epoch)],
+  (table) => [
+    primaryKey({ columns: [table.rigId, table.lane] }),
+    index("rig_telemetry_epoch_idx").on(table.epoch),
+    // Lane liveness is read by age; this keeps the aggregate query indexed.
+    index("rig_telemetry_updated_at_idx").on(table.updatedAt),
+  ],
 );
 
 export type RigTelemetryRow = typeof rigTelemetry.$inferSelect;

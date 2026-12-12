@@ -4,6 +4,7 @@ import { uuidv7 } from "uuidv7";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { closeDatabase, db } from "../db/client.ts";
 import { user } from "../db/schema.ts";
+import { rigTelemetry } from "../jobs/schema.ts";
 import { accountModes, ledgerAuditEvents } from "../ledger/schema.ts";
 import { getMode } from "../ledger/service.ts";
 import {
@@ -1982,5 +1983,209 @@ describeWithBun("GPP/1 provider-final verdicts", () => {
       duplicate: false,
       credit: "123",
     });
+  });
+});
+
+describeWithBun("GPP/1 lane telemetry", () => {
+  async function waitForTelemetry(
+    rigId: string,
+    predicate: (rows: (typeof rigTelemetry.$inferSelect)[]) => boolean,
+    timeoutMs = 3_000,
+  ) {
+    const deadline = Date.now() + timeoutMs;
+    let rows: (typeof rigTelemetry.$inferSelect)[] = [];
+    while (Date.now() < deadline) {
+      rows = await db.select().from(rigTelemetry).where(eq(rigTelemetry.rigId, rigId));
+      if (predicate(rows)) return rows;
+      await Bun.sleep(20);
+    }
+    throw new Error(`telemetry did not reach the expected state; rows=${JSON.stringify(rows)}`);
+  }
+
+  function hashrate(tag: number, jobId?: string) {
+    return {
+      sampledAt: Date.now(),
+      windowMs: 1_000,
+      hashesPerSecond: "100.0",
+      devices: [{ id: `gpu-${tag}`, hashesPerSecond: "100.0" }],
+      ...(jobId === undefined ? {} : { jobId }),
+    };
+  }
+
+  it("writes one row per lane and never lets one lane overwrite another", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      telemetryFlushMs: 20,
+    });
+
+    const lane0 = await openReady(
+      harness.port,
+      identity.token,
+      ["gpp/hashrate-1"],
+      0,
+    );
+    const lane1 = await openReady(
+      harness.port,
+      identity.token,
+      ["gpp/hashrate-1"],
+      1,
+    );
+    lane0.client.send("hashrate", hashrate(0, "job-a"));
+    lane1.client.send("hashrate", hashrate(1, "job-b"));
+
+    const rows = await waitForTelemetry(identity.rigId, (current) => current.length === 2);
+    const byLane = new Map(rows.map((row) => [row.lane, row]));
+    expect(byLane.get(0)?.hashesPerSecond).toBe("100.0");
+    expect(byLane.get(0)?.jobId).toBe("job-a");
+    expect(byLane.get(1)?.hashesPerSecond).toBe("100.0");
+    expect(byLane.get(1)?.jobId).toBe("job-b");
+    expect(byLane.get(0)?.sessionId).toBe(
+      (lane0.welcome.payload as { sessionId: string }).sessionId,
+    );
+    expect(byLane.get(1)?.sessionId).toBe(
+      (lane1.welcome.payload as { sessionId: string }).sessionId,
+    );
+
+    await lane0.client.close();
+    await lane1.client.close();
+  });
+
+  it("keeps devices across a lane reconnect", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      telemetryFlushMs: 20,
+    });
+
+    const first = await openReady(harness.port, identity.token, ["gpp/hashrate-1"], 0);
+    first.client.send("hashrate", {
+      ...hashrate(0, "job-a"),
+      devices: [
+        { id: "gpu-0", hashesPerSecond: "100.0" },
+        { id: "gpu-1", hashesPerSecond: "50.0" },
+      ],
+    });
+    await waitForTelemetry(identity.rigId, (rows) => rows[0]?.devices.includes("gpu-1") === true);
+    await first.client.close();
+
+    const second = await openReady(harness.port, identity.token, ["gpp/hashrate-1"], 0);
+    second.client.send("hashrate", hashrate(0, "job-a"));
+    const rows = await waitForTelemetry(
+      identity.rigId,
+      (current) =>
+        current.length === 1 &&
+        current[0]?.sessionId ===
+          (second.welcome.payload as { sessionId: string }).sessionId &&
+        current[0].devices.includes("gpu-1"),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.lane).toBe(0);
+    await second.client.close();
+  });
+
+  it("coalesces frames across a job boundary without doubling the lane rate", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      telemetryFlushMs: 50,
+      sessionBudgets: { hashratePerSecond: 10 },
+    });
+    const { client } = await openReady(harness.port, identity.token, ["gpp/hashrate-1"], 0);
+
+    client.send("hashrate", hashrate(0, "job-a"));
+    client.send("hashrate", hashrate(0, "job-b"));
+
+    const rows = await waitForTelemetry(
+      identity.rigId,
+      (current) => current[0]?.jobId === "job-b",
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.hashesPerSecond).toBe("100.0");
+    await client.close();
+  });
+
+  it("stores fourteen lanes for one rig", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      telemetryFlushMs: 20,
+    });
+
+    const opened = [];
+    for (let lane = 0; lane < 14; lane += 1) {
+      const session = await openReady(harness.port, identity.token, ["gpp/hashrate-1"], lane);
+      session.client.send("hashrate", hashrate(lane, "job-a"));
+      opened.push(session);
+    }
+
+    const rows = await waitForTelemetry(identity.rigId, (current) => current.length === 14);
+    expect(rows.map((row) => row.lane).sort((left, right) => left - right)).toEqual(
+      Array.from({ length: 14 }, (_, index) => index),
+    );
+    const total = rows.reduce((sum, row) => sum + Number(row.hashesPerSecond), 0);
+    expect(total).toBe(1_400);
+
+    for (const session of opened) await session.client.close();
+  });
+});
+
+describeWithBun("GPP/1 old-job grace", () => {
+  it("accepts old-job shares through grace and reports stale after it lapses", async () => {
+    const identity = await createIdentity();
+    const oldJob = makeJob();
+    const newJob = makeJob();
+    const jobSource = new MutableJobSource(makeSnapshot(oldJob));
+    const harness = await startHarness({
+      jobSource,
+      scorer: new CountingScorer(),
+      refreshIntervalMs: 0,
+    });
+    const { client } = await openReady(harness.port, identity.token);
+
+    await db
+      .update(jobs)
+      .set({ supersededAt: new Date(), graceUntil: new Date(Date.now() + 10_000) })
+      .where(eq(jobs.id, oldJob.jobId));
+
+    jobSource.snapshot = makeSnapshot(newJob);
+    await harness.gateway.refreshSessions();
+    await client.nextType("job");
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: oldJob.jobId,
+      nonce: "1",
+      solution: solution(50),
+    });
+    expect((await client.nextType("verdict")).payload).toMatchObject({
+      status: "accepted",
+      final: false,
+    });
+
+    await db
+      .update(jobs)
+      .set({ graceUntil: new Date(Date.now() - 1_000) })
+      .where(eq(jobs.id, oldJob.jobId));
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId: oldJob.jobId,
+      nonce: "2",
+      solution: solution(51),
+    });
+    expect((await client.nextType("verdict")).payload).toMatchObject({
+      status: "stale",
+      final: true,
+      reasonCode: "JOB_STALE",
+    });
+
+    const row = await db.select().from(jobs).where(eq(jobs.id, oldJob.jobId));
+    expect(row[0]?.cancelledAt).not.toBeNull();
+    expect(row[0]?.cancelReason).toBe("replaced");
+    await client.close();
   });
 });

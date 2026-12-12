@@ -412,7 +412,25 @@ export async function readOperatorStatus(
           t.epoch, t.job_id, t.shares_accepted, t.shares_rejected, t.updated_at,
           r.last_seen_at, r.revoked_at
         from rigs r
-        left join rig_telemetry t on t.rig_id = r.id
+        left join (
+          select
+            rig_id,
+            max(epoch) as epoch,
+            (array_agg(state order by updated_at desc))[1] as state,
+            (array_agg(backend order by updated_at desc))[1] as backend,
+            max(threads) as threads,
+            sum(hashes_per_second::numeric)::text as hashes_per_second,
+            case
+              when count(distinct job_id) = 1 then max(job_id)
+              else 'multiple'
+            end as job_id,
+            sum(shares_accepted)::int as shares_accepted,
+            sum(shares_rejected)::int as shares_rejected,
+            max(updated_at) as updated_at
+          from rig_telemetry
+          where updated_at > now() - interval '10 seconds'
+          group by rig_id
+        ) t on t.rig_id = r.id
         order by r.last_seen_at desc nulls last, r.created_at desc
         limit 200
       `,

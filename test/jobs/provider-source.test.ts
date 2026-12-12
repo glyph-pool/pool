@@ -386,6 +386,45 @@ describe("ProviderJobSource", () => {
     expect(oldRow[0]?.cancelledAt).toBeNull();
   });
 
+  it("does not reuse a job whose parent ANN was nulled and cancels it after grace", async () => {
+    clock = 3_620_000;
+    const instance = await provider();
+    const userId = newUser();
+    const first = await source(instance).snapshotFor({ userId, rigId: "rig-null-ann" });
+    if (!first.job) throw new Error("expected first job");
+    rememberJob(first.job);
+
+    await db.update(jobs).set({ parentAnn: null }).where(eq(jobs.id, first.job.jobId));
+    clock += 10;
+
+    // A restart has no cache; a null-ANN row is never served or reused.
+    const second = await source(instance).snapshotFor({ userId, rigId: "rig-null-ann" });
+    expect(second.job).not.toBeNull();
+    expect(second.job?.jobId).not.toBe(first.job.jobId);
+    if (second.job) rememberJob(second.job);
+
+    const oldRow = await db.select().from(jobs).where(eq(jobs.id, first.job.jobId));
+    expect(oldRow[0]?.parentAnn).toBeNull();
+    expect(oldRow[0]?.cancelledAt).toBeNull();
+    expect(oldRow[0]?.supersededAt).not.toBeNull();
+    const graceUntil = oldRow[0]?.graceUntil;
+    expect(graceUntil).not.toBeNull();
+
+    const during = await miningStore.getJob(
+      userId,
+      first.job.jobId,
+      (graceUntil?.getTime() ?? 0) - 1,
+    );
+    expect(during?.cancelledAt).toBeNull();
+    const after = await miningStore.getJob(
+      userId,
+      first.job.jobId,
+      (graceUntil?.getTime() ?? 0) + 1,
+    );
+    expect(after?.cancelledAt).not.toBeNull();
+    expect(after?.cancelReason).toBe("replaced");
+  });
+
   it("issues a fresh job when a lease is taken over by another rig", async () => {
     clock = 3_800_000;
     const instance = await provider();
@@ -408,7 +447,14 @@ describe("ProviderJobSource", () => {
     const stored = await miningStore.getJob(secondUser, second.job.jobId);
     expect(stored?.userId).toBe(secondUser);
     const oldRow = await db.select().from(jobs).where(eq(jobs.id, first.job.jobId));
-    expect(oldRow[0]?.cancelledAt).not.toBeNull();
+    // A takeover is a replacement: the old job keeps its grace window instead
+    // of being cancelled the instant the successor exists.
+    expect(oldRow[0]?.cancelledAt).toBeNull();
+    expect(oldRow[0]?.supersededAt).not.toBeNull();
+    expect(oldRow[0]?.graceUntil).not.toBeNull();
+    expect(oldRow[0]?.graceUntil?.getTime()).toBeLessThanOrEqual(
+      oldRow[0]?.deadlineAt.getTime() ?? 0,
+    );
   });
 
   it("expires jobs from a previous epoch and never serves the old snapshot", async () => {
