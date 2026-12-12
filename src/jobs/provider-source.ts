@@ -25,6 +25,7 @@ import {
   JobSourceUnavailableError,
   type MiningDifficulty,
   type MiningJob,
+  type MiningWalk,
   type RigIdentity,
 } from "../mining/types.ts";
 import { metrics } from "../observability/metrics.ts";
@@ -240,6 +241,34 @@ function phaseOf(context: AntContext): "open" | "mining" {
 
 function isSafeNonNegative(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Reference-engine score bands. A parent near the threshold needs deeper
+ * walks; an easy parent is better served by cheap single-step tries.
+ */
+export function walkForParentScore(score: number): MiningWalk {
+  const arms: MiningWalk["arms"] =
+    score > 4200
+      ? [
+          [10, 36, 50],
+          [10, 0, 35],
+          [1, 0, 8],
+          [1, 1, 7],
+        ]
+      : score > 4000
+        ? [
+            [10, 0, 50],
+            [1, 0, 43],
+            [1, 1, 7],
+          ]
+        : [
+            [1, 0, 95],
+            [1, 1, 5],
+          ];
+  const words = crypto.getRandomValues(new Uint32Array(2));
+  const salt = (BigInt(words[0] ?? 0) << 32n) | BigInt(words[1] ?? 0);
+  return { arms, salt };
 }
 
 /** A tree node is only usable when every field the policy reads is well formed. */
@@ -1238,6 +1267,7 @@ export class ProviderJobSource implements JobSource {
         max: BigInt(state.context.nonceRules.kMax),
       },
       algorithm: { id: "bpp9000", version: this.#algorithmVersion },
+      walk: walkForParentScore(Number(parent.score)),
     };
     assertServableJob(job);
 

@@ -101,6 +101,12 @@ const envSchema = z.object({
   JOB_TTL_MS: positiveInteger(600_000),
   /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
   MINING_UNCOMMITTED_TIMEOUT_MS: nonNegativeInteger(3_600_000),
+  /** Opt-in pool-side descent worker; off unless explicitly enabled. */
+  GLYPH_DESCENT_ENABLED: booleanFlag,
+  GLYPH_DESCENT_INTERVAL_MS: positiveInteger(10_000),
+  /** Optional comma-separated provider identities for the worker to rotate. */
+  GLYPH_DESCENT_IDENTITIES: commaSeparated,
+  GLYPH_DESCENT_MAX_DESIGNS: positiveInteger(3),
   ADMIN_USER_IDS: adminUserIds,
 });
 

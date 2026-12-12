@@ -1,6 +1,11 @@
 import type { Env } from "../config.ts";
 import { env } from "../config.ts";
-import type { Db } from "../db/client.ts";
+import { type Db, db } from "../db/client.ts";
+import {
+  type DescentWorkerHandle,
+  resolveDescentRuntimeConfig,
+  startDescentWorker,
+} from "../descent/runtime.ts";
 import {
   type AssignmentLeaseStore,
   createProviderRuntime,
@@ -335,6 +340,27 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     },
   });
 
+  const descentConfig = resolveDescentRuntimeConfig(sourceEnv);
+  let descent: DescentWorkerHandle | null = null;
+  const startDescent = (): void => {
+    if (!descentConfig.enabled || descent !== null) return;
+    descent = startDescentWorker({
+      client: provider.client,
+      scorer: new ScorerHttpClient({ baseUrl: scorerUrl, timeoutMs: config.scorerTimeoutMs }),
+      database: dependencies.database ?? db,
+      intervalMs: descentConfig.intervalMs,
+      ...(descentConfig.identities === null ? {} : { identities: descentConfig.identities }),
+      maxDesigns: descentConfig.maxDesigns,
+      clock,
+      log,
+    });
+    log("descent_worker_started", { intervalMs: descentConfig.intervalMs });
+  };
+  const stopDescent = (): void => {
+    descent?.stop();
+    descent = null;
+  };
+
   const queue = shareQueue as ShareQueue;
   const shareScorer = createHttpShareScorer({
     baseUrl: scorerUrl,
@@ -382,6 +408,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       startRetention();
       shareQueueWorker?.start();
       provider.start();
+      startDescent();
       // Establish the public scorer state at boot instead of waiting for the
       // first job-issue probe; jobs still re-check the cached readiness gate.
       void scorerReady();
@@ -398,6 +425,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     stop: () => {
       stopped = true;
       stopRetention();
+      stopDescent();
       shareQueueWorker?.stop();
       const feed = provider.events?.status();
       provider.stop();

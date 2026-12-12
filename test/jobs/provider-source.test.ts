@@ -20,7 +20,7 @@ import { assertServableJob, miningJobToPayload } from "../../src/mining/job.ts";
 import { jobs, taskArtifacts } from "../../src/mining/schema.ts";
 import { miningStore, PostgresMiningStore } from "../../src/mining/store.ts";
 import { JobSourceUnavailableError } from "../../src/mining/types.ts";
-import { ANN_BYTES } from "../../src/protocol/constants.ts";
+import { ANN_BYTES, MAX_UINT64 } from "../../src/protocol/constants.ts";
 import { jobPayloadSchema } from "../../src/protocol/messages.ts";
 import {
   type AntRootAnn,
@@ -550,6 +550,74 @@ describe("ProviderJobSource", () => {
 
     const stored = await miningStore.getJob(userId, job.jobId);
     expect(stored?.job.parent).toMatchObject({ tick: node.selfTick, shift: 5 });
+  });
+
+  it("sends the high-band walk to a parent above 4200", async () => {
+    clock = 8_050_000;
+    const instance = await provider();
+    const userId = newUser();
+    const node: AntTreeNode = {
+      selfTick: 93_225_905,
+      selfIndex: 1,
+      parentTick: 93_225_800,
+      parentIndex: 1,
+      score: 4_300,
+      shift: 3,
+      childCount: 0,
+      anchorTick: 93_225_895,
+      depth: 2,
+      nonce: "01".repeat(32),
+    };
+    addTreeParent(instance, node, new Uint8Array(ANN_BYTES).fill(0x22));
+
+    const result = await source(instance).snapshotFor({ userId, rigId: "rig-walk-high" });
+    const job = result.job;
+    expect(job).not.toBeNull();
+    if (!job) return;
+    rememberJob(job);
+
+    expect(job.parent.score).toBe(4_300n);
+    expect(job.walk?.arms).toEqual([
+      [10, 36, 50],
+      [10, 0, 35],
+      [1, 0, 8],
+      [1, 1, 7],
+    ]);
+    expect(job.walk?.salt).toBeGreaterThanOrEqual(0n);
+    expect(job.walk?.salt).toBeLessThanOrEqual(MAX_UINT64);
+    expect(miningJobToPayload(job).walk?.arms).toEqual(job.walk?.arms);
+  });
+
+  it("sends the L=1 walk to a parent at or below 4000", async () => {
+    clock = 8_060_000;
+    const instance = await provider();
+    const userId = newUser();
+    const node: AntTreeNode = {
+      selfTick: 93_225_906,
+      selfIndex: 1,
+      parentTick: 93_225_800,
+      parentIndex: 1,
+      score: 3_900,
+      shift: 3,
+      childCount: 0,
+      anchorTick: 93_225_896,
+      depth: 2,
+      nonce: "02".repeat(32),
+    };
+    addTreeParent(instance, node, new Uint8Array(ANN_BYTES).fill(0x33));
+
+    const result = await source(instance).snapshotFor({ userId, rigId: "rig-walk-low" });
+    const job = result.job;
+    expect(job).not.toBeNull();
+    if (!job) return;
+    rememberJob(job);
+
+    expect(job.parent.score).toBe(3_900n);
+    expect(job.walk?.arms).toEqual([
+      [1, 0, 95],
+      [1, 1, 5],
+    ]);
+    expect(miningJobToPayload(job).walk?.arms).toEqual(job.walk?.arms);
   });
 
   it("prefers the record tip even at the shift ceiling", async () => {
