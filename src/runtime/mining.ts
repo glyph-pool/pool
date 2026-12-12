@@ -360,6 +360,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   });
   const gateway = createMiningGateway({
     jobSource: provider.jobSource,
+    maxShareQueueDepth: Number(process.env.SHARE_QUEUE_MAX_DEPTH ?? "2000"),
     shareQueue: queue,
     store,
     allowedOrigins: config.allowedOrigins,

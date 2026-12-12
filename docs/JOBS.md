@@ -1,3 +1,5 @@
+> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+
 # Provider job manager
 
 Status: implemented in `src/jobs`. Depends on the provider client, the GPP/1

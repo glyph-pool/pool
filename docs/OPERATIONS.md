@@ -1,3 +1,5 @@
+> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+
 # Operations
 
 Status: implemented as a single Bun/Hono service. The production target is the origin VPS; no

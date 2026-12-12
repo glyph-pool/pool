@@ -132,6 +132,8 @@ export interface MiningGatewayOptions {
   allowedOrigins?: string[];
   maxInflightShares?: number;
   shareDeadlineGraceMs?: number;
+  /** Hard cap on ready+processing share tasks before admission returns backpressure. */
+  maxShareQueueDepth?: number;
   /** Pre-upgrade shared admission control; defaults to Redis or a local window. */
   admission?: HandshakeAdmission;
   /** Per-session message budgets; defaults follow protocol/06-security.md §8. */
@@ -454,6 +456,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   const store = options.store ?? miningStore;
   const shareQueue =
     options.shareQueue === undefined ? configuredShareQueue(env.REDIS_URL) : options.shareQueue;
+  const maxShareQueueDepth = options.maxShareQueueDepth ?? 2_000;
   const authenticate = options.authenticate ?? resolveGatewayIdentity;
   const recordAccountingMode = options.recordAccountingMode ?? recordRigAccountingMode;
   const resumeTokens = options.resumeTokens ?? new ResumeTokenStore(options.now);
@@ -1500,6 +1503,17 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
           reasonCode: "PARENT_NOT_BEATEN",
           score: claimed.toString(),
           shift: payload.shift,
+        });
+        return;
+      }
+    }
+
+    if (shareQueue !== null) {
+      const depth = await shareQueue.depth();
+      if (depth.ready + depth.processing >= maxShareQueueDepth) {
+        sendError(state, "BACKPRESSURE", "share queue is saturated; retry later", {
+          ref: envelope.id,
+          retryAfterMs: 2_000,
         });
         return;
       }

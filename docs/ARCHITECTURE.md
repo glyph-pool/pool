@@ -1,3 +1,5 @@
+> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+
 # Pool architecture
 
 Status: implemented as one Bun/Hono process through the GPP/1 gateway, provider job projection,
