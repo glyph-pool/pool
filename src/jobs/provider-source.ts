@@ -328,6 +328,7 @@ export class ProviderJobSource implements JobSource {
   readonly #parentAnn = new Map<string, Uint8Array>();
   readonly #lastJobAt = new Map<string, number>();
   readonly #treeScans = new Map<string, TreeScanState>();
+  readonly #treeKnown = new Set<string>();
   readonly #artifacts = new Map<string, StoredGlyphTaskArtifact>();
   readonly #jobCache = new Map<string, { job: MiningJob; userId: string }>();
   readonly #epochFingerprints = new Map<number, EpochFingerprint>();
@@ -423,7 +424,7 @@ export class ProviderJobSource implements JobSource {
     // forever. Try a bounded set of identities and release the ones that
     // cannot produce work, so the next refresh can use a different tree.
     const excluded = new Set<string>();
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
       const seed = await this.#leaseIdentity(state, identity, lane, now, excluded);
       if (!seed) return empty;
       const job = await this.#jobFor(
@@ -447,7 +448,7 @@ export class ProviderJobSource implements JobSource {
         };
       }
       excluded.add(seed.identity);
-      await this.#leaseStore.release(seed.identity, state.context.epoch, identity.rigId);
+      await this.#leaseStore.release(seed.identity, state.context.epoch, identity.rigId, lane);
     }
     return empty;
   }
@@ -762,6 +763,7 @@ export class ProviderJobSource implements JobSource {
 
   async #refreshIdentityUsage(epoch: number): Promise<void> {
     if (this.#usageEpoch === epoch) return;
+    if (this.#usageEpoch !== null) this.#treeKnown.clear();
     const rows = await this.#database
       .select({
         identity: providerJobIdentities.identity,
@@ -923,6 +925,18 @@ export class ProviderJobSource implements JobSource {
         ...ordered.filter((seed) => this.#pinnedIdentities.has(seed.identity)),
         ...ordered.filter((seed) => !this.#pinnedIdentities.has(seed.identity)),
       ];
+    }
+    if (this.#treeKnown.size > 0) {
+      const pinned = ordered.filter((seed) => this.#pinnedIdentities.has(seed.identity));
+      const known = ordered.filter(
+        (seed) =>
+          !this.#pinnedIdentities.has(seed.identity) && this.#treeKnown.has(seed.identity),
+      );
+      const rest = ordered.filter(
+        (seed) =>
+          !this.#pinnedIdentities.has(seed.identity) && !this.#treeKnown.has(seed.identity),
+      );
+      ordered = [...pinned, ...known, ...rest];
     }
     for (const seed of ordered) {
       const acquired = await trySeed(seed);
@@ -1424,10 +1438,16 @@ export class ProviderJobSource implements JobSource {
     const nodes = await this.#treeNodes(state, seed, anchorTick);
     if (nodes === null) return null;
     if (nodes.length === 0) {
-      // Only operator-pinned identities may bootstrap from the virtual root.
-      // Other identities descend their existing trees so the shared epoch
-      // budget is not spent repeatedly re-rooting unrelated identities.
-      if (!this.#pinnedIdentities.has(seed.identity)) return null;
+      // A fresh identity needs exactly one virtual-root job to create its first
+      // tree node. After that first attempt it must descend; re-rooting the same
+      // identity every refresh burns the shared epoch budget and never advances
+      // the tree. Operator pins are exempt so a pinned identity can be retried.
+      if (
+        !this.#pinnedIdentities.has(seed.identity) &&
+        (this.#identityUsage.get(seed.identity) ?? 0) > 0
+      ) {
+        return null;
+      }
       return {
         tick: ROOT_SENTINEL.tick,
         index: ROOT_SENTINEL.index,
@@ -1451,7 +1471,7 @@ export class ProviderJobSource implements JobSource {
     for (const node of nodes) {
       if (node.selfTick < initialTick || node.selfTick > anchorTick) continue;
       if (node.shift > shiftLimit || node.shift > MAX_SHIFT) continue;
-      if (easy && BigInt(node.score) > BigInt(state.context.threshold)) continue;
+      if (easy && node.shift === 0 && BigInt(node.score) > BigInt(state.context.threshold)) continue;
       if (node.depth < 1 || node.depth >= this.#maxDepth) continue;
       if (node.anchorTick > anchorTick || node.anchorTick > node.selfTick) continue;
       const effectiveChildren = Math.max(
@@ -1566,6 +1586,7 @@ export class ProviderJobSource implements JobSource {
 
     scan.atEnd = reachedEnd;
     if (!reachedEnd) scan.cursor = cursor;
+    if (scan.nodes.size > 0) this.#treeKnown.add(seed.identity);
     this.#pruneTreeNodes(scan);
     if (!scan.atEnd) return null;
     // A non-empty tree with no usable node must fail closed, never fall back
@@ -1589,7 +1610,7 @@ export class ProviderJobSource implements JobSource {
         if (left.selfTick !== right.selfTick) return right.selfTick - left.selfTick;
         return right.selfIndex - left.selfIndex;
       });
-      for (const node of list.slice(0, 8)) {
+      for (const node of list) {
         scan.nodes.set(`${node.selfTick}:${node.selfIndex}`, node);
       }
     }
@@ -1626,10 +1647,10 @@ export class ProviderJobSource implements JobSource {
     let ann: AntParentAnn;
     try {
       ann = await this.#client.parentAnn(node.selfTick, node.selfIndex);
-    } catch (error) {
-      throw new JobSourceUnavailableError(
-        `provider parent ANN is unavailable: ${error instanceof Error ? error.message : String(error)}`,
-      );
+    } catch {
+      // A single flaky ANN must not fail every lane's snapshot; skip this
+      // candidate and let the next one be tried.
+      return null;
     }
     if (ann.status !== "ok") return null;
     if (

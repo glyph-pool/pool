@@ -20,7 +20,7 @@ export interface AssignmentLeaseStore {
    */
   acquire(request: LeaseRequest): Promise<boolean>;
   /** Drop a rig's lease early; expiry handles the normal disconnect path. */
-  release(identity: string, epoch: number, rigId: string): Promise<void>;
+  release(identity: string, epoch: number, rigId: string, lane?: number): Promise<void>;
 }
 
 /**
@@ -72,16 +72,14 @@ export class PostgresAssignmentLeaseStore implements AssignmentLeaseStore {
     return rows.length > 0;
   }
 
-  async release(identity: string, epoch: number, rigId: string): Promise<void> {
-    await this.database
-      .delete(providerIdentityLeases)
-      .where(
-        and(
-          eq(providerIdentityLeases.identity, identity),
-          eq(providerIdentityLeases.epoch, epoch),
-          eq(providerIdentityLeases.rigId, rigId),
-        ),
-      );
+  async release(identity: string, epoch: number, rigId: string, lane?: number): Promise<void> {
+    const predicates = [
+      eq(providerIdentityLeases.identity, identity),
+      eq(providerIdentityLeases.epoch, epoch),
+      eq(providerIdentityLeases.rigId, rigId),
+    ];
+    if (lane !== undefined) predicates.push(eq(providerIdentityLeases.lane, lane));
+    await this.database.delete(providerIdentityLeases).where(and(...predicates));
   }
 }
 
@@ -107,10 +105,13 @@ export class InMemoryAssignmentLeaseStore implements AssignmentLeaseStore {
     return true;
   }
 
-  async release(identity: string, epoch: number, rigId: string): Promise<void> {
+  async release(identity: string, epoch: number, rigId: string, lane?: number): Promise<void> {
     const key = `${epoch}:${identity}`;
     const existing = this.#leases.get(key);
-    if (existing?.rigId === rigId) {
+    if (
+      existing?.rigId === rigId &&
+      (lane === undefined || existing.lane === lane)
+    ) {
       this.#leases.delete(key);
     }
   }

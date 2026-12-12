@@ -309,13 +309,16 @@ export function parseScoreResult(body: Uint8Array, expected: ScoreRequest): Scor
     rankingKey: rankingKey.value as number,
   };
   if (hasParentError) {
-    const parentError = readUint(decoded, "parent_error", 8_760);
+    const parentError = readUint(decoded, "parent_error", 0xffffffff);
     const parentShift = readUint(decoded, "parent_shift", 168);
     if (!parentError.ok || !parentShift.ok) {
       throw new ScorerProtocolError("scored result parent rating is out of range");
     }
-    result.parentError = parentError.value as number;
-    result.parentShift = parentShift.value as number;
+    // 0xFFFFFFFF is core's "parent unrated" sentinel, not a protocol failure.
+    if ((parentError.value as number) !== 0xffffffff) {
+      result.parentError = parentError.value as number;
+      result.parentShift = parentShift.value as number;
+    }
   }
   return result;
 }

@@ -433,7 +433,10 @@ describe("ProviderJobSource", () => {
     instance.state.assignments.seeds = [structuredClone(onlySeed)];
     const firstUser = newUser();
     const secondUser = newUser();
-    const jobSource = source(instance, { leaseTtlMs: 50 });
+    const jobSource = source(instance, {
+      leaseTtlMs: 50,
+      pinnedIdentities: [onlySeed.identity],
+    });
     const first = await jobSource.snapshotFor({ userId: firstUser, rigId: "rig-takeover-a" });
     if (!first.job) throw new Error("expected first job");
     rememberJob(first.job);

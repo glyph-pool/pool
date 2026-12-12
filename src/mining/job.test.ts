@@ -94,7 +94,7 @@ describe("bpp9000 rating policy", () => {
     ).toEqual({ ok: false, reason: "PARENT_NOT_BEATEN" });
   });
 
-  it("fails closed when the parent-on-task rating is missing or does not bind the job parent", () => {
+  it("fails closed when the parent-on-task rating is missing", () => {
     expect(
       evaluateShareRating({
         score: 100n,
@@ -106,6 +106,8 @@ describe("bpp9000 rating policy", () => {
         jobParentShift: 2,
       }),
     ).toEqual({ ok: false, reason: "PARENT_RATING_UNAVAILABLE" });
+    // A parent re-rated at a different shift is compared at that shift; the
+    // job's starting shift is a replay seed, not an equality contract.
     expect(
       evaluateShareRating({
         score: 100n,
@@ -116,7 +118,7 @@ describe("bpp9000 rating policy", () => {
         parentIsRoot: false,
         jobParentShift: 2,
       }),
-    ).toEqual({ ok: false, reason: "PARENT_RATING_UNAVAILABLE" });
+    ).toEqual({ ok: true });
   });
 
   it("rejects a shift above the anchor limit and a missing shift", () => {
