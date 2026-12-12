@@ -19,6 +19,15 @@ export interface OperatorProcess {
   memory: { rss: number; heapUsed: number; heapTotal: number; external: number };
 }
 
+export interface OperatorLaneRow {
+  lane: number;
+  identity: string | null;
+  jobId: string | null;
+  state: string | null;
+  hashesPerSecond: string | null;
+  updatedAt: string | null;
+}
+
 export interface OperatorTelemetryRow {
   rigId: string;
   rigName: string;
@@ -33,6 +42,8 @@ export interface OperatorTelemetryRow {
   updatedAt: string | null;
   lastSeenAt: string | null;
   revokedAt: string | null;
+  /** Live lanes for this rig, sorted by lane. */
+  lanes: OperatorLaneRow[];
 }
 
 /** One verdict as the operator needs to read it: no solution bytes or credentials. */
@@ -162,6 +173,18 @@ async function tableCount(table: string): Promise<number | null> {
 interface RigNameRow {
   rig_id: string;
   name: string;
+}
+
+interface LaneRow {
+  rig_id: string;
+  lane: number;
+  state: string | null;
+  hashes_per_second: string | null;
+  job_id: string | null;
+  updated_at: Date;
+  lease_identity: string | null;
+  job_identity: string | null;
+  mapped_job_id: string | null;
 }
 
 interface ShareStatusCountRow {
@@ -372,17 +395,25 @@ function buildShareDiagnostics(input: {
 export async function readOperatorStatus(
   requestedEpoch: number | null = null,
 ): Promise<OperatorStatus> {
-  const [readiness, rigRows, telemetryRows, jobRows, shareRows, assignmentRows, leaseRows] =
-    await Promise.all([
-      checkReadiness(),
-      sql<
-        {
-          total: number;
-          active: number;
-          revoked: number;
-          seen_last_5m: number;
-        }[]
-      >`
+  const [
+    readiness,
+    rigRows,
+    telemetryRows,
+    laneRows,
+    jobRows,
+    shareRows,
+    assignmentRows,
+    leaseRows,
+  ] = await Promise.all([
+    checkReadiness(),
+    sql<
+      {
+        total: number;
+        active: number;
+        revoked: number;
+        seen_last_5m: number;
+      }[]
+    >`
         select
           count(*)::int as total,
           count(*) filter (where revoked_at is null)::int as active,
@@ -390,23 +421,23 @@ export async function readOperatorStatus(
           count(*) filter (where last_seen_at > now() - interval '5 minutes')::int as seen_last_5m
         from rigs
       `,
-      sql<
-        {
-          rig_id: string;
-          name: string;
-          state: string | null;
-          backend: string | null;
-          threads: number | null;
-          hashes_per_second: string | null;
-          epoch: number | null;
-          job_id: string | null;
-          shares_accepted: number | null;
-          shares_rejected: number | null;
-          updated_at: Date | null;
-          last_seen_at: Date | null;
-          revoked_at: Date | null;
-        }[]
-      >`
+    sql<
+      {
+        rig_id: string;
+        name: string;
+        state: string | null;
+        backend: string | null;
+        threads: number | null;
+        hashes_per_second: string | null;
+        epoch: number | null;
+        job_id: string | null;
+        shares_accepted: number | null;
+        shares_rejected: number | null;
+        updated_at: Date | null;
+        last_seen_at: Date | null;
+        revoked_at: Date | null;
+      }[]
+    >`
         select
           r.id as rig_id, r.name, t.state, t.backend, t.threads, t.hashes_per_second,
           t.epoch, t.job_id, t.shares_accepted, t.shares_rejected, t.updated_at,
@@ -421,7 +452,7 @@ export async function readOperatorStatus(
             max(threads) as threads,
             sum(hashes_per_second::numeric)::text as hashes_per_second,
             case
-              when count(distinct job_id) = 1 then max(job_id)
+              when count(distinct coalesce(job_id, '')) = 1 then max(job_id)
               else 'multiple'
             end as job_id,
             sum(shares_accepted)::int as shares_accepted,
@@ -434,23 +465,59 @@ export async function readOperatorStatus(
         order by r.last_seen_at desc nulls last, r.created_at desc
         limit 200
       `,
-      sql<{ epoch: number | null; open: number; cancelled: number }[]>`
+    sql<LaneRow[]>`
+        select
+          t.rig_id::text as rig_id,
+          t.lane,
+          t.state,
+          t.hashes_per_second,
+          t.job_id,
+          t.updated_at,
+          l.identity as lease_identity,
+          pji.identity as job_identity,
+          pji.job_id as mapped_job_id
+        from rig_telemetry t
+        left join provider_identity_leases l
+          on l.rig_id = t.rig_id::text
+         and l.lane = t.lane
+         and l.epoch = t.epoch
+         and l.expires_at > now()
+        left join (
+          select distinct on (p.rig_id, p.lane, p.epoch)
+            p.rig_id, p.lane, p.epoch, p.identity, p.job_id
+          from provider_job_identities p
+          join rig_telemetry live
+            on live.rig_id::text = p.rig_id
+           and live.lane = p.lane
+           and live.epoch = p.epoch
+          where live.updated_at > now() - interval '10 seconds'
+          order by p.rig_id, p.lane, p.epoch,
+            (live.job_id is not null and p.job_id = live.job_id) desc,
+            p.created_at desc
+        ) pji
+          on pji.rig_id = t.rig_id::text
+         and pji.lane = t.lane
+         and pji.epoch = t.epoch
+        where t.updated_at > now() - interval '10 seconds'
+        order by t.rig_id, t.lane
+      `,
+    sql<{ epoch: number | null; open: number; cancelled: number }[]>`
         select
           max(epoch)::int as epoch,
           count(*) filter (where cancelled_at is null)::int as open,
           count(*) filter (where cancelled_at is not null)::int as cancelled
         from jobs
       `,
-      sql<
-        {
-          total: number;
-          pending: number;
-          accepted: number;
-          rejected: number;
-          stale: number;
-          blocked: number;
-        }[]
-      >`
+    sql<
+      {
+        total: number;
+        pending: number;
+        accepted: number;
+        rejected: number;
+        stale: number;
+        blocked: number;
+      }[]
+    >`
         select
           count(*)::int as total,
           count(*) filter (where status in ('pending','received','submitting'))::int as pending,
@@ -460,23 +527,36 @@ export async function readOperatorStatus(
           count(*) filter (where status = 'blocked')::int as blocked
         from shares
       `,
-      sql<{ assignments: number; live: number; qualified: number }[]>`
+    sql<{ assignments: number; live: number; qualified: number }[]>`
         select
           count(*)::int as assignments,
           count(*) filter (where live = true)::int as live,
           count(*) filter (where live = true and qualified = true and should_mine_for = true)::int as qualified
         from provider_assignments
       `,
-      sql<{ leases: number; active: number }[]>`
+    sql<{ leases: number; active: number }[]>`
         select
           count(*)::int as leases,
           count(*) filter (where expires_at > now())::int as active
         from provider_identity_leases
       `,
-    ]);
+  ]);
 
   const job = jobRows[0];
   const diagnosticEpoch = requestedEpoch ?? job?.epoch ?? null;
+  const lanesByRig = new Map<string, OperatorLaneRow[]>();
+  for (const row of laneRows) {
+    const lanes = lanesByRig.get(row.rig_id) ?? [];
+    lanes.push({
+      lane: row.lane,
+      identity: row.lease_identity ?? row.job_identity ?? null,
+      jobId: row.job_id ?? row.mapped_job_id ?? null,
+      state: row.state,
+      hashesPerSecond: row.hashes_per_second,
+      updatedAt: iso(row.updated_at),
+    });
+    lanesByRig.set(row.rig_id, lanes);
+  }
 
   // Every per-rig read is scoped to one epoch and bounded (latest job per rig,
   // five newest verdicts per rig), so `/v1/admin/status` stays an operator
@@ -621,6 +701,7 @@ export async function readOperatorStatus(
       updatedAt: iso(row.updated_at),
       lastSeenAt: iso(row.last_seen_at),
       revokedAt: iso(row.revoked_at),
+      lanes: lanesByRig.get(row.rig_id) ?? [],
     })),
     jobs: {
       currentEpoch: job?.epoch ?? null,

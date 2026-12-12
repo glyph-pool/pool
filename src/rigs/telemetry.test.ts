@@ -53,6 +53,46 @@ describe("aggregateRigTelemetryRows", () => {
     expect(aggregate?.jobId).toBe("job-a");
   });
 
+  it("exposes one row per live lane with its identity and job", () => {
+    const identities = new Map([
+      ["0:243", "IDENTITY-ZERO"],
+      ["1:243", "IDENTITY-ONE"],
+    ]);
+    const aggregate = aggregateRigTelemetryRows(
+      [
+        lane({ lane: 0, hashesPerSecond: "10.5", jobId: "job-a" }),
+        lane({
+          lane: 1,
+          hashesPerSecond: "20.5",
+          jobId: "job-b",
+          state: "idle",
+          devices: "[]",
+        }),
+      ],
+      NOW,
+      identities,
+    );
+
+    expect(aggregate?.lanes).toEqual([
+      {
+        lane: 0,
+        identity: "IDENTITY-ZERO",
+        jobId: "job-a",
+        state: "running",
+        hashesPerSecond: "10.5",
+        updatedAt: new Date(NOW - 1_000),
+      },
+      {
+        lane: 1,
+        identity: "IDENTITY-ONE",
+        jobId: "job-b",
+        state: "idle",
+        hashesPerSecond: "20.5",
+        updatedAt: new Date(NOW - 1_000),
+      },
+    ]);
+  });
+
   it("counts a fourteen-lane rig and unions its devices", () => {
     const rows = Array.from({ length: 14 }, (_, index) =>
       lane({

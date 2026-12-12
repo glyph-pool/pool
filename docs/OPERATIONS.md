@@ -152,6 +152,7 @@ Target metric groups:
 | --- | --- |
 | HTTP | `glyph_pool_http_requests_total`, `glyph_pool_http_request_duration_seconds` |
 | WS | `glyph_pool_ws_sessions`, `glyph_pool_ws_shares_received`, `glyph_pool_ws_pending_shares`, `glyph_pool_ws_backpressure_events` |
+| Share queue | `glyph_pool_share_queue_depth{state}`, `glyph_pool_share_queue_tasks{state}`, `glyph_pool_share_queue_errors` |
 | Provider | `glyph_pool_provider_request_duration_seconds`, `glyph_pool_provider_requests_total`, `glyph_pool_provider_errors_total`, `glyph_pool_provider_assignment_age_seconds`, `glyph_pool_provider_sse_events_total`, `glyph_pool_provider_sse_errors_total`, `glyph_pool_provider_sse_reconnects_total` |
 | Scorer | `glyph_pool_scorer_requests_total`, `glyph_pool_scorer_duration_seconds`, `glyph_pool_scorer_failures_total` |
 | Ledger | `glyph_pool_ledger_transactions`, `glyph_pool_ledger_imbalance` (must be 0), `glyph_pool_ledger_duplicate_idempotency_keys` (must be 0) |

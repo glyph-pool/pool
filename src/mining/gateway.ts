@@ -38,7 +38,6 @@ import type {
   MinerDetailsPayload,
   PayloadByType,
   PongPayload,
-  SharePayload,
   VerdictPayload,
 } from "../protocol/messages.ts";
 import { authenticateRigToken, type RigIdentity } from "../rigs/index.ts";
@@ -48,20 +47,15 @@ import {
   type HandshakeAdmission,
 } from "./admission.ts";
 import { bytesToHex, sha256, sha256Hex } from "./hash.ts";
-import {
-  assertServableJob,
-  evaluateShareRating,
-  isRootParent,
-  MAX_SHIFT,
-  miningJobToPayload,
-} from "./job.ts";
+import { assertServableJob, MAX_SHIFT, miningJobToPayload } from "./job.ts";
 import { type ResumeClientBinding, ResumeTokenStore } from "./resume.ts";
 import { resolveBannedRigOwner } from "./rig-access.ts";
+import { configuredShareQueue, type ShareQueue, type ShareQueueTask } from "./share-queue.ts";
+import type { ShareVerdictSink } from "./share-worker.ts";
 import {
   type FinalVerdictRecord,
   type MiningStore,
   miningStore,
-  type RecordShareVerdict,
   type StoredShare,
   type StoredVerdict,
   type VerdictCursor,
@@ -72,10 +66,6 @@ import {
   type JobSnapshot,
   type JobSource,
   type MiningDifficulty,
-  ScorerUnavailableError,
-  ShareInvalidError,
-  type ShareScorer,
-  UnavailableShareScorer,
 } from "./types.ts";
 
 export interface HeartbeatConfig {
@@ -85,10 +75,6 @@ export interface HeartbeatConfig {
 
 /** Per-session message budgets from spec/06-security.md §8. */
 export interface SessionBudgetOptions {
-  /** Shares admitted per 60 s before RATE_LIMITED. */
-  sharePerMinute?: number;
-  /** Over-limit share messages tolerated in the window before close 4005. */
-  shareAbuseStrikes?: number;
   /** Hashrate telemetry messages admitted per second. */
   hashratePerSecond?: number;
   /** Application pings admitted per second. Only admitted pings get a pong. */
@@ -130,7 +116,11 @@ async function recordRigAccountingMode(input: AccountingModeUpdate): Promise<voi
 
 export interface MiningGatewayOptions {
   jobSource: JobSource;
-  scorer?: ShareScorer;
+  /**
+   * Durable verification queue. `undefined` uses `REDIS_URL`; `null` forces
+   * fail-closed enqueue (used by the explicitly degraded runtime).
+   */
+  shareQueue?: ShareQueue | null;
   store?: MiningStore;
   authenticate?: (token: string) => Promise<GatewayRigIdentity | null>;
   /** Overrides durable mode recording; defaults to the ledger service. */
@@ -195,13 +185,10 @@ interface SessionState {
   pendingShares: Set<string>;
   /** First attempt per in-flight `shareId`; retransmissions coalesce on it. */
   inflightShares: Map<string, Promise<void>>;
-  /** Fixed-window counters for share, hashrate, ping and unknown-type budgets. */
-  shareWindow: { startedAt: number; count: number };
+  /** Fixed-window counters for hashrate, ping and unknown-type budgets. */
   hashrateWindow: { startedAt: number; count: number };
   pingWindow: { startedAt: number; count: number };
   unknownTypeWindow: { startedAt: number; count: number };
-  shareRateStrikes: number;
-  backpressureStrikes: number;
   malformedFrames: number;
   /** Keyset position for provider-final verdicts already pushed to this socket. */
   finalVerdictCursor: VerdictCursor;
@@ -237,7 +224,7 @@ export interface MiningGatewayStats {
   backpressureEvents: number;
 }
 
-export interface MiningGateway {
+export interface MiningGateway extends ShareVerdictSink {
   websocket: WebSocketHandler<GppSocketData>;
   handleUpgrade(request: Request, server: Server<GppSocketData>): Promise<Response | undefined>;
   /** Pushes current provider state to every ready session (the refresh timer calls this). */
@@ -332,8 +319,6 @@ const FINAL_VERDICT_CURSOR_OVERLAP_MS = 1_000;
 const OUTBOUND_HIGH_WATER_BYTES = 1_048_576;
 
 interface SessionBudgets {
-  share: AdmissionRule;
-  shareAbuseStrikes: number;
   hashrate: AdmissionRule;
   ping: AdmissionRule;
   unknownType: AdmissionRule;
@@ -347,11 +332,6 @@ interface AdmissionRule {
 
 function normalizeBudgets(options: SessionBudgetOptions | undefined): SessionBudgets {
   return {
-    share: {
-      limit: boundedInteger(options?.sharePerMinute, 120, 1, 100_000),
-      windowMs: 60_000,
-    },
-    shareAbuseStrikes: boundedInteger(options?.shareAbuseStrikes, 3, 1, 100),
     hashrate: {
       limit: boundedInteger(options?.hashratePerSecond, 1, 1, 1_000),
       windowMs: 1_000,
@@ -393,12 +373,9 @@ function createState(now: () => number): SessionState {
     snapshotInFlight: false,
     pendingShares: new Set<string>(),
     inflightShares: new Map<string, Promise<void>>(),
-    shareWindow: { startedAt: now(), count: 0 },
     hashrateWindow: { startedAt: now(), count: 0 },
     pingWindow: { startedAt: now(), count: 0 },
     unknownTypeWindow: { startedAt: now(), count: 0 },
-    shareRateStrikes: 0,
-    backpressureStrikes: 0,
     malformedFrames: 0,
     finalVerdictCursor: { createdAt: new Date(now()), id: FINAL_VERDICT_ZERO_ID },
     finalVerdictKeys: new Set<string>(),
@@ -454,17 +431,6 @@ function normalizeRefreshInterval(value: number | undefined): number {
   return Math.min(MAX_SESSION_REFRESH_MS, Math.max(MIN_SESSION_REFRESH_MS, Math.round(value)));
 }
 
-/** Scorer contract: an unsigned error count, never a float, string, or negative. */
-function requireScore(value: unknown, label: string): bigint {
-  if (typeof value !== "bigint") {
-    throw new ShareInvalidError(`scorer returned a non-integer ${label}`);
-  }
-  if (value < 0n) {
-    throw new ShareInvalidError(`scorer returned a negative ${label}`);
-  }
-  return value;
-}
-
 /** Default verifier: admit valid credentials, attribute a banned owner for 4001. */
 async function resolveGatewayIdentity(token: string): Promise<GatewayRigIdentity | null> {
   const identity = await authenticateRigToken(token);
@@ -473,20 +439,20 @@ async function resolveGatewayIdentity(token: string): Promise<GatewayRigIdentity
   return banned === null ? null : { ...banned, forbidden: true };
 }
 
-/** Gateway with no provider/scorer wiring: sessions work, but no job or share is fabricated. */
+/** Gateway with no provider wiring: sessions work, but no job or share is fabricated. */
 export function createDefaultMiningGateway(
-  options: Omit<MiningGatewayOptions, "jobSource" | "scorer"> = {},
+  options: Omit<MiningGatewayOptions, "jobSource"> = {},
 ): MiningGateway {
   return createMiningGateway({
     ...options,
     jobSource: new EmptyJobSource(),
-    scorer: new UnavailableShareScorer(),
   });
 }
 
 export function createMiningGateway(options: MiningGatewayOptions): MiningGateway {
   const store = options.store ?? miningStore;
-  const scorer = options.scorer ?? new UnavailableShareScorer();
+  const shareQueue =
+    options.shareQueue === undefined ? configuredShareQueue(env.REDIS_URL) : options.shareQueue;
   const authenticate = options.authenticate ?? resolveGatewayIdentity;
   const recordAccountingMode = options.recordAccountingMode ?? recordRigAccountingMode;
   const resumeTokens = options.resumeTokens ?? new ResumeTokenStore(options.now);
@@ -527,7 +493,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
   let api: MiningGateway | null = null;
   let refreshing = false;
   let sharesReceived = 0;
-  let backpressureEvents = 0;
+  const backpressureEvents = 0;
 
   /** Register only while a session is live; an idle gateway is never retained. */
   function rememberGateway(): void {
@@ -751,11 +717,12 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     };
   }
 
-  function replayShare(state: SessionState, share: StoredShare): boolean {
-    if (share.verdicts.length === 0) {
-      sendError(state, "INTERNAL", "stored share has no verdict");
-      return false;
-    }
+  function sendStoredShareVerdicts(
+    state: SessionState,
+    share: StoredShare,
+    duplicate: boolean,
+  ): boolean {
+    if (share.verdicts.length === 0) return false;
     // Revisions are append-only; only the newest verdict per stage describes
     // the share's current outcome.
     const latest = new Map<string, StoredVerdict>();
@@ -776,10 +743,18 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       if (stored.stage === "provider" && stored.final) {
         state.finalVerdictKeys.add(`${share.clientShareId}:${stored.revision}`);
       }
-      sendVerdictPayload(state, verdictPayloadFrom(stored, share.clientShareId, true));
+      sendVerdictPayload(state, verdictPayloadFrom(stored, share.clientShareId, duplicate));
       sent = true;
     }
     return sent;
+  }
+
+  function replayShare(state: SessionState, share: StoredShare): boolean {
+    if (share.verdicts.length === 0) {
+      sendError(state, "INTERNAL", "stored share has no verdict");
+      return false;
+    }
+    return sendStoredShareVerdicts(state, share, true);
   }
 
   async function sendCreditSnapshot(state: SessionState): Promise<void> {
@@ -974,6 +949,33 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       }
 
       if (cancelReason !== null && previousJobId !== null) {
+        // The queue worker re-checks durable job state, so a retirement that
+        // only lives in this socket would let a late share score against a
+        // closed epoch or a lapsed deadline.
+        if (
+          state.userId !== null &&
+          (cancelReason === "epoch_closed" || cancelReason === "expired")
+        ) {
+          try {
+            await store.cancelJob(state.userId, previousJobId, cancelReason, now());
+          } catch (error) {
+            logError("gpp_job_cancel_persist_failed", {
+              sessionId: state.sessionId,
+              jobId: previousJobId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        } else if (state.userId !== null && cancelReason === "replaced") {
+          try {
+            await store.markSuperseded(state.userId, previousJobId, now());
+          } catch (error) {
+            logError("gpp_job_supersede_persist_failed", {
+              sessionId: state.sessionId,
+              jobId: previousJobId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
         state.cancelledJobId = previousJobId;
         state.cancelledJobReason = cancelReason;
         sendEnvelope(state, "job_cancel", {
@@ -1426,86 +1428,12 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     });
   }
 
-  type RecordOutcome =
-    | { kind: "recorded"; share: StoredShare }
-    | { kind: "solution_conflict" }
-    | { kind: "replayed"; share: StoredShare };
-
-  function uniqueViolationConstraint(error: unknown): string | null {
-    if (error === null || typeof error !== "object") return null;
-    if (!("code" in error) || error.code !== "23505") return null;
-    if ("constraint_name" in error && typeof error.constraint_name === "string") {
-      return error.constraint_name;
-    }
-    return "";
-  }
-
-  async function recordShareOutcome(
-    state: SessionState,
-    payload: SharePayload,
-    nonce: bigint,
-    verdict: RecordShareVerdict,
-  ): Promise<RecordOutcome> {
-    if (!state.userId) throw new Error("session has no user");
-    try {
-      const share = await store.recordShare({
-        userId: state.userId,
-        jobId: payload.jobId,
-        clientShareId: payload.shareId,
-        nonce,
-        solution: payload.solution,
-        receivedAt: new Date(now()),
-        verdict,
-      });
-      return { kind: "recorded", share };
-    } catch (error) {
-      const constraint = uniqueViolationConstraint(error);
-      if (constraint === null) throw error;
-      if (constraint === "shares_job_solution_unique") {
-        return { kind: "solution_conflict" };
-      }
-      const existing = await store.findShareByClientId(state.userId, payload.shareId);
-      if (existing) return { kind: "replayed", share: existing };
-      throw error;
-    }
-  }
-
-  async function recordAndSendVerdict(
-    state: SessionState,
-    payload: SharePayload,
-    nonce: bigint,
-    verdict: RecordShareVerdict,
-  ): Promise<void> {
-    const outcome = await recordShareOutcome(state, payload, nonce, verdict);
-    if (outcome.kind === "solution_conflict") {
-      sendVerdictPayload(state, {
-        shareId: payload.shareId,
-        status: "stale",
-        stage: "pool",
-        final: true,
-        duplicate: false,
-        reasonCode: "SHARE_DUPLICATE",
-      });
-      return;
-    }
-    const stored = outcome.share.verdicts.at(-1);
-    if (!stored) {
-      sendError(state, "INTERNAL", "share was recorded without a verdict");
-      return;
-    }
-    sendVerdictPayload(
-      state,
-      verdictPayloadFrom(stored, payload.shareId, outcome.kind === "replayed"),
-    );
-    await sendCreditSnapshot(state);
-  }
-
   async function processShare(
     state: SessionState,
     envelope: Extract<Envelope, { type: "share" }>,
   ): Promise<void> {
     const payload = envelope.payload;
-    if (state.phase !== "ready" || !state.userId) {
+    if (state.phase !== "ready" || !state.userId || !state.sessionId) {
       fail(state, new GppError("PROTOCOL_VIOLATION", "share received before welcome"));
       return;
     }
@@ -1527,6 +1455,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
 
+    // Ownership is proven here and again by the worker from durable storage.
     const storedJob = await store.getJob(state.userId, payload.jobId, now());
     if (!storedJob) {
       sendError(state, "JOB_UNKNOWN", "jobId is not known to this session", {
@@ -1535,59 +1464,7 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
     const job = storedJob.job;
-    const nonce = BigInt(payload.nonce);
 
-    if (storedJob.cancelledAt !== null) {
-      const cancelCode =
-        storedJob.cancelReason === "expired"
-          ? "DEADLINE_PASSED"
-          : storedJob.cancelReason === "draining" || storedJob.cancelReason === null
-            ? "JOB_CANCELLED"
-            : "JOB_STALE";
-      await recordAndSendVerdict(state, payload, nonce, {
-        status: "stale",
-        final: true,
-        reasonCode: cancelCode,
-      });
-      return;
-    }
-    if (state.currentJobId !== job.jobId) {
-      // A successor replaced this job. Shares are still valid until the grace
-      // window closes, so accept them instead of reporting a false stale.
-      const inGrace =
-        storedJob.graceUntil !== null && now() <= storedJob.graceUntil.getTime();
-      if (!inGrace) {
-        // An expired job retired by the pool is reported as a deadline miss;
-        // any other retired job is simply stale for this session.
-        const retiredExpired =
-          state.cancelledJobId === job.jobId && state.cancelledJobReason === "expired";
-        await recordAndSendVerdict(state, payload, nonce, {
-          status: "stale",
-          final: true,
-          reasonCode: retiredExpired ? "DEADLINE_PASSED" : "JOB_STALE",
-        });
-        return;
-      }
-    }
-    const epoch = state.epoch;
-    if (epoch?.phase !== "mining" || epoch.epoch !== job.epoch) {
-      await recordAndSendVerdict(state, payload, nonce, {
-        status: "stale",
-        final: true,
-        reasonCode: "JOB_STALE",
-      });
-      return;
-    }
-    if (now() > job.deadline + shareDeadlineGraceMs) {
-      await recordAndSendVerdict(state, payload, nonce, {
-        status: "stale",
-        final: true,
-        reasonCode: "DEADLINE_PASSED",
-      });
-      return;
-    }
-    // `nonce` is the uint64 search-hint counter, not the canonical K budget.
-    // Canonicality is checked from the 32-byte solution by the share scorer.
     // Dedup is on the full solution bytes; the uint64 nonce is only a
     // search-index hint and may collide between distinct solutions.
     const solutionHash = sha256(payload.solution);
@@ -1604,203 +1481,53 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
 
-    let score: bigint;
-    let shift: number | undefined;
-    let parentRating: { score: bigint; shift: number } | undefined;
+    const task: ShareQueueTask = {
+      sessionId: state.sessionId,
+      userId: state.userId,
+      jobId: payload.jobId,
+      shareId: payload.shareId,
+      nonce: payload.nonce,
+      solution: Buffer.from(payload.solution).toString("base64"),
+      ...(state.epochMiningSeed === null
+        ? {}
+        : { epochMiningSeed: Buffer.from(state.epochMiningSeed).toString("base64") }),
+      ...(state.shiftLimit === null ? {} : { shiftLimit: state.shiftLimit }),
+      ...(payload.score === undefined ? {} : { claimedScore: payload.score }),
+      ...(payload.shift === undefined ? {} : { claimedShift: payload.shift }),
+      receivedAt: now(),
+      attempts: 0,
+    };
     try {
-      const result = await scorer.scoreShare({
-        job,
-        nonce,
-        solution: payload.solution,
-        ...(state.epochMiningSeed === null ? {} : { epochMiningSeed: state.epochMiningSeed }),
-        ...(state.shiftLimit === null ? {} : { shiftLimit: state.shiftLimit }),
-      });
-      if (result.shift !== undefined && (!Number.isInteger(result.shift) || result.shift < 0)) {
-        throw new ShareInvalidError("scorer returned a malformed shift");
-      }
-      score = requireScore(result.score, "score");
-      shift = result.shift;
-      if (result.parent !== undefined) {
-        if (typeof result.parent !== "object" || result.parent === null) {
-          throw new ShareInvalidError("scorer returned a malformed parent rating");
-        }
-        const parentScore = requireScore(result.parent.score, "parent score");
-        if (!Number.isInteger(result.parent.shift) || result.parent.shift < 0) {
-          throw new ShareInvalidError("scorer returned a malformed parent shift");
-        }
-        parentRating = { score: parentScore, shift: result.parent.shift };
-      }
+      if (shareQueue === null) throw new Error("share queue is not configured");
+      await shareQueue.enqueue(task);
     } catch (error) {
-      if (error instanceof ScorerUnavailableError) {
-        sendError(
-          state,
-          "SCORER_UNAVAILABLE",
-          "scorer is unavailable; the share was not recorded",
-          {
-            ref: envelope.id,
-            retryAfterMs: 1_000,
-          },
-        );
-        return;
-      }
-      if (error instanceof ShareInvalidError) {
-        log("gpp_share_invalid", {
-          sessionId: state.sessionId ?? "",
-          shareId: payload.shareId,
-          reason: error.message,
-        });
-        await recordAndSendVerdict(state, payload, nonce, {
-          status: "rejected",
-          final: true,
-          reasonCode: "SHARE_INVALID",
-        });
-        return;
-      }
-      throw error;
-    }
-
-    // Local depth gate. A shift-only result above the frame-0 threshold is
-    // valid; a non-root child must strictly beat its parent re-rated on this
-    // task data. Missing scorer inputs are a scorer failure, not a verdict.
-    if (shift === undefined) {
-      sendError(state, "SCORER_UNAVAILABLE", "scorer did not report a shift", {
-        ref: envelope.id,
-        retryAfterMs: 5_000,
-      });
-      return;
-    }
-    const evaluation = evaluateShareRating({
-      score,
-      shift,
-      shiftLimit: state.shiftLimit ?? undefined,
-      threshold: job.thresholds.pool,
-      parent: parentRating,
-      parentIsRoot: isRootParent(job.parent),
-      jobParentShift: job.parent.shift,
-    });
-    if (!evaluation.ok) {
-      if (
-        evaluation.reason === "SHIFT_UNAVAILABLE" ||
-        evaluation.reason === "PARENT_RATING_UNAVAILABLE"
-      ) {
-        sendError(
-          state,
-          "SCORER_UNAVAILABLE",
-          `scorer cannot prove depth acceptance (${evaluation.reason})`,
-          { ref: envelope.id, retryAfterMs: 5_000 },
-        );
-        return;
-      }
-      await recordAndSendVerdict(state, payload, nonce, {
-        status: "rejected",
-        final: true,
-        reasonCode: evaluation.reason,
-        score,
-        shift,
-        ...(parentRating === undefined ? {} : { parentScore: parentRating.score }),
-        ...(parentRating === undefined ? {} : { parentShift: parentRating.shift }),
-      });
-      return;
-    }
-
-    const outcome = await recordShareOutcome(state, payload, nonce, {
-      status: "accepted",
-      final: false,
-      score,
-      shift,
-      ...(parentRating === undefined ? {} : { parentScore: parentRating.score }),
-      ...(parentRating === undefined ? {} : { parentShift: parentRating.shift }),
-    });
-    if (outcome.kind === "solution_conflict") {
-      sendVerdictPayload(state, {
+      // Fail closed: an accepted-but-unqueueable share is not accepted at all.
+      logError("gpp_share_queue_unavailable", {
+        sessionId: state.sessionId,
         shareId: payload.shareId,
-        status: "stale",
-        stage: "pool",
-        final: true,
-        duplicate: false,
-        reasonCode: "SHARE_DUPLICATE",
+        error: error instanceof Error ? error.message : String(error),
       });
-      return;
+      sendError(state, "SCORER_UNAVAILABLE", "share queue is unavailable; retry the share", {
+        ref: envelope.id,
+        retryAfterMs: 1_000,
+      });
     }
-    const stored = outcome.share.verdicts.at(-1);
-    if (!stored) {
-      sendError(state, "INTERNAL", "share was recorded without a verdict");
-      return;
-    }
-
-    if (capabilityGranted(state, "gpp/two-stage-verdict-1")) {
-      sendVerdictPayload(
-        state,
-        verdictPayloadFrom(stored, payload.shareId, outcome.kind === "replayed"),
-      );
-    }
-    // Without two-stage the accepted share stays pending; the provider-final
-    // verdict is the single verdict this session receives, so nothing is sent
-    // until the submission worker resolves it.
-    await sendCreditSnapshot(state);
   }
 
   async function handleShare(
     state: SessionState,
     envelope: Extract<Envelope, { type: "share" }>,
   ): Promise<void> {
-    const shareBudget = consumeBudget(state.shareWindow, budgets.share);
-    if (!shareBudget.allowed) {
-      state.shareRateStrikes += 1;
-      if (state.shareRateStrikes >= budgets.shareAbuseStrikes) {
-        fail(
-          state,
-          new GppError("RATE_LIMITED", "share rate limit exceeded persistently", {
-            retryAfterMs: shareBudget.retryAfterMs,
-            ref: envelope.id,
-          }),
-        );
-        return;
-      }
-      sendError(state, "RATE_LIMITED", "share rate limit exceeded", {
-        ref: envelope.id,
-        retryAfterMs: shareBudget.retryAfterMs,
-      });
-      return;
-    }
-    if (state.shareWindow.count === 1) state.shareRateStrikes = 0;
     const shareId = envelope.payload.shareId;
     const inflight = state.inflightShares.get(shareId);
     if (inflight !== undefined) {
-      // Coalesce a retransmission with the first attempt instead of spending a
-      // second in-flight slot: the idempotency lookup then replays the stored
-      // verdict, or retries because the share was never recorded.
+      // Coalesce a retransmission with the first attempt: the idempotency
+      // lookup then replays the stored verdict, or enqueues once if the first
+      // attempt never reached the queue.
       await inflight;
       if (state.phase === "ready") await processShare(state, envelope);
       return;
     }
-    if (state.pendingShares.size >= maxInflightShares) {
-      backpressureEvents += 1;
-      state.backpressureStrikes += 1;
-      if (state.backpressureStrikes >= budgets.shareAbuseStrikes) {
-        fail(
-          state,
-          new GppError("RATE_LIMITED", "in-flight share limit exceeded persistently", {
-            retryAfterMs: 250,
-            ref: envelope.id,
-          }),
-        );
-        return;
-      }
-      if (state.backpressureStrikes > 1) {
-        sendError(state, "RATE_LIMITED", "in-flight share limit exceeded repeatedly", {
-          ref: envelope.id,
-          retryAfterMs: 250,
-        });
-        return;
-      }
-      sendError(state, "BACKPRESSURE", "in-flight share window is full", {
-        ref: envelope.id,
-        retryAfterMs: 250,
-      });
-      return;
-    }
-    state.backpressureStrikes = 0;
     sharesReceived += 1;
     state.pendingShares.add(shareId);
     const work = processShare(state, envelope);
@@ -2289,6 +2016,58 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     }
   }
 
+  /** Live session for a queue verdict; a resume keeps the original sessionId. */
+  function findLiveSession(sessionId: string, userId: string): SessionState | null {
+    for (const state of connections) {
+      if (state.phase !== "ready") continue;
+      if (state.sessionId === sessionId && state.userId === userId) return state;
+    }
+    return null;
+  }
+
+  function deliverShareVerdict(
+    sessionId: string,
+    userId: string,
+    share: StoredShare,
+    duplicate: boolean,
+  ): boolean {
+    const state = findLiveSession(sessionId, userId);
+    if (state === null) return false;
+    const sent = sendStoredShareVerdicts(state, share, duplicate);
+    if (!duplicate) void sendCreditSnapshot(state);
+    return sent;
+  }
+
+  function deliverShareRejection(
+    sessionId: string,
+    userId: string,
+    shareId: string,
+    reasonCode: string,
+  ): void {
+    const state = findLiveSession(sessionId, userId);
+    if (state === null) return;
+    sendVerdictPayload(state, {
+      shareId,
+      status: "stale",
+      stage: "pool",
+      final: true,
+      duplicate: false,
+      reasonCode,
+    });
+  }
+
+  function deliverShareError(
+    sessionId: string,
+    userId: string,
+    code: GppErrorCode,
+    message: string,
+    retryAfterMs?: number,
+  ): void {
+    const state = findLiveSession(sessionId, userId);
+    if (state === null) return;
+    sendError(state, code, message, retryAfterMs === undefined ? {} : { retryAfterMs });
+  }
+
   if (refreshIntervalMs > 0) {
     // A drained gateway stays reusable: the timer is independent of sessions
     // and does no work when none are ready.
@@ -2303,6 +2082,9 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
     handleUpgrade,
     refreshSessions,
     pollFinalVerdicts,
+    deliverShareVerdict,
+    deliverShareRejection,
+    deliverShareError,
     closeUser,
     closeRig,
     stats,

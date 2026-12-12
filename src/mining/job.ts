@@ -94,14 +94,19 @@ export function evaluateShareRating(
   if (shift > MAX_SHIFT || shift > shiftLimit) {
     return { ok: false, reason: "SHIFT_ABOVE_LIMIT" };
   }
-  if (input.parentIsRoot) return { ok: true };
-
-  const parent = input.parent;
-  if (parent === undefined || !Number.isInteger(parent.shift) || parent.shift < 0) {
-    return { ok: false, reason: "PARENT_RATING_UNAVAILABLE" };
-  }
-  if (!ratingBeatsParent({ score: input.score, shift }, parent)) {
-    return { ok: false, reason: "PARENT_NOT_BEATEN" };
+  // Provider acceptance is the frame-0 floor plus the shift limit, but the
+  // parent must be ratable. A 0xFFFFFFFF parent sentinel is "unrated"; the
+  // provider returns unscorable for those, so fail closed here.
+  if (!input.parentIsRoot) {
+    const parent = input.parent;
+    if (
+      parent === undefined ||
+      !Number.isInteger(parent.shift) ||
+      parent.shift < 0 ||
+      parent.score >= 0xffffffffn
+    ) {
+      return { ok: false, reason: "PARENT_RATING_UNAVAILABLE" };
+    }
   }
   return { ok: true };
 }

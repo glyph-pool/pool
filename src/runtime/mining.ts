@@ -10,20 +10,21 @@ import {
   type ProviderRuntime,
 } from "../jobs/index.ts";
 import type { ProviderJobReader } from "../jobs/provider-source.ts";
+import { type RetentionWorker, startRetentionWorker } from "../maintenance/retention.ts";
 import {
-  type RetentionWorker,
-  startRetentionWorker,
-} from "../maintenance/retention.ts";
-import {
+  createConfiguredShareQueue,
   createMiningGateway,
+  createShareQueueWorker,
   EmptyJobSource,
   type MiningGateway,
   type MiningStore,
   miningStore,
   PostgresTaskArtifactStore,
+  type ShareQueue,
+  type ShareQueueWorker,
   type TaskArtifactStore,
-  UnavailableShareScorer,
 } from "../mining/index.ts";
+import { DEFAULT_SHARE_DEADLINE_GRACE_MS } from "../protocol/constants.ts";
 import type { RigIdentity } from "../rigs/index.ts";
 import { createHttpShareScorer, ScorerHttpClient } from "../scoring/index.ts";
 import { setMiningObservabilitySource, updateMiningRuntimeStatus } from "./status.ts";
@@ -46,6 +47,7 @@ export interface MiningRuntimeConfig {
   scorerReadyCacheMs: number;
   uncommittedTimeoutMs: number;
   allowedOrigins: string[];
+  shareQueueConcurrency: number;
 }
 
 /** The enabled runtime needs all four values; anything missing degrades the gateway. */
@@ -74,6 +76,7 @@ export function resolveMiningRuntimeConfig(source: Env): {
       scorerReadyTimeoutMs: source.SCORER_READY_TIMEOUT_MS,
       scorerReadyCacheMs: source.SCORER_READY_CACHE_MS,
       uncommittedTimeoutMs: source.MINING_UNCOMMITTED_TIMEOUT_MS,
+      shareQueueConcurrency: source.SHARE_QUEUE_CONCURRENCY,
       allowedOrigins: [
         ...new Set([new URL(source.WEB_ORIGIN).origin, new URL(source.BETTER_AUTH_URL).origin]),
       ],
@@ -143,6 +146,8 @@ export interface MiningRuntimeDependencies {
   authenticate?: (token: string) => Promise<RigIdentity | null>;
   clock?: () => number;
   scorerClient?: Pick<ScorerHttpClient, "ready">;
+  /** Durable share queue; defaults to the `REDIS_URL` connection. */
+  shareQueue?: ShareQueue;
   /** Start the hourly retention/ANN sweep; default true. */
   retention?: boolean;
 }
@@ -167,8 +172,18 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   const store = dependencies.miningStore ?? miningStore;
   const artifactStore = dependencies.artifactStore ?? new PostgresTaskArtifactStore();
   const clock = dependencies.clock ?? Date.now;
-  const enabled = missing.length === 0;
+  // No durable queue means no honest way to accept a share; the runtime stays
+  // degraded rather than growing an in-process, lossy backlog.
+  const shareQueue =
+    missing.length === 0
+      ? (dependencies.shareQueue ?? createConfiguredShareQueue(sourceEnv.REDIS_URL))
+      : null;
+  const queueMissing =
+    missing.length === 0 && shareQueue === null ? ["share_queue_not_configured"] : [];
+  const degradedReasons = [...missing, ...queueMissing];
+  const enabled = missing.length === 0 && shareQueue !== null;
   let retention: RetentionWorker | null = null;
+  let shareQueueWorker: ShareQueueWorker | null = null;
 
   const startRetention = (): void => {
     if (dependencies.retention === false || retention !== null) return;
@@ -183,7 +198,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
 
   updateMiningRuntimeStatus({
     mode: "degraded",
-    reasons: enabled ? ["runtime_not_started"] : missing,
+    reasons: enabled ? ["runtime_not_started"] : degradedReasons,
     provider: {
       configured: Boolean(config.providerBaseUrl && config.providerApiToken),
       running: false,
@@ -193,10 +208,10 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   });
 
   if (!enabled) {
-    log("mining_runtime_degraded", { reasons: missing });
+    log("mining_runtime_degraded", { reasons: degradedReasons });
     const gateway = createMiningGateway({
       jobSource: new EmptyJobSource(),
-      scorer: new UnavailableShareScorer(),
+      shareQueue: null,
       store,
       allowedOrigins: config.allowedOrigins,
       now: clock,
@@ -205,6 +220,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     setMiningObservabilitySource(() => ({
       providerStateFetchedAt: null,
       gateway: gateway.stats(),
+      shareQueue: null,
     }));
     return {
       gateway,
@@ -212,14 +228,17 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       scorerReady: async () => false,
       start: () => {
         startRetention();
-        log("mining_runtime_degraded", { reasons: missing, phase: "start_skipped" });
+        log("mining_runtime_degraded", {
+          reasons: degradedReasons,
+          phase: "start_skipped",
+        });
       },
       stop: () => {
         stopRetention();
         gateway.closeAll();
         updateMiningRuntimeStatus({
           mode: "stopped",
-          reasons: [...missing, "runtime_stopped"],
+          reasons: [...degradedReasons, "runtime_stopped"],
           provider: { running: false },
         });
       },
@@ -271,6 +290,8 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   const cohortSharePercent = Number(process.env.GLYPH_POLICY_COHORT_SHARE ?? "70");
   const targetScore = Number(process.env.GLYPH_POLICY_TARGET_SCORE ?? "3800");
   const workerLanes = Number(process.env.GLYPH_POLICY_WORKER_LANES ?? "7");
+  const maxParentChildren = Number(process.env.GLYPH_MAX_PARENT_CHILDREN ?? "1");
+  const maxParentAttempts = Number(process.env.GLYPH_MAX_PARENT_ATTEMPTS ?? "3");
   const pinnedIdentities = (process.env.GLYPH_POLICY_PINNED_IDENTITIES ?? "")
     .split(",")
     .map((identity) => identity.trim())
@@ -294,6 +315,14 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     workerLanes,
     pinnedIdentities,
     parentAbSplit,
+    parentPolicy: {
+      ...(Number.isSafeInteger(maxParentChildren) && maxParentChildren > 0
+        ? { maxParentChildren }
+        : {}),
+      ...(Number.isSafeInteger(maxParentAttempts) && maxParentAttempts > 0
+        ? { maxParentAttempts }
+        : {}),
+    },
     ...(process.env.GLYPH_ENGINE_NEURON_PARENTS === "1"
       ? {
           engine: (client: ProviderJobReader) =>
@@ -321,17 +350,31 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     },
   });
 
+  const queue = shareQueue as ShareQueue;
+  const shareScorer = createHttpShareScorer({
+    baseUrl: scorerUrl,
+    artifacts: artifactStore,
+    timeoutMs: config.scorerTimeoutMs,
+    deadlineMs: Math.min(30_000, Math.max(15_000, config.scorerTimeoutMs)),
+  });
   const gateway = createMiningGateway({
     jobSource: provider.jobSource,
-    scorer: createHttpShareScorer({
-      baseUrl: scorerUrl,
-      artifacts: artifactStore,
-      timeoutMs: config.scorerTimeoutMs,
-    }),
+    shareQueue: queue,
     store,
     allowedOrigins: config.allowedOrigins,
     now: clock,
     ...(dependencies.authenticate ? { authenticate: dependencies.authenticate } : {}),
+  });
+  shareQueueWorker = createShareQueueWorker({
+    queue,
+    store,
+    scorer: shareScorer,
+    sink: gateway,
+    concurrency: config.shareQueueConcurrency,
+    shareDeadlineGraceMs: DEFAULT_SHARE_DEADLINE_GRACE_MS,
+    now: clock,
+    log,
+    logError,
   });
 
   const descent =
@@ -353,6 +396,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   setMiningObservabilitySource(() => ({
     providerStateFetchedAt: provider.jobSource.lastFetchedAt(),
     gateway: gateway.stats(),
+    shareQueue: shareQueueWorker?.stats() ?? null,
   }));
 
   return {
@@ -362,6 +406,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     start: () => {
       stopped = false;
       startRetention();
+      shareQueueWorker?.start();
       provider.start();
       descent?.start();
       // Establish the public scorer state at boot instead of waiting for the
@@ -380,10 +425,12 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     stop: () => {
       stopped = true;
       stopRetention();
+      shareQueueWorker?.stop();
       const feed = provider.events?.status();
       provider.stop();
       descent?.stop();
       gateway.closeAll();
+      void queue.close();
       setMiningObservabilitySource(null);
       updateMiningRuntimeStatus({
         mode: "stopped",

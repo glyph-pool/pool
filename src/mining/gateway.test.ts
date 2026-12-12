@@ -8,6 +8,7 @@ import { rigTelemetry } from "../jobs/schema.ts";
 import { accountModes, ledgerAuditEvents } from "../ledger/schema.ts";
 import { getMode } from "../ledger/service.ts";
 import {
+  DEFAULT_SHARE_DEADLINE_GRACE_MS,
   decodeMessage,
   type Envelope,
   encodeMessage,
@@ -27,6 +28,8 @@ import {
   type MiningGatewayOptions,
 } from "./gateway.ts";
 import { jobs, shares, verdicts } from "./schema.ts";
+import { createMemoryShareQueue, type ShareQueue } from "./share-queue.ts";
+import { createShareQueueWorker, type ShareQueueWorker } from "./share-worker.ts";
 import { miningStore } from "./store.ts";
 import {
   type EpochState,
@@ -37,6 +40,7 @@ import {
   type ShareScore,
   type ShareScorer,
   type ShareScoringInput,
+  UnavailableShareScorer,
 } from "./types.ts";
 
 const describeWithBun = typeof Bun === "undefined" ? describe.skip : describe;
@@ -274,11 +278,33 @@ class TestClient {
 
 const clients: WebSocket[] = [];
 const servers: Server<GppSocketData>[] = [];
+const workers: ShareQueueWorker[] = [];
 const userIds: string[] = [];
 const rigIds: string[] = [];
 
-async function startHarness(options: MiningGatewayOptions) {
-  const gateway = createMiningGateway(options);
+type HarnessOptions = MiningGatewayOptions & { scorer?: ShareScorer };
+
+async function startHarness(options: HarnessOptions) {
+  const { scorer, ...gatewayOptions } = options;
+  const queue: ShareQueue | null =
+    gatewayOptions.shareQueue === undefined ? createMemoryShareQueue() : gatewayOptions.shareQueue;
+  const gateway = createMiningGateway({ ...gatewayOptions, shareQueue: queue });
+  if (queue !== null) {
+    const worker = createShareQueueWorker({
+      queue,
+      store: gatewayOptions.store ?? miningStore,
+      scorer: scorer ?? new UnavailableShareScorer(),
+      sink: gateway,
+      concurrency: 4,
+      shareDeadlineGraceMs: gatewayOptions.shareDeadlineGraceMs ?? DEFAULT_SHARE_DEADLINE_GRACE_MS,
+      ...(gatewayOptions.now === undefined ? {} : { now: gatewayOptions.now }),
+      retryDelayMs: 0,
+      log: () => {},
+      logError: () => {},
+    });
+    worker.start();
+    workers.push(worker);
+  }
   const server = Bun.serve({
     port: 0,
     fetch(request, bunServer) {
@@ -346,6 +372,7 @@ async function openReady(
 }
 
 afterEach(async () => {
+  for (const worker of workers.splice(0)) worker.stop();
   for (const ws of clients.splice(0)) {
     try {
       ws.close();
@@ -822,7 +849,7 @@ describeWithBun("GPP/1 shares", () => {
     });
   });
 
-  it("rejects a child that does not beat its parent on the same task data", async () => {
+  it("does not reject a child for not beating its parent on the same task data", async () => {
     const { client, jobId } = await readyWithJob(4_000n, makeJob(), 0, { score: 4_000n, shift: 0 });
     const shareId = uuidv7();
     client.send("share", { shareId, jobId, nonce: "11", solution: solution(9) });
@@ -830,11 +857,33 @@ describeWithBun("GPP/1 shares", () => {
     const verdict = await client.nextType("verdict");
     expect(verdict.payload).toMatchObject({
       shareId,
-      status: "rejected",
+      status: "accepted",
       stage: "pool",
-      reasonCode: "PARENT_NOT_BEATEN",
+      final: false,
       shift: 0,
     });
+  });
+
+  it("fails closed when the durable queue is unavailable", async () => {
+    const identity = await createIdentity();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer: new CountingScorer(),
+      shareQueue: null,
+      refreshIntervalMs: 0,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    const shareId = uuidv7();
+    client.send("share", { shareId, jobId, nonce: "31", solution: solution(52) });
+
+    const error = await client.nextType("error");
+    expect(error.payload).toMatchObject({
+      code: "SCORER_UNAVAILABLE",
+      retryable: true,
+      retryAfterMs: 1_000,
+    });
+    await expect(client.nextType("verdict", 250)).rejects.toThrow(/timed out/);
+    expect(await miningStore.findShareByClientId(identity.userId, shareId)).toBeNull();
   });
 
   it("returns a typed unavailable error and writes no share when the scorer is down", async () => {
@@ -1343,8 +1392,8 @@ describeWithBun("GPP/1 resume binding", () => {
   });
 });
 
-describeWithBun("GPP/1 share backpressure and scorer faults", () => {
-  it("rejects a share beyond the advertised in-flight window", async () => {
+describeWithBun("GPP/1 share queue admission and scorer faults", () => {
+  it("accepts a burst of shares without rate limiting or blocking enqueue", async () => {
     const identity = await createIdentity();
     const scorer = new GatedScorer();
     const harness = await startHarness({
@@ -1354,106 +1403,42 @@ describeWithBun("GPP/1 share backpressure and scorer faults", () => {
       refreshIntervalMs: 0,
     });
     const { client, jobId } = await openReady(harness.port, identity.token);
-    expect(harness.gateway.stats()).toEqual({
-      sessions: 1,
-      sharesReceived: 0,
+    const count = 20;
+    for (let index = 0; index < count; index += 1) {
+      client.send("share", {
+        shareId: uuidv7(),
+        jobId,
+        nonce: String(100 + index),
+        solution: solution(60 + index),
+      });
+    }
+
+    // The queue accepted every share while the scorer is still gated: no
+    // BACKPRESSURE, RATE_LIMITED, or SCORER_UNAVAILABLE response.
+    await expect(client.nextType("error", 250)).rejects.toThrow(/timed out/);
+    expect(harness.gateway.stats()).toMatchObject({
+      sharesReceived: count,
       pendingShares: 0,
       backpressureEvents: 0,
     });
-    const firstShareId = uuidv7();
-
-    client.send("share", {
-      shareId: firstShareId,
-      jobId,
-      nonce: "7",
-      solution: solution(26),
-    });
-    await scorer.entered.promise;
-    expect(harness.gateway.stats()).toMatchObject({
-      sessions: 1,
-      sharesReceived: 1,
-      pendingShares: 1,
-      backpressureEvents: 0,
-    });
-
-    client.send("share", {
-      shareId: uuidv7(),
-      jobId,
-      nonce: "8",
-      solution: solution(27),
-    });
-    const windowError = await client.nextType("error");
-    expect(windowError.payload).toMatchObject({ code: "BACKPRESSURE", retryable: true });
-
-    // A retransmission of the in-flight share is coalesced with the first
-    // attempt instead of spending a second in-flight slot or erroring.
-    client.send("share", {
-      shareId: firstShareId,
-      jobId,
-      nonce: "7",
-      solution: solution(26),
-    });
-    await expect(client.nextType("error", 150)).rejects.toThrow(/timed out/);
-    expect(harness.gateway.stats()).toMatchObject({
-      sharesReceived: 1,
-      backpressureEvents: 1,
-    });
 
     scorer.release.resolve();
-    const verdict = await client.nextType("verdict");
-    expect(verdict.payload).toMatchObject({
-      shareId: firstShareId,
-      status: "accepted",
-      duplicate: false,
-    });
-    const duplicate = await client.nextType("verdict");
-    expect(duplicate.payload).toMatchObject({
-      shareId: firstShareId,
-      status: "accepted",
-      duplicate: true,
-    });
-    await client.nextType("credit");
-    expect(scorer.calls).toBe(1);
-    expect(harness.gateway.stats()).toMatchObject({ pendingShares: 0, sharesReceived: 1 });
-  });
-
-  it("escalates repeated in-flight abuse to RATE_LIMITED and close 4005", async () => {
-    const identity = await createIdentity();
-    const scorer = new GatedScorer();
-    const harness = await startHarness({
-      jobSource: makeJobSource(makeJob()),
-      scorer,
-      maxInflightShares: 1,
-      refreshIntervalMs: 0,
-    });
-    const { client, jobId } = await openReady(harness.port, identity.token);
-
-    client.send("share", {
-      shareId: uuidv7(),
-      jobId,
-      nonce: "20",
-      solution: solution(40),
-    });
-    await scorer.entered.promise;
-
-    const overflowShare = (tag: number) => ({
-      shareId: uuidv7(),
-      jobId,
-      nonce: String(tag),
-      solution: solution(tag),
-    });
-    client.send("share", overflowShare(41));
-    const first = await client.nextType("error");
-    expect(first.payload).toMatchObject({ code: "BACKPRESSURE", retryable: true });
-
-    client.send("share", overflowShare(42));
-    const second = await client.nextType("error");
-    expect(second.payload).toMatchObject({ code: "RATE_LIMITED", retryable: true });
-
-    client.send("share", overflowShare(43));
-    const close = await client.nextType("close");
-    expect(close.payload).toMatchObject({ code: 4005 });
-    expect(await client.closed).toMatchObject({ code: 4005 });
+    const verdicts = new Set<string>();
+    for (let index = 0; index < count; index += 1) {
+      const verdict = await client.nextType("verdict");
+      const payload = verdict.payload;
+      if (
+        typeof payload !== "object" ||
+        payload === null ||
+        !("shareId" in payload) ||
+        typeof payload.shareId !== "string"
+      ) {
+        throw new Error("verdict payload is missing a shareId");
+      }
+      verdicts.add(payload.shareId);
+    }
+    expect(verdicts.size).toBe(count);
+    expect(scorer.calls).toBe(count);
   });
 
   it("turns a malformed scorer result into a recorded SHARE_INVALID rejection", async () => {
@@ -1796,30 +1781,6 @@ describeWithBun("GPP/1 session budgets", () => {
     });
   });
 
-  it("closes a persistent share flood with RATE_LIMITED and 4005", async () => {
-    const identity = await createIdentity();
-    const harness = await startHarness({
-      jobSource: makeJobSource(makeJob()),
-      scorer: new CountingScorer(),
-      sessionBudgets: { sharePerMinute: 1, shareAbuseStrikes: 2 },
-      refreshIntervalMs: 0,
-    });
-    const { client, jobId } = await openReady(harness.port, identity.token);
-    client.send("share", { shareId: uuidv7(), jobId, nonce: "1", solution: solution(30) });
-    await client.nextType("verdict");
-
-    client.send("share", { shareId: uuidv7(), jobId, nonce: "2", solution: solution(31) });
-    const firstLimit = await client.nextType("error");
-    expect(firstLimit.payload).toMatchObject({ code: "RATE_LIMITED", retryable: true });
-
-    client.send("share", { shareId: uuidv7(), jobId, nonce: "3", solution: solution(32) });
-    const persistent = await client.nextType("error");
-    expect(persistent.payload).toMatchObject({ code: "RATE_LIMITED" });
-    const close = await client.nextType("close");
-    expect(close.payload).toMatchObject({ code: 4005 });
-    expect(await client.closed).toMatchObject({ code: 4005 });
-  });
-
   it("counts malformed frames and closes the third with 4004", async () => {
     const harness = await startHarness({
       jobSource: makeJobSource(makeJob()),
@@ -2020,18 +1981,8 @@ describeWithBun("GPP/1 lane telemetry", () => {
       telemetryFlushMs: 20,
     });
 
-    const lane0 = await openReady(
-      harness.port,
-      identity.token,
-      ["gpp/hashrate-1"],
-      0,
-    );
-    const lane1 = await openReady(
-      harness.port,
-      identity.token,
-      ["gpp/hashrate-1"],
-      1,
-    );
+    const lane0 = await openReady(harness.port, identity.token, ["gpp/hashrate-1"], 0);
+    const lane1 = await openReady(harness.port, identity.token, ["gpp/hashrate-1"], 1);
     lane0.client.send("hashrate", hashrate(0, "job-a"));
     lane1.client.send("hashrate", hashrate(1, "job-b"));
 
@@ -2077,8 +2028,7 @@ describeWithBun("GPP/1 lane telemetry", () => {
       identity.rigId,
       (current) =>
         current.length === 1 &&
-        current[0]?.sessionId ===
-          (second.welcome.payload as { sessionId: string }).sessionId &&
+        current[0]?.sessionId === (second.welcome.payload as { sessionId: string }).sessionId &&
         current[0].devices.includes("gpu-1"),
     );
     expect(rows).toHaveLength(1);
@@ -2099,10 +2049,7 @@ describeWithBun("GPP/1 lane telemetry", () => {
     client.send("hashrate", hashrate(0, "job-a"));
     client.send("hashrate", hashrate(0, "job-b"));
 
-    const rows = await waitForTelemetry(
-      identity.rigId,
-      (current) => current[0]?.jobId === "job-b",
-    );
+    const rows = await waitForTelemetry(identity.rigId, (current) => current[0]?.jobId === "job-b");
     expect(rows).toHaveLength(1);
     expect(rows[0]?.hashesPerSecond).toBe("100.0");
     await client.close();

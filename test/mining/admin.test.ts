@@ -1,4 +1,4 @@
-import { inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { closeDatabase, db } from "../../src/db/client.ts";
@@ -105,6 +105,9 @@ describe("admin mining overview", () => {
     const pending = overview.identities.find((entry) => entry.identity === identities.pending);
     expect(accepted).toMatchObject({ epoch, jobs: 1, shares: 1, qualified: 1 });
     expect(pending).toMatchObject({ epoch, jobs: 1, shares: 1, qualified: 0 });
+    expect(accepted?.lanes).toHaveLength(1);
+    expect(accepted?.lanes[0]).toMatchObject({ lane: 0 });
+    expect(accepted?.lanes[0]?.jobId).toEqual(expect.any(String));
     expect(accepted?.minScore).toBe("5");
     expect(pending?.maxScore).toBe("15");
 
@@ -132,5 +135,34 @@ describe("admin mining overview", () => {
     const overview = await readAdminMiningOverview(null);
     expect(overview.epoch).toBeGreaterThanOrEqual(epoch);
     expect(Number.isInteger(overview.epoch)).toBe(true);
+  });
+
+  it("prefers the job identity mapping and falls back to the provider submission", async () => {
+    const userId = `ops-fallback-${uuidv7()}`;
+    userIds.push(userId);
+    const submittedIdentity = `SUBMITTED${uuidv7().replaceAll("-", "").slice(0, 20)}`;
+    const mappedIdentity = `MAPPED${uuidv7().replaceAll("-", "").slice(0, 20)}`;
+    const seeded = await seedShare({
+      userId,
+      identity: submittedIdentity,
+      epoch,
+      score: 25,
+      verdictStatus: "accepted",
+    });
+
+    await db
+      .update(providerJobIdentities)
+      .set({ identity: mappedIdentity })
+      .where(eq(providerJobIdentities.jobId, seeded.jobId));
+    const mapped = await readAdminMiningOverview(epoch);
+    expect(
+      mapped.candidates.find((candidate) => candidate.shareId === seeded.shareId)?.identity,
+    ).toBe(mappedIdentity);
+
+    await db.delete(providerJobIdentities).where(eq(providerJobIdentities.jobId, seeded.jobId));
+    const fallback = await readAdminMiningOverview(epoch);
+    expect(
+      fallback.candidates.find((candidate) => candidate.shareId === seeded.shareId)?.identity,
+    ).toBe(submittedIdentity);
   });
 });

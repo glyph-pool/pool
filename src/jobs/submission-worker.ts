@@ -426,6 +426,25 @@ export class ProviderSubmissionWorker {
       });
       return "finalized";
     }
+    // Provider "record" means a new best for the identity. A child that does
+    // not strictly beat its re-rated parent cannot be a new best; submitting it
+    // only produces unscorable/accepted-uncommitted noise.
+    if (
+      !isRootParent({ tick: candidate.parentTick, index: candidate.parentIndex }) &&
+      candidate.parentScore !== null &&
+      candidate.parentShift !== null &&
+      candidate.score !== null &&
+      candidate.shift !== null &&
+      (candidate.shift < candidate.parentShift ||
+        (candidate.shift === candidate.parentShift && candidate.score >= candidate.parentScore))
+    ) {
+      await this.#finalize(candidate, now, {
+        status: "rejected",
+        reasonCode: "PARENT_NOT_BEATEN",
+        providerScore: candidate.parentScore,
+      });
+      return "finalized";
+    }
     if (
       candidate.score > BigInt(Number.MAX_SAFE_INTEGER) ||
       !Number.isInteger(candidate.shift) ||

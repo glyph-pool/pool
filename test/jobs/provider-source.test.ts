@@ -575,7 +575,7 @@ describe("ProviderJobSource", () => {
     expect(stored?.job.parent).toMatchObject({ tick: node.selfTick, shift: 5 });
   });
 
-  it("prefers a parent with shift headroom over a capped higher-shift node", async () => {
+  it("prefers the record tip even at the shift ceiling", async () => {
     clock = 8_100_000;
     const instance = await provider();
     const userId = newUser();
@@ -609,10 +609,10 @@ describe("ProviderJobSource", () => {
 
     const result = await source(instance).snapshotFor({ userId, rigId: "rig-headroom" });
     expect(result.job?.parent).toMatchObject({
-      tick: headroom.selfTick,
-      index: headroom.selfIndex,
-      shift: 5,
-      score: 400n,
+      tick: capped.selfTick,
+      index: capped.selfIndex,
+      shift: 6,
+      score: 10n,
     });
     if (result.job) rememberJob(result.job);
   });

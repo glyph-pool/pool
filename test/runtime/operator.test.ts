@@ -1,9 +1,14 @@
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { uuidv7 } from "uuidv7";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { closeDatabase, db } from "../../src/db/client.ts";
 import { user } from "../../src/db/schema.ts";
-import { providerJobIdentities, providerSubmissions } from "../../src/jobs/schema.ts";
+import {
+  providerIdentityLeases,
+  providerJobIdentities,
+  providerSubmissions,
+  rigTelemetry,
+} from "../../src/jobs/schema.ts";
 import { jobs, shares, verdicts } from "../../src/mining/schema.ts";
 import { createRig } from "../../src/rigs/index.ts";
 import { readOperatorStatus } from "../../src/runtime/operator.ts";
@@ -68,6 +73,8 @@ afterAll(async () => {
   const shareIds = [older.shareId, latest.shareId];
   await db.delete(providerSubmissions).where(inArray(providerSubmissions.shareId, shareIds));
   await db.delete(verdicts).where(inArray(verdicts.shareId, shareIds));
+  await db.delete(rigTelemetry).where(eq(rigTelemetry.rigId, rigId));
+  await db.delete(providerIdentityLeases).where(eq(providerIdentityLeases.rigId, rigId));
   await db.delete(shares).where(eq(shares.userId, userId));
   await db.delete(providerJobIdentities).where(eq(providerJobIdentities.userId, userId));
   await db.delete(jobs).where(eq(jobs.userId, userId));
@@ -145,5 +152,73 @@ describe("operator share diagnostics", () => {
     expect(serialized).not.toContain(rigToken);
     expect(serialized).not.toContain("tokenHash");
     expect(serialized).not.toContain("https://");
+  });
+});
+
+describe("operator lane telemetry", () => {
+  it("exposes every live lane and reports null as a job-id disagreement", async () => {
+    const now = new Date();
+    const laneIdentities = [
+      `LANE0${uuidv7().replaceAll("-", "").slice(0, 20)}`,
+      `LANE1${uuidv7().replaceAll("-", "").slice(0, 20)}`,
+    ];
+    await db.insert(rigTelemetry).values([
+      {
+        rigId,
+        lane: 0,
+        epoch,
+        sampledAt: now,
+        windowMs: 5_000,
+        hashesPerSecond: "100.5",
+        devices: "[]",
+        jobId: "lane-job-0",
+        state: "running",
+        updatedAt: now,
+      },
+      {
+        rigId,
+        lane: 1,
+        epoch,
+        sampledAt: now,
+        windowMs: 5_000,
+        hashesPerSecond: "200.5",
+        devices: "[]",
+        jobId: "lane-job-1",
+        state: "running",
+        updatedAt: now,
+      },
+    ]);
+    await db.insert(providerIdentityLeases).values(
+      laneIdentities.map((identity, lane) => ({
+        identity,
+        epoch,
+        rigId,
+        lane,
+        userId,
+        leasedAt: now,
+        expiresAt: new Date(now.getTime() + 60_000),
+      })),
+    );
+
+    const first = await readOperatorStatus(epoch);
+    const firstRow = first.telemetry.find((row) => row.rigId === rigId);
+    expect(firstRow?.lanes.map((lane) => lane.lane)).toEqual([0, 1]);
+    expect(firstRow?.lanes.map((lane) => lane.identity)).toEqual(laneIdentities);
+    expect(firstRow?.lanes.map((lane) => lane.jobId)).toEqual(["lane-job-0", "lane-job-1"]);
+    expect(firstRow?.jobId).toBe("multiple");
+
+    await db
+      .update(rigTelemetry)
+      .set({ jobId: null, updatedAt: new Date() })
+      .where(and(eq(rigTelemetry.rigId, rigId), eq(rigTelemetry.lane, 1)));
+    const second = await readOperatorStatus(epoch);
+    expect(second.telemetry.find((row) => row.rigId === rigId)?.jobId).toBe("multiple");
+
+    await db
+      .update(rigTelemetry)
+      .set({ jobId: null, updatedAt: new Date() })
+      .where(and(eq(rigTelemetry.rigId, rigId), eq(rigTelemetry.lane, 0)));
+    const third = await readOperatorStatus(epoch);
+    expect(third.telemetry.find((row) => row.rigId === rigId)?.jobId).toBeNull();
   });
 });

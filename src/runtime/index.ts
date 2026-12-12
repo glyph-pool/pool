@@ -17,6 +17,7 @@ export {
   type MiningRuntimeProviderFeedStatus,
   type MiningRuntimeStatus,
   type MiningRuntimeStatusPatch,
+  type MiningShareQueueObservability,
   publicMiningStatus,
   readMiningObservability,
   resetMiningRuntimeStatus,

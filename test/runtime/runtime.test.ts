@@ -8,15 +8,20 @@ import { user } from "../../src/db/schema.ts";
 import { registerMiningRoutes, type TaskArtifactStore } from "../../src/mining/artifacts.ts";
 import { sha256Hex } from "../../src/mining/hash.ts";
 import {
+  createMemoryShareQueue,
   createMiningGateway,
+  createShareQueueWorker,
   type GppSocketData,
   type JobSource,
   type MiningJob,
+  miningStore,
+  type ShareQueueWorker,
   type ShareScorer,
   type ShareScoringInput,
 } from "../../src/mining/index.ts";
 import { jobs, shares } from "../../src/mining/schema.ts";
 import {
+  DEFAULT_SHARE_DEADLINE_GRACE_MS,
   decodeMessage,
   type Envelope,
   encodeMessage,
@@ -173,6 +178,7 @@ class TestClient {
 
 const servers: Bun.Server<GppSocketData>[] = [];
 const clients: WebSocket[] = [];
+const workers: ShareQueueWorker[] = [];
 const userIds: string[] = [];
 
 async function createIdentity(): Promise<{ userId: string; token: string }> {
@@ -190,6 +196,7 @@ async function createIdentity(): Promise<{ userId: string; token: string }> {
 }
 
 afterEach(async () => {
+  for (const worker of workers.splice(0)) worker.stop();
   for (const ws of clients.splice(0)) {
     try {
       ws.close();
@@ -221,11 +228,24 @@ describeWithBun("runtime HTTP and GPP wiring", () => {
 
     const job = makeJob();
     const scorer = new StubScorer();
+    const queue = createMemoryShareQueue();
     const gateway = createMiningGateway({
       jobSource: makeJobSource(job),
-      scorer,
+      shareQueue: queue,
       allowedOrigins: ["https://pool.glyphq.org"],
     });
+    const worker = createShareQueueWorker({
+      queue,
+      store: miningStore,
+      scorer,
+      sink: gateway,
+      shareDeadlineGraceMs: DEFAULT_SHARE_DEADLINE_GRACE_MS,
+      retryDelayMs: 0,
+      log: () => {},
+      logError: () => {},
+    });
+    worker.start();
+    workers.push(worker);
     const server = Bun.serve({
       port: 0,
       fetch: createServerFetch((request) => http.fetch(request), gateway),
@@ -352,6 +372,7 @@ describe("mining runtime configuration", () => {
       env: parsed,
       dependencies: {
         artifactStore: new MemoryArtifactStore(),
+        shareQueue: createMemoryShareQueue(),
         scorerClient: {
           ready: async () =>
             ready

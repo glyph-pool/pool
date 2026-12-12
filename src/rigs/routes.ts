@@ -178,6 +178,14 @@ function serializeRig(
                   state: rig.telemetry.state,
                   errorCode: rig.telemetry.errorCode,
                   errorMessage: rig.telemetry.errorMessage,
+                  lanes: rig.telemetry.lanes.map((lane) => ({
+                    lane: lane.lane,
+                    identity: lane.identity,
+                    jobId: lane.jobId,
+                    state: lane.state,
+                    hashesPerSecond: lane.hashesPerSecond,
+                    updatedAt: lane.updatedAt.toISOString(),
+                  })),
                 },
         }),
   };

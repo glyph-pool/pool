@@ -69,36 +69,26 @@ describe("bpp9000 rating policy", () => {
     expect(result).toEqual({ ok: true });
   });
 
-  it("rejects a non-root child that does not beat its parent re-rated on the task", () => {
+  it("treats parent comparison as ranking, not validity", () => {
+    // The provider accepts any child that clears the frame-0 floor; parent
+    // comparison only affects tree ranking and credit.
+    for (const shift of [1, 2]) {
+      expect(
+        evaluateShareRating({
+          score: 100n,
+          shift,
+          shiftLimit: 6,
+          threshold: 4_350n,
+          parent: { score: 100n, shift: 2 },
+          parentIsRoot: false,
+          jobParentShift: 2,
+        }),
+      ).toEqual({ ok: true });
+    }
     expect(
       evaluateShareRating({
         score: 100n,
         shift: 2,
-        shiftLimit: 6,
-        threshold: 4_350n,
-        parent: { score: 100n, shift: 2 },
-        parentIsRoot: false,
-        jobParentShift: 2,
-      }),
-    ).toEqual({ ok: false, reason: "PARENT_NOT_BEATEN" });
-    expect(
-      evaluateShareRating({
-        score: 100n,
-        shift: 1,
-        shiftLimit: 6,
-        threshold: 4_350n,
-        parent: { score: 100n, shift: 2 },
-        parentIsRoot: false,
-        jobParentShift: 2,
-      }),
-    ).toEqual({ ok: false, reason: "PARENT_NOT_BEATEN" });
-  });
-
-  it("fails closed when the parent-on-task rating is missing", () => {
-    expect(
-      evaluateShareRating({
-        score: 100n,
-        shift: 3,
         shiftLimit: 6,
         threshold: 4_350n,
         parent: undefined,
@@ -106,19 +96,6 @@ describe("bpp9000 rating policy", () => {
         jobParentShift: 2,
       }),
     ).toEqual({ ok: false, reason: "PARENT_RATING_UNAVAILABLE" });
-    // A parent re-rated at a different shift is compared at that shift; the
-    // job's starting shift is a replay seed, not an equality contract.
-    expect(
-      evaluateShareRating({
-        score: 100n,
-        shift: 3,
-        shiftLimit: 6,
-        threshold: 4_350n,
-        parent: { score: 900n, shift: 1 },
-        parentIsRoot: false,
-        jobParentShift: 2,
-      }),
-    ).toEqual({ ok: true });
   });
 
   it("rejects a shift above the anchor limit and a missing shift", () => {

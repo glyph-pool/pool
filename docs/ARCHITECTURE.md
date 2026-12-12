@@ -135,8 +135,14 @@ Key properties:
   immutable submit payload (epoch, identity, parent, anchor, claimed score, and the full 32-byte
   solution as the provider nonce); the provider returns its own dedup reference, which the pool
   stores for receipt lookup. The client `shareId` is not the provider key.
-- **Backpressure.** The server advertises `maxInflightShares` in `welcome`; the gateway rejects an
-  excess share with retryable `BACKPRESSURE` without closing the session. `credit` snapshots are
+- **Share queue.** The websocket handler validates the envelope, deduplicates by client share id and
+  full solution, proves job ownership, and enqueues a compact task on the Redis-backed durable
+  queue; it never scores inline. A bounded worker pool (`SHARE_QUEUE_CONCURRENCY`, default 8)
+  reloads the job, re-checks deadline/grace and durable cancellation, scores through the pool
+  scorer, applies the same floor/shift gate, records the verdict, and pushes it to the live
+  session. A disconnected miner gets the stored verdict on resume replay. `welcome.limits.maxInflightShares`
+  remains the miner's advertised window, while the pool absorbs bursts in the durable queue instead
+  of rejecting them with `BACKPRESSURE`. `credit` snapshots are
   computed from stored verdicts; provisional pool acceptance is not published as
   `pendingScore` because the score is an error count and provider credit is a separate mapping.
 - **Task artifacts.** ANN is transported as raw bytes in the job message. Larger task data is

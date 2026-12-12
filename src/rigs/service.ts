@@ -1,6 +1,6 @@
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/client.ts";
-import { type RigTelemetryRow, rigTelemetry } from "../jobs/schema.ts";
+import { providerIdentityLeases, type RigTelemetryRow, rigTelemetry } from "../jobs/schema.ts";
 import { type AccountingMode, resolveRigModes } from "../ledger/service.ts";
 import {
   type HashrateDevice,
@@ -20,6 +20,16 @@ export interface RigSummary {
   rotatedAt: Date | null;
 }
 
+/** One miner lane's latest assignment, with the identity leased to it. */
+export interface RigTelemetryLane {
+  lane: number;
+  identity: string | null;
+  jobId: string | null;
+  state: string | null;
+  hashesPerSecond: string;
+  updatedAt: Date;
+}
+
 export interface RigTelemetrySummary {
   epoch: number;
   sampledAt: Date;
@@ -34,6 +44,8 @@ export interface RigTelemetrySummary {
   state: string | null;
   errorCode: string | null;
   errorMessage: string | null;
+  /** Live lanes only, sorted by lane. Empty when no lane reported within 10 s. */
+  lanes: RigTelemetryLane[];
 }
 
 /** A rig listing row plus the effective mode for that rig. */
@@ -99,9 +111,7 @@ export async function createRig(userId: string, name: string): Promise<IssuedRig
 const TELEMETRY_LIVE_MS = 10_000;
 const TELEMETRY_DEVICE_MS = 300_000;
 
-function aggregateShares(
-  rows: readonly RigTelemetryRow[],
-): RigTelemetrySummary["shares"] {
+function aggregateShares(rows: readonly RigTelemetryRow[]): RigTelemetrySummary["shares"] {
   let submitted = 0;
   let accepted = 0;
   let rejected = 0;
@@ -132,15 +142,15 @@ function aggregateShares(
 export function aggregateRigTelemetryRows(
   rows: readonly RigTelemetryRow[],
   at: number = Date.now(),
+  identityByLane?: ReadonlyMap<string, string>,
 ): RigTelemetrySummary | null {
   if (rows.length === 0) return null;
   const candidates = rows.filter((row) => row.updatedAt.getTime() >= at - TELEMETRY_DEVICE_MS);
   if (candidates.length === 0) return null;
   const live = candidates.filter((row) => row.updatedAt.getTime() >= at - TELEMETRY_LIVE_MS);
-  const latest =
-    (live.length > 0 ? live : candidates).reduce((left, right) =>
-      right.updatedAt > left.updatedAt ? right : left,
-    );
+  const latest = (live.length > 0 ? live : candidates).reduce((left, right) =>
+    right.updatedAt > left.updatedAt ? right : left,
+  );
 
   let hashes = 0;
   for (const row of live) {
@@ -164,14 +174,20 @@ export function aggregateRigTelemetryRows(
       : liveJobIds.every((value) => value === firstJobId)
         ? firstJobId
         : "multiple";
-  const liveError = live.find(
-    (row) => row.errorCode !== null || row.errorMessage !== null,
-  );
-  const latestError = candidates.find(
-    (row) => row.errorCode !== null || row.errorMessage !== null,
-  );
+  const liveError = live.find((row) => row.errorCode !== null || row.errorMessage !== null);
+  const latestError = candidates.find((row) => row.errorCode !== null || row.errorMessage !== null);
   const anyError = liveError !== undefined;
   const anyRunning = live.some((row) => row.state === "running");
+  const lanes: RigTelemetryLane[] = [...live]
+    .sort((left, right) => left.lane - right.lane)
+    .map((row) => ({
+      lane: row.lane,
+      identity: identityByLane?.get(`${row.lane}:${row.epoch}`) ?? null,
+      jobId: row.jobId,
+      state: row.state,
+      hashesPerSecond: row.hashesPerSecond,
+      updatedAt: row.updatedAt,
+    }));
 
   return {
     epoch: latest.epoch,
@@ -189,6 +205,7 @@ export function aggregateRigTelemetryRows(
     state: anyError ? "error" : anyRunning ? "running" : latest.state,
     errorCode: (anyError ? liveError : latestError)?.errorCode ?? null,
     errorMessage: (anyError ? liveError : latestError)?.errorMessage ?? null,
+    lanes,
   };
 }
 
@@ -202,20 +219,53 @@ export async function listRigs(userId: string): Promise<RigListing[]> {
 
   const ids = rows.map((row) => row.id);
   const modes = await resolveRigModes(userId, ids);
-  const telemetry = ids.length
-    ? await db.select().from(rigTelemetry).where(inArray(rigTelemetry.rigId, ids))
-    : [];
+  const telemetry: RigTelemetryRow[] = [];
+  const leases: { rigId: string; lane: number; epoch: number; identity: string }[] = [];
+  if (ids.length > 0) {
+    const [telemetryRows, leaseRows] = await Promise.all([
+      db.select().from(rigTelemetry).where(inArray(rigTelemetry.rigId, ids)),
+      db
+        .select({
+          rigId: providerIdentityLeases.rigId,
+          lane: providerIdentityLeases.lane,
+          epoch: providerIdentityLeases.epoch,
+          identity: providerIdentityLeases.identity,
+        })
+        .from(providerIdentityLeases)
+        .where(
+          and(
+            inArray(providerIdentityLeases.rigId, ids),
+            gt(providerIdentityLeases.expiresAt, new Date()),
+          ),
+        )
+        .orderBy(desc(providerIdentityLeases.leasedAt)),
+    ]);
+    telemetry.push(...telemetryRows);
+    leases.push(...leaseRows);
+  }
   const telemetryByRig = new Map<string, RigTelemetryRow[]>();
   for (const row of telemetry) {
     const list = telemetryByRig.get(row.rigId) ?? [];
     list.push(row);
     telemetryByRig.set(row.rigId, list);
   }
+  // Leases are ordered newest first, so the first row per lane/epoch wins.
+  const identityByRig = new Map<string, Map<string, string>>();
+  for (const lease of leases) {
+    const rigIdentities = identityByRig.get(lease.rigId) ?? new Map<string, string>();
+    const key = `${lease.lane}:${lease.epoch}`;
+    if (!rigIdentities.has(key)) rigIdentities.set(key, lease.identity);
+    identityByRig.set(lease.rigId, rigIdentities);
+  }
   const at = Date.now();
   return rows.map((row) => ({
     ...row,
     mode: modes.get(row.id) ?? "pplns",
-    telemetry: aggregateRigTelemetryRows(telemetryByRig.get(row.id) ?? [], at),
+    telemetry: aggregateRigTelemetryRows(
+      telemetryByRig.get(row.id) ?? [],
+      at,
+      identityByRig.get(row.id),
+    ),
   }));
 }
 

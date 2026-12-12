@@ -319,6 +319,9 @@ export const sharePayloadSchema = z.object({
     "must be the full 32-byte Qubic nonce for bpp9000",
   ),
   hashrate: z.object({ hashesPerSecond: decimalFraction }).optional(),
+  /** Miner-local rating; used only to admit record-eligible shares to scoring. */
+  score: decimal.optional(),
+  shift: z.number().int().min(0).max(168).optional(),
 });
 
 export const hashratePayloadSchema = hashrateSchema;

@@ -135,6 +135,15 @@ export interface MiningStore {
    * store cancels a job whose grace already lapsed at read time.
    */
   getJob(userId: string, jobId: string, now?: number): Promise<StoredJob | null>;
+  /** Durably retire a job the pool will no longer accept shares for. */
+  cancelJob(
+    userId: string,
+    jobId: string,
+    reason: "expired" | "epoch_closed" | "draining",
+    at?: number,
+  ): Promise<void>;
+  /** Mark a replaced job; `graceUntil` stays whatever the provider set. */
+  markSuperseded(userId: string, jobId: string, at?: number): Promise<void>;
   findShareByClientId(userId: string, clientShareId: string): Promise<StoredShare | null>;
   findShareBySolution(jobId: string, solutionHash: Uint8Array): Promise<StoredShare | null>;
   recordShare(input: RecordShareInput): Promise<StoredShare>;
@@ -330,11 +339,7 @@ export class PostgresMiningStore implements MiningStore {
     // A superseded job accepts shares only through its grace window. Once the
     // window lapses, cancel it here so processShare reports the normal reason
     // instead of relying on a later provider refresh.
-    if (
-      row.cancelledAt === null &&
-      row.graceUntil !== null &&
-      row.graceUntil.getTime() < at
-    ) {
+    if (row.cancelledAt === null && row.graceUntil !== null && row.graceUntil.getTime() < at) {
       const cancelReason = row.deadlineAt.getTime() <= at ? "expired" : "replaced";
       const cancelledAt = new Date(at);
       await this.#database
@@ -345,6 +350,32 @@ export class PostgresMiningStore implements MiningStore {
       row.cancelReason = cancelReason;
     }
     return mapJob(row);
+  }
+
+  async cancelJob(
+    userId: string,
+    jobId: string,
+    reason: "expired" | "epoch_closed" | "draining",
+    at = Date.now(),
+  ): Promise<void> {
+    await this.#database
+      .update(jobs)
+      .set({ cancelledAt: new Date(at), cancelReason: reason })
+      .where(and(eq(jobs.id, jobId), eq(jobs.userId, userId), isNull(jobs.cancelledAt)));
+  }
+
+  async markSuperseded(userId: string, jobId: string, at = Date.now()): Promise<void> {
+    await this.#database
+      .update(jobs)
+      .set({ supersededAt: new Date(at) })
+      .where(
+        and(
+          eq(jobs.id, jobId),
+          eq(jobs.userId, userId),
+          isNull(jobs.supersededAt),
+          isNull(jobs.cancelledAt),
+        ),
+      );
   }
 
   async findShareByClientId(userId: string, clientShareId: string): Promise<StoredShare | null> {

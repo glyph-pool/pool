@@ -122,7 +122,7 @@ Production additionally requires:
 Mining activation requires all four of `PROVIDER_BASE_URL`, `PROVIDER_API_TOKEN`, `SCORER_URL` and
 `PUBLIC_API_BASE_URL`. Missing any of them keeps the API up in a degraded state. Optional tuning:
 `PORT=4000`, `DATABASE_POOL_MAX=10`, `SCORER_TIMEOUT_MS=20000`, `SCORER_READY_TIMEOUT_MS=2000`,
-`SCORER_READY_CACHE_MS=5000`, `MINING_UNCOMMITTED_TIMEOUT_MS=3600000`, `ADMIN_USER_IDS`,
+`SCORER_READY_CACHE_MS=5000`, `SHARE_QUEUE_CONCURRENCY=8`, `MINING_UNCOMMITTED_TIMEOUT_MS=3600000`, `ADMIN_USER_IDS`,
 `TRUSTED_PROXY_CIDRS`, and `METRICS_TOKEN` (the bearer token required by `GET /metrics`; when it is
 empty, the route returns `404`). `COOKIE_DOMAIN` is preferred empty (host-only); production also
 accepts exactly `.pool.glyphq.org`.

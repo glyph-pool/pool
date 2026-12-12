@@ -1,5 +1,11 @@
 import { sql } from "../db/client.ts";
 
+export type AdminMiningLane = {
+  lane: number;
+  rigId: string;
+  jobId: string;
+};
+
 export type AdminMiningIdentity = {
   identity: string;
   epoch: number;
@@ -13,6 +19,8 @@ export type AdminMiningIdentity = {
   providerQualified: boolean;
   live: boolean;
   node: string | null;
+  /** Latest job per lane for this identity, sorted by lane. */
+  lanes: AdminMiningLane[];
 };
 
 export type AdminMiningCandidate = {
@@ -64,6 +72,7 @@ type IdentityRow = {
   provider_qualified: boolean;
   live: boolean;
   node: string | null;
+  lanes: { lane: number; rigId: string; jobId: string }[] | null;
 };
 
 type CandidateRow = {
@@ -186,15 +195,28 @@ export async function readAdminMiningOverview(
         max(s.score)::text as max_score,
         pa.qualified as provider_qualified,
         pa.live,
-        pa.node
+        pa.node,
+        lanes.lanes
       from provider_assignments pa
       left join provider_job_identities pji
         on pji.identity = pa.identity and pji.epoch = pa.epoch
       left join jobs j on j.id = pji.job_id and j.epoch = pa.epoch
       left join shares s on s.job_id = pji.job_id
       left join provider_submissions ps on ps.share_id = s.id
+      left join lateral (
+        select jsonb_agg(
+          jsonb_build_object('lane', x.lane, 'rigId', x.rig_id, 'jobId', x.job_id)
+          order by x.lane
+        ) as lanes
+        from (
+          select distinct on (p.lane) p.lane, p.rig_id, p.job_id
+          from provider_job_identities p
+          where p.identity = pa.identity and p.epoch = pa.epoch
+          order by p.lane, p.created_at desc
+        ) x
+      ) lanes on true
       where pa.epoch = ${epoch}
-      group by pa.identity, pa.epoch, pa.qualified, pa.live, pa.node
+      group by pa.identity, pa.epoch, pa.qualified, pa.live, pa.node, lanes.lanes
       order by provider_qualified desc, shares desc, pa.identity
       limit 200
     `,
@@ -202,7 +224,7 @@ export async function readAdminMiningOverview(
       select
         s.id as share_id,
         s.job_id,
-        ps.identity,
+        coalesce(pji.identity, ps.identity) as identity,
         s.user_id,
         s.status,
         s.final,
@@ -213,6 +235,7 @@ export async function readAdminMiningOverview(
         s.received_at
       from shares s
       join jobs j on j.id = s.job_id
+      left join provider_job_identities pji on pji.job_id = s.job_id
       left join provider_submissions ps on ps.share_id = s.id
       where j.epoch = ${epoch}
       order by s.received_at desc
@@ -243,6 +266,13 @@ export async function readAdminMiningOverview(
     providerQualified: Boolean(row.provider_qualified),
     live: Boolean(row.live),
     node: row.node,
+    lanes: Array.isArray(row.lanes)
+      ? row.lanes.map((lane) => ({
+          lane: Number(lane.lane),
+          rigId: lane.rigId,
+          jobId: lane.jobId,
+        }))
+      : [],
   }));
 
   const candidates = candidateRows.map((row) => ({

@@ -1134,7 +1134,7 @@ export const openApiDocument = {
       },
       RigTelemetry: {
         type: "object",
-        required: ["epoch", "sampledAt", "windowMs", "hashesPerSecond", "devices"],
+        required: ["epoch", "sampledAt", "windowMs", "hashesPerSecond", "devices", "lanes"],
         properties: {
           epoch: { type: "integer" },
           sampledAt: { type: "string", format: "date-time" },
@@ -1182,6 +1182,25 @@ export const openApiDocument = {
               rejected: { type: "integer", minimum: 0 },
             },
           },
+          lanes: {
+            type: "array",
+            description:
+              "Live lanes (reported within 10 s), sorted by lane. Identity comes from the active " +
+              "lease for that lane and epoch; an empty array means no live lane.",
+            items: { $ref: "#/components/schemas/RigTelemetryLane" },
+          },
+        },
+      },
+      RigTelemetryLane: {
+        type: "object",
+        required: ["lane", "hashesPerSecond", "updatedAt"],
+        properties: {
+          lane: { type: "integer", minimum: 0 },
+          identity: { type: ["string", "null"] },
+          jobId: { type: ["string", "null"] },
+          state: { type: ["string", "null"] },
+          hashesPerSecond: { type: "string" },
+          updatedAt: { type: "string", format: "date-time" },
         },
       },
       MinerTelemetryDetails: {
@@ -1537,6 +1556,39 @@ export const openApiDocument = {
         required: ["generatedAt", "shareDiagnostics"],
         properties: {
           generatedAt: { type: "string", format: "date-time" },
+          telemetry: {
+            type: "array",
+            description:
+              "Per-rig telemetry aggregate; `lanes` exposes each live lane's identity and job.",
+            items: {
+              type: "object",
+              required: ["rigId", "rigName", "lanes"],
+              properties: {
+                rigId: { type: "string", format: "uuid" },
+                rigName: { type: "string" },
+                state: { type: ["string", "null"] },
+                backend: { type: ["string", "null"] },
+                threads: { type: ["integer", "null"] },
+                hashesPerSecond: { type: ["string", "null"] },
+                epoch: { type: ["integer", "null"] },
+                jobId: {
+                  type: ["string", "null"],
+                  description:
+                    "Job id when every live lane agrees (null only when all agree on null); " +
+                    "the literal `multiple` when any lane disagrees.",
+                },
+                accepted: { type: ["integer", "null"] },
+                rejected: { type: ["integer", "null"] },
+                updatedAt: { type: ["string", "null"], format: "date-time" },
+                lastSeenAt: { type: ["string", "null"], format: "date-time" },
+                revokedAt: { type: ["string", "null"], format: "date-time" },
+                lanes: {
+                  type: "array",
+                  items: { $ref: "#/components/schemas/RigTelemetryLane" },
+                },
+              },
+            },
+          },
           shareDiagnostics: {
             type: "object",
             required: ["epoch", "rigs"],

@@ -473,6 +473,60 @@ export function renderMetrics(registry: MetricsRegistry, snapshot: MetricsSnapsh
     );
   }
 
+  const shareQueue = observability.shareQueue;
+  if (shareQueue) {
+    samples.push(
+      {
+        name: "glyph_pool_share_queue_depth",
+        help: "Durable share queue entries by list state.",
+        labels: { state: "ready" },
+        value: shareQueue.ready,
+      },
+      {
+        name: "glyph_pool_share_queue_depth",
+        help: "Durable share queue entries by list state.",
+        labels: { state: "processing" },
+        value: shareQueue.processing,
+      },
+      {
+        name: "glyph_pool_share_queue_depth",
+        help: "Durable share queue entries by list state.",
+        labels: { state: "dead" },
+        value: shareQueue.dead,
+      },
+      {
+        name: "glyph_pool_share_queue_tasks",
+        help: "Share queue task outcomes since worker start.",
+        labels: { state: "claimed" },
+        value: shareQueue.claimed,
+      },
+      {
+        name: "glyph_pool_share_queue_tasks",
+        help: "Share queue task outcomes since worker start.",
+        labels: { state: "completed" },
+        value: shareQueue.completed,
+      },
+      {
+        name: "glyph_pool_share_queue_tasks",
+        help: "Share queue task outcomes since worker start.",
+        labels: { state: "retried" },
+        value: shareQueue.retried,
+      },
+      {
+        name: "glyph_pool_share_queue_tasks",
+        help: "Share queue task outcomes since worker start.",
+        labels: { state: "dead_lettered" },
+        value: shareQueue.deadLettered,
+      },
+      {
+        name: "glyph_pool_share_queue_errors",
+        help: "Share queue worker errors since start.",
+        labels: {},
+        value: shareQueue.errors,
+      },
+    );
+  }
+
   if (runtime.scorer.ready !== null) {
     samples.push({
       name: "glyph_pool_mining_scorer_ready",

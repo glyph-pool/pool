@@ -95,6 +95,8 @@ const envSchema = z.object({
   SCORER_READY_CACHE_MS: nonNegativeInteger(5_000),
   /** Optional read-only Glyph API origin; empty disables network data. */
   GLYPH_API_URL: publicApiOrigin,
+  /** Parallel share-verification workers; each claims one durable queue task. */
+  SHARE_QUEUE_CONCURRENCY: positiveInteger(8),
   /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
   MINING_UNCOMMITTED_TIMEOUT_MS: nonNegativeInteger(3_600_000),
   ADMIN_USER_IDS: adminUserIds,

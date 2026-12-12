@@ -43,7 +43,7 @@ suite (the fixtures are read from the sibling `protocol` checkout, never copied 
 | No compression | `permessage-deflate` disabled |
 | Subprotocol `gpp.v1` | Selected when offered; browsers with a foreign `Origin` are rejected with 403 before upgrade |
 | Heartbeat 15 s / 45 s | Control ping plus application `ping`/`pong`, negotiated in `welcome` |
-| Max 8 inflight shares | `welcome.limits.maxInflightShares`; excess rejected with `BACKPRESSURE` |
+| Durable share queue | `welcome.limits.maxInflightShares` bounds the miner's window; accepted shares are verified asynchronously from a Redis queue |
 
 ## 3. Sessions and handshake
 
@@ -185,10 +185,13 @@ constraint on `(job_id, solution_hash)`. Distinct solutions may share a hint.
 
 ## 8. Backpressure and credit
 
-- The pool advertises `maxInflightShares` in `welcome`; the default is 8.
-- Exceeding the window, share rate or temporary capacity rejects the individual share with
-  `BACKPRESSURE` (retryable, with `retryAfterMs`); it does not close the session.
-- Repeated abuse escalates to `RATE_LIMITED` then close 4005.
+- The pool advertises `maxInflightShares` in `welcome`; the default is 8. The miner bounds its own
+  window with it.
+- Accepted shares are written to a durable Redis queue and verified by a worker pool, so the
+  websocket read path never waits for the CPU scorer and a burst is not rejected for volume. The
+  pool sends no provisional verdict until the worker records it.
+- If the queue is unavailable the share fails closed with retryable `SCORER_UNAVAILABLE`; it is
+  never silently accepted.
 - `credit` reports settled and pending credit so miners can display earnings; it is not a promise of
   on-chain balance.
 - During provider degradation the pool stops issuing new jobs, keeps sessions alive where possible,

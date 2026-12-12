@@ -1438,16 +1438,10 @@ export class ProviderJobSource implements JobSource {
     const nodes = await this.#treeNodes(state, seed, anchorTick);
     if (nodes === null) return null;
     if (nodes.length === 0) {
-      // A fresh identity needs exactly one virtual-root job to create its first
-      // tree node. After that first attempt it must descend; re-rooting the same
-      // identity every refresh burns the shared epoch budget and never advances
-      // the tree. Operator pins are exempt so a pinned identity can be retried.
-      if (
-        !this.#pinnedIdentities.has(seed.identity) &&
-        (this.#identityUsage.get(seed.identity) ?? 0) > 0
-      ) {
-        return null;
-      }
+      // Known-tree identities are leased first. A lane that cannot get one
+      // still bootstraps an empty identity from the virtual root: leaving the
+      // GPU idle is strictly worse than a low-probability root job. Once the
+      // identity has a tree it descends normally.
       return {
         tick: ROOT_SENTINEL.tick,
         index: ROOT_SENTINEL.index,
@@ -1467,11 +1461,9 @@ export class ProviderJobSource implements JobSource {
       providerCap > 0 ? Math.min(this.#maxParentChildren, providerCap) : this.#maxParentChildren;
 
     const candidates: TreeCandidate[] = [];
-    const easy = this.#parentPolicy(lane, seed.identity) === "easy";
     for (const node of nodes) {
       if (node.selfTick < initialTick || node.selfTick > anchorTick) continue;
       if (node.shift > shiftLimit || node.shift > MAX_SHIFT) continue;
-      if (easy && node.shift === 0 && BigInt(node.score) > BigInt(state.context.threshold)) continue;
       if (node.depth < 1 || node.depth >= this.#maxDepth) continue;
       if (node.anchorTick > anchorTick || node.anchorTick > node.selfTick) continue;
       const effectiveChildren = Math.max(
@@ -1488,8 +1480,9 @@ export class ProviderJobSource implements JobSource {
 
     const comparator = parentComparator(this.#parentPolicy(lane, seed.identity));
     candidates.sort((left, right) => {
-      // Headroom remains a validity preference for both policies.
-      if (left.headroom !== right.headroom) return left.headroom ? -1 : 1;
+      // Record yield is shift-first, then error. Do not demote a shift-ceiling
+      // node just because it has no headroom: that node is usually the record
+      // tip, and a lower-error child at the same shift is still a new record.
       const parentOrder = comparator(left.node, right.node);
       if (parentOrder !== 0) return parentOrder;
       // Depth is a diversity tie-break, never a primary ranking key.

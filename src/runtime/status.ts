@@ -93,9 +93,22 @@ export interface MiningGatewayObservability {
   backpressureEvents: number;
 }
 
+export interface MiningShareQueueObservability {
+  ready: number;
+  processing: number;
+  dead: number;
+  claimed: number;
+  completed: number;
+  retried: number;
+  deadLettered: number;
+  errors: number;
+}
+
 export interface MiningObservabilitySnapshot {
   providerStateFetchedAt: number | null;
   gateway: MiningGatewayObservability | null;
+  /** Durable share queue and worker counters; null when no worker runs. */
+  shareQueue?: MiningShareQueueObservability | null;
 }
 
 let observabilitySource: (() => MiningObservabilitySnapshot) | null = null;
@@ -107,11 +120,13 @@ export function setMiningObservabilitySource(
 }
 
 export function readMiningObservability(): MiningObservabilitySnapshot {
-  if (!observabilitySource) return { providerStateFetchedAt: null, gateway: null };
+  if (!observabilitySource) {
+    return { providerStateFetchedAt: null, gateway: null, shareQueue: null };
+  }
   try {
     return observabilitySource();
   } catch {
-    return { providerStateFetchedAt: null, gateway: null };
+    return { providerStateFetchedAt: null, gateway: null, shareQueue: null };
   }
 }
 
