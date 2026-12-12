@@ -271,6 +271,10 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   const cohortSharePercent = Number(process.env.GLYPH_POLICY_COHORT_SHARE ?? "70");
   const targetScore = Number(process.env.GLYPH_POLICY_TARGET_SCORE ?? "3800");
   const workerLanes = Number(process.env.GLYPH_POLICY_WORKER_LANES ?? "7");
+  const pinnedIdentities = (process.env.GLYPH_POLICY_PINNED_IDENTITIES ?? "")
+    .split(",")
+    .map((identity) => identity.trim())
+    .filter((identity) => identity.length === 60);
   const provider = createProviderRuntime({
     providerBaseUrl,
     providerApiToken,
@@ -288,6 +292,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     cohortSharePercent,
     targetScore,
     workerLanes,
+    pinnedIdentities,
     parentAbSplit,
     ...(process.env.GLYPH_ENGINE_NEURON_PARENTS === "1"
       ? {

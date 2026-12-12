@@ -57,6 +57,7 @@ export interface ProviderRuntimeOptions {
   targetScore?: number;
   workerLanes?: number;
   parentAbSplit?: boolean;
+  pinnedIdentities?: readonly string[];
   /** Engine parent selector, or a factory that receives the provider client. */
   engine?: EngineJobSource | ((client: ProviderJobReader) => EngineJobSource);
   submissionIntervalMs?: number;
@@ -128,6 +129,9 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
     ...(options.targetScore !== undefined ? { targetScore: options.targetScore } : {}),
     ...(options.workerLanes !== undefined ? { workerLanes: options.workerLanes } : {}),
     ...(options.parentAbSplit !== undefined ? { parentAbSplit: options.parentAbSplit } : {}),
+    ...(options.pinnedIdentities !== undefined
+      ? { pinnedIdentities: options.pinnedIdentities }
+      : {}),
     ...(options.engine
       ? {
           engine: typeof options.engine === "function" ? options.engine(client) : options.engine,

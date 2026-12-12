@@ -141,6 +141,8 @@ export interface ProviderJobSourceOptions {
   workerLanes?: number;
   /** Split lanes into best/easy parent policies for an A/B experiment. */
   parentAbSplit?: boolean;
+  /** Identities to lease first on every lane (operator pin list). */
+  pinnedIdentities?: readonly string[];
   /**
    * Optional engine hook that picks the parent for an identity's next job.
    * When it has no selection (or fails/returns something unverifiable) the
@@ -306,6 +308,7 @@ export class ProviderJobSource implements JobSource {
   readonly #targetScore: number;
   readonly #workerLanes: number;
   readonly #parentAbSplit: boolean;
+  readonly #pinnedIdentities: ReadonlySet<string>;
 
   #state: ProviderState | null = null;
   #usageEpoch = -1;
@@ -364,6 +367,9 @@ export class ProviderJobSource implements JobSource {
     this.#targetScore = Math.max(0, Math.floor(options.targetScore ?? 3800));
     this.#workerLanes = Math.max(1, Math.floor(options.workerLanes ?? 7));
     this.#parentAbSplit = options.parentAbSplit ?? false;
+    this.#pinnedIdentities = new Set(
+      (options.pinnedIdentities ?? []).filter((identity) => identity.length === 60),
+    );
     if (this.#refreshIntervalMs <= 0 || this.#jobTtlMs <= 0 || this.#leaseTtlMs <= 0) {
       throw new JobSourceUnavailableError("job source durations must be positive");
     }
@@ -909,6 +915,15 @@ export class ProviderJobSource implements JobSource {
       });
       return acquired ? seed : null;
     };
+    // Operator pins are preferences, not exclusivity: after the pinned
+    // identity is leased by one lane, other lanes fall through to the normal
+    // allocation order so the rest of the rig stays busy.
+    if (this.#pinnedIdentities.size > 0) {
+      ordered = [
+        ...ordered.filter((seed) => this.#pinnedIdentities.has(seed.identity)),
+        ...ordered.filter((seed) => !this.#pinnedIdentities.has(seed.identity)),
+      ];
+    }
     for (const seed of ordered) {
       const acquired = await trySeed(seed);
       if (acquired) return acquired;
