@@ -10,7 +10,7 @@ import type {
 const OPERATION_DEADLINE_MS = 30_000;
 /** Probe is a full walk per move on the HTTP scorer; keep one request bounded. */
 const MAX_PROBE_MOVES = 512;
-const PROBE_BATCH = 128;
+const PROBE_BATCH = 64;
 const MAX_PROBE_BATCHES = 8;
 const TARGETS_PER_SLOT = 128;
 const READOUT_SLOTS = 16;
