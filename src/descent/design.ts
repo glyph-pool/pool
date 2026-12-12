@@ -8,6 +8,22 @@ import type {
 } from "./types.ts";
 
 const OPERATION_DEADLINE_MS = 30_000;
+/** Probe is a full walk per move on the HTTP scorer; keep one request bounded. */
+const MAX_PROBE_MOVES = 128;
+const TARGETS_PER_SLOT = 8;
+const READOUT_SLOTS = 16;
+
+function sample<T>(values: readonly T[], count: number): T[] {
+  if (values.length <= count) return [...values];
+  const copy = [...values];
+  for (let index = 0; index < count; index += 1) {
+    const pick = index + Math.floor(Math.random() * (copy.length - index));
+    const value = copy[pick] as T;
+    copy[pick] = copy[index] as T;
+    copy[index] = value;
+  }
+  return copy.slice(0, count);
+}
 
 function bestPerSlot(
   rows: readonly { slot: number; target: number; error: number; shift: number }[],
@@ -52,7 +68,15 @@ export async function proposeDesigns(
 
   if (shape.coupled) {
     if (shape.readerSlots.length === 0) return [];
-    const rows = await scorer.probe(options, { ...base, slots: shape.readerSlots });
+    const targets = sample(
+      [...shape.coreNeurons].filter((neuron) => neuron !== shape.output),
+      TARGETS_PER_SLOT,
+    );
+    const moves = shape.readerSlots
+      .flatMap((slot) => targets.map((target) => ({ slot, target })))
+      .slice(0, MAX_PROBE_MOVES);
+    if (moves.length === 0) return [];
+    const rows = await scorer.probe(options, { ...base, moves });
     const designs: DescentDesign[] = [];
     for (const row of rows) {
       if (row.target === shape.output) continue;
@@ -74,7 +98,21 @@ export async function proposeDesigns(
     return designs.slice(0, limit);
   }
 
-  const rows = await scorer.probe(options, { ...base, cone: true, readoutOnly: true });
+  const coneSlots = [...shape.coneNeurons].flatMap((neuron) => [
+    neuron * 3,
+    neuron * 3 + 1,
+    neuron * 3 + 2,
+  ]);
+  const slots = sample(coneSlots, READOUT_SLOTS);
+  const targets = sample(
+    Array.from({ length: 1_024 }, (_, index) => index),
+    TARGETS_PER_SLOT,
+  );
+  const moves = slots
+    .flatMap((slot) => targets.map((target) => ({ slot, target })))
+    .slice(0, MAX_PROBE_MOVES);
+  if (moves.length === 0) return [];
+  const rows = await scorer.probe(options, { ...base, moves, readoutOnly: true });
   return bestPerSlot(rows, parentRank)
     .slice(0, limit)
     .map((row) => ({

@@ -53,8 +53,8 @@ export type DescentRunResult =
       recordAdvanced: boolean;
     };
 
-const CRAFT_WANT = 4;
-const CRAFT_MAX_TRIES = 2_000_000n;
+const CRAFT_WANT = 2;
+const CRAFT_MAX_TRIES = 100_000n;
 const CRAFT_THREADS = 1;
 const NONCE_L = 1;
 const NONCE_K = 0;

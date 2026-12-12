@@ -81,7 +81,10 @@ describe("proposeDesigns on a coupled network", () => {
       shiftLimit: 2,
       targets: current.targets,
       parent: { ann: parent.ann, shift: 0 },
-      slots: [30, 31],
+      moves: expect.arrayContaining([
+        { slot: 30, target: 5 },
+        { slot: 31, target: 7 },
+      ]),
     });
     expect(designs).toHaveLength(2);
     expect(designs[0]).toMatchObject({
@@ -138,7 +141,14 @@ describe("proposeDesigns on a decoupled network", () => {
       fake,
       current,
       parent,
-      shape({ coupled: false, readerSlots: [], readers: 0, cone: 4, core: 4 }),
+      shape({
+        coupled: false,
+        readerSlots: [],
+        readers: 0,
+        cone: 4,
+        core: 4,
+        coneNeurons: new Set([20, 4, 5, 6]),
+      }),
       10,
     );
 
@@ -146,7 +156,7 @@ describe("proposeDesigns on a decoupled network", () => {
       shiftLimit: 2,
       targets: current.targets,
       parent: { ann: parent.ann, shift: 0 },
-      cone: true,
+      moves: expect.any(Array),
       readoutOnly: true,
     });
     expect(designs).toHaveLength(2);
@@ -171,7 +181,12 @@ describe("proposeDesigns on a decoupled network", () => {
       fake,
       task(),
       parent,
-      shape({ coupled: false, readerSlots: [], readers: 0 }),
+      shape({
+        coupled: false,
+        readerSlots: [],
+        readers: 0,
+        coneNeurons: new Set([20, 4, 5, 6]),
+      }),
       10,
     );
     expect(designs).toEqual([]);
