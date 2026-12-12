@@ -1,4 +1,4 @@
-> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+> **Current (2026-12-12):** the simplified pipeline in `designs/pool-simplification/design_draft.md` is authoritative. The v2 design is archived history; the ported engine is removed.
 
 # Provider job manager
 
@@ -248,8 +248,10 @@ that lane. CPU rigs have one lane and one lease.
 7. **Accept** shares through the gateway. The pool scorer re-scores with the
    same job inputs and the epoch mining seed, including `parent.shift` and the
    task `shiftLimit`; the depth gate is applied before recording.
-8. **Submit** accepted, non-final shares once (see below).
-9. **Finalize** the share only from a provider verdict.
+8. **Gate and submit** accepted, non-final shares once. A candidate must
+   strictly beat the identity record before the provider call (see §8).
+9. **Finalize** the share only from a provider verdict; an on-chain receipt
+   advances the identity record.
 
 `saveJob` is idempotent for identical content and fails if a job ID is re-issued
 with different content. A new epoch or anchor always produces a new job ID.
@@ -275,6 +277,24 @@ cannot supply the child shift or the parent-on-task rating, the pool fails
 closed: the share is not submitted and no credit is written. A failed floor is
 `SCORE_ABOVE_THRESHOLD`; an over-limit shift is `SHIFT_ABOVE_LIMIT`; a
 non-improving child is `PARENT_NOT_BEATEN`. None receive credit.
+
+### Record gate
+
+Qubic ranks an identity by its single best network. The pool therefore applies
+a second, stricter gate before the provider call:
+
+- `identity_records` stores the current `(shift, error, tick, index)` for each
+  identity/epoch;
+- when no record exists, the best observed `provider_parent_states` row stands
+  in (highest shift, then lowest error);
+- a candidate must strictly beat that tuple: higher shift, or equal shift and
+  lower error;
+- a non-record candidate is finalized `NOT_A_RECORD` with no provider call and
+  no deposit risk;
+- only an accepted provider verdict with an on-chain receipt advances
+  `identity_records` and appends one `identity_record_events` row.
+
+The old `provider_submissions` array is not the record authority.
 
 ## 8. Provider submission and exactly-once rules
 
@@ -366,6 +386,8 @@ verdict is never overwritten.
 | `provider_job_identities` | Durable `jobId -> provider identity`, parent `(tick,index,shift,depth,ANN hash)`, and task shift limit. |
 | `provider_parent_states` | Observed parent state and this pool's issued-child count, for breadth throttling. |
 | `provider_submissions` | Durable submission journal, idempotency key, solution hash, verdict, onchain reconciliation state and backoff. |
+| `identity_records`, `identity_record_events` | Current record per identity/epoch and append-only record history. |
+| `share_queue` | Postgres share queue claimed with `FOR UPDATE SKIP LOCKED`; Redis remains for auth only. |
 
 Artifacts are content-addressed and reverified on read. Provider tokens are not
 persisted by this module.

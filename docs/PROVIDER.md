@@ -1,4 +1,4 @@
-> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+> **Current (2026-12-12):** the simplified pipeline in `designs/pool-simplification/design_draft.md` is authoritative. The v2 design is archived history; the ported engine is removed.
 
 # Provider integration
 

@@ -1,4 +1,4 @@
-> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+> **Current (2026-12-12):** the simplified pipeline in `designs/pool-simplification/design_draft.md` is authoritative. The v2 design is archived history; the ported engine is removed.
 
 # Data model
 
@@ -325,6 +325,15 @@ Other implemented provider tables:
 - `provider_event_cursors`: `feed` text PK (`ant`), nullable `cursor` and `updated_at`. Written after
   an SSE event is applied and cleared on resync, so a restart reconnects with `Last-Event-ID`. A
   missing row or null cursor is valid and causes one fresh provider snapshot.
+- `provider_submissions` additionally carries `onchain_tick`, `onchain_index` and
+  `onchain_committed_at`; the record is advanced only from a receipt with these values.
+- `identity_records`: `(identity, epoch)` PK with the current `(shift, error, tick, index)` tuple,
+  source, on-chain proof and `updated_at`.
+- `identity_record_events`: append-only record history, unique on
+  `(identity, epoch, shift, error, tick, index)` and indexed by `created_at` for records/hour.
+- `share_queue`: Postgres share queue (`task` text, `attempts`, `available_at`, `claimed_at`,
+  `claim_token`, `dead_at`). Workers claim with `FOR UPDATE SKIP LOCKED`; Redis remains for auth
+  rate limiting, not for mining work.
 
 `task_artifacts` is a content-addressed store (`sha256` text PK, `size_bytes`, `content` bytea,
 `created_at`) serving `GET /v1/tasks/:sha256`; index `(created_at)` for the retention sweep.

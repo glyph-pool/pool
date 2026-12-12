@@ -1,4 +1,4 @@
-> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+> **Current (2026-12-12):** the simplified pipeline in `designs/pool-simplification/design_draft.md` is authoritative. The v2 design is archived history; the ported engine is removed.
 
 # Pool share scoring
 
@@ -110,6 +110,17 @@ depth gate: `child.shift <= shift_limit`, `clearsFloor`, and a strict
 
 Only a bad nonce is the miner's fault. Everything else leaves the share unrecorded so a
 later retry can score it; the pool never records a guessed or zero score.
+
+## Record gate
+
+Scoring proves the child rating; it does not prove the child is worth a provider
+submission. Before the provider call the submission worker reads the current
+`identity_records` tuple for the identity/epoch. If no record exists, the best
+observed `provider_parent_states` row is the fallback. A candidate that does not
+strictly beat that tuple (higher shift, or equal shift and lower error) is
+finalized `NOT_A_RECORD`; the provider is not called and the 1M QU deposit is
+not risked. A provider-accepted solution advances the record only when its
+receipt contains an on-chain commit.
 
 ### Retries, limits, and timeouts
 

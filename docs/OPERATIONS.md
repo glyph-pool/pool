@@ -1,4 +1,4 @@
-> **Correction (2026-12-12):** The v2 design at `designs/pool-engine-v2/design_draft.md` is authoritative for lease scope, parent claims, record tuple, queue admission, and root bootstrap. Where this document conflicts with current code, treat the design plus code as current; the stale statements are being migrated.
+> **Current (2026-12-12):** the simplified pipeline in `designs/pool-simplification/design_draft.md` is authoritative. The v2 design is archived history; the ported engine is removed.
 
 # Operations
 
@@ -51,8 +51,9 @@ it from `API_ORIGIN`.
 
 Optional: `PORT=4000`, `DATABASE_POOL_MAX=10`, `COOKIE_DOMAIN` (empty preferred),
 `ADMIN_USER_IDS`, `TRUSTED_PROXY_CIDRS`, `SCORER_TIMEOUT_MS=20000`, `SCORER_READY_TIMEOUT_MS=2000`,
-`SCORER_READY_CACHE_MS=5000`, `MINING_UNCOMMITTED_TIMEOUT_MS=3600000`, and `METRICS_TOKEN` (unset
-means `/metrics` returns `404`).
+`SCORER_READY_CACHE_MS=5000`, `MINING_UNCOMMITTED_TIMEOUT_MS=3600000`, `SHARE_QUEUE_CONCURRENCY=2`,
+`JOB_TTL_MS=600000`, and `METRICS_TOKEN` (unset means `/metrics` returns `404`). The share queue is
+Postgres; Redis is still required for auth rate limiting.
 
 `HOST`, `LOG_LEVEL`, `SESSION_TTL_SECONDS`, `PROVIDER_TENANT_ID`,
 `PROVIDER_REQUEST_TIMEOUT_MS`, `PROVIDER_ASSIGNMENT_POLL_MS`, `PROVIDER_SSE_RETRY_MS`,
@@ -154,7 +155,7 @@ Target metric groups:
 | --- | --- |
 | HTTP | `glyph_pool_http_requests_total`, `glyph_pool_http_request_duration_seconds` |
 | WS | `glyph_pool_ws_sessions`, `glyph_pool_ws_shares_received`, `glyph_pool_ws_pending_shares`, `glyph_pool_ws_backpressure_events` |
-| Share queue | `glyph_pool_share_queue_depth{state}`, `glyph_pool_share_queue_tasks{state}`, `glyph_pool_share_queue_errors` |
+| Share queue | `glyph_pool_share_queue_depth{state}`, `glyph_pool_share_queue_tasks{state}`, `glyph_pool_share_queue_errors`; Postgres table `share_queue` claimed with `FOR UPDATE SKIP LOCKED` |
 | Provider | `glyph_pool_provider_request_duration_seconds`, `glyph_pool_provider_requests_total`, `glyph_pool_provider_errors_total`, `glyph_pool_provider_assignment_age_seconds`, `glyph_pool_provider_sse_events_total`, `glyph_pool_provider_sse_errors_total`, `glyph_pool_provider_sse_reconnects_total` |
 | Scorer | `glyph_pool_scorer_requests_total`, `glyph_pool_scorer_duration_seconds`, `glyph_pool_scorer_failures_total` |
 | Ledger | `glyph_pool_ledger_transactions`, `glyph_pool_ledger_imbalance` (must be 0), `glyph_pool_ledger_duplicate_idempotency_keys` (must be 0) |
