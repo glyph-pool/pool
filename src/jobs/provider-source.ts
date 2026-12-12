@@ -1424,6 +1424,10 @@ export class ProviderJobSource implements JobSource {
     const nodes = await this.#treeNodes(state, seed, anchorTick);
     if (nodes === null) return null;
     if (nodes.length === 0) {
+      // Only operator-pinned identities may bootstrap from the virtual root.
+      // Other identities descend their existing trees so the shared epoch
+      // budget is not spent repeatedly re-rooting unrelated identities.
+      if (!this.#pinnedIdentities.has(seed.identity)) return null;
       return {
         tick: ROOT_SENTINEL.tick,
         index: ROOT_SENTINEL.index,
