@@ -45,6 +45,10 @@ export function craftSpec(design: DescentDesign): string {
   if (design.moves.length === 0) {
     throw new RangeError("a design needs at least one move");
   }
+  if (design.kind === "cutset") {
+    const steps = design.moves.length <= 2 ? 1 : design.moves.length === 3 ? 2 : 4;
+    return `cut:${steps}:${design.moves.map((move) => move.slot).join(",")}`;
+  }
   const moves = design.moves.map((move) => `${move.slot}:${move.target}`).join(",");
   return `seq:1000:0:${moves}`;
 }

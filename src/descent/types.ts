@@ -38,7 +38,7 @@ export interface DescentParent {
 }
 
 export interface DescentDesign {
-  kind: "cut" | "move";
+  kind: "cut" | "move" | "cutset";
   moves: readonly ScorerMove[];
   predictedError: number;
   predictedShift: number;

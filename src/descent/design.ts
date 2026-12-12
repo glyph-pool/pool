@@ -52,6 +52,19 @@ function bestPerSlot(
  * closure cannot grow back into the output. A decoupled network can rewire any
  * readout-cone slot toward a lower error.
  */
+/** Root cutset: rewire up to three readers in the first steps of an L=10 walk. */
+export function proposeRootDesign(shape: DescentShape): DescentDesign | null {
+  if (!shape.coupled || shape.readerSlots.length === 0) return null;
+  const slots = shape.readerSlots.slice(0, 3);
+  return {
+    kind: "cutset",
+    moves: slots.map((slot) => ({ slot, target: 0 })),
+    predictedError: 0,
+    predictedShift: 0,
+    note: `root cut ${shape.readers}->${shape.readers - slots.length}`,
+  };
+}
+
 export async function proposeDesigns(
   scorer: DescentScorer,
   task: DescentTask,

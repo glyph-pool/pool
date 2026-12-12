@@ -9,7 +9,7 @@ import {
 import { bytesToHex, sha256Hex } from "../mining/hash.ts";
 import type { ProviderClient } from "../provider/index.ts";
 import { shapeAnn } from "./ann.ts";
-import { proposeDesigns } from "./design.ts";
+import { proposeDesigns, proposeRootDesign } from "./design.ts";
 import { craftSpec, randomSalt, walkNonce } from "./nonce.ts";
 import { descentAttempts } from "./schema.ts";
 import { buildDescentTask, scoreRequest } from "./task.ts";
@@ -284,7 +284,11 @@ export class DescentWorker {
       coupled: shape.coupled,
       readers: shape.readers,
     });
-    if (designs.length === 0) return { status: "skipped", reason: "no_design" };
+    if (designs.length === 0) {
+      const rootOutcome = await this.#attemptRoot(task, seed, publicKey);
+      if (rootOutcome !== null) return rootOutcome;
+      return { status: "skipped", reason: "no_design" };
+    }
 
     const gate = await readRecordGate(this.#database, seed.identity, task.epoch);
 
@@ -312,6 +316,141 @@ export class DescentWorker {
       .sort((left, right) =>
         left.identity < right.identity ? -1 : left.identity > right.identity ? 1 : 0,
       );
+  }
+
+  async #attemptRoot(
+    task: DescentTask,
+    seed: DescentSeed,
+    publicKey: Uint8Array,
+  ): Promise<DescentRunResult | null> {
+    const root = await this.#client.rootAnn(seed.identity);
+    if (root.status !== "ok" || root.annHex === undefined) return null;
+    const ann = hexDigest(root.annHex);
+    if (ann === null) return null;
+    const shapeInfo = await this.#scorer.annShape({ seed: task.miningSeed }, ann);
+    const shape = shapeAnn(ann, shapeInfo.control, shapeInfo.output);
+    const design = proposeRootDesign(shape);
+    if (design === null) return null;
+    const parent: DescentParent = {
+      tick: 0,
+      index: 4_294_967_295,
+      score: root.rootRecordScore ?? 0,
+      shift: root.rootRecordShift ?? 0,
+      ann,
+    };
+    const salt = randomSalt();
+    const steps = design.moves.length <= 2 ? 1 : design.moves.length === 3 ? 2 : 4;
+    const craftStart = this.#clock();
+    const crafted = await this.#scorer.craft(
+      { seed: task.miningSeed },
+      {
+        publicKey,
+        anchorDigest: task.anchorDigest,
+        ann,
+        shift: parent.shift,
+        l: 10,
+        k: Math.max(steps, 36),
+        spec: craftSpec(design),
+        salt,
+        want: CRAFT_WANT,
+        maxTries: CRAFT_MAX_TRIES,
+        threads: CRAFT_THREADS,
+      },
+    );
+    this.#log("descent_stage", {
+      stage: "root_craft",
+      ms: this.#clock() - craftStart,
+      hits: crafted.hits.length,
+      tries: crafted.tries.toString(),
+      readers: shape.readers,
+    });
+    for (const hit of crafted.hits) {
+      const nonce = walkNonce(10, Math.max(steps, 36), hit.counter, salt);
+      const scored = await this.#scorer.score(scoreRequest(task, parent, publicKey, nonce));
+      if (scored.status !== "scored") continue;
+      if (scored.score === undefined || scored.shift === undefined) continue;
+      if (!(scored.shift > 0 || BigInt(scored.score) <= task.threshold)) continue;
+      const hash = designHash(design, { tick: 0, index: 4_294_967_295 });
+      const inserted = await this.#database
+        .insert(descentAttempts)
+        .values({
+          identity: seed.identity,
+          epoch: task.epoch,
+          anchorTick: task.anchorTick,
+          parentTick: 0,
+          parentIndex: 4_294_967_295,
+          designKind: design.kind,
+          designHash: hash,
+          moves: design.moves.map((move) => ({ slot: move.slot, target: move.target })),
+          nonce: bytesToHex(nonce),
+          claimedScore: scored.score,
+          claimedShift: scored.shift,
+        })
+        .onConflictDoNothing()
+        .returning({ id: descentAttempts.id });
+      const attempt = inserted[0];
+      if (attempt === undefined) continue;
+      const verdict = await this.#client.submitSolution({
+        epoch: task.epoch,
+        identity: seed.identity,
+        parentTick: 0,
+        parentIndex: 4_294_967_295,
+        anchorTick: task.anchorTick,
+        claimedScore: scored.score,
+        nonce: bytesToHex(nonce),
+      });
+      await this.#database
+        .update(descentAttempts)
+        .set({
+          providerReference: verdict.dedupId,
+          providerStatus: verdict.status,
+          providerVerdict: verdict.verdict,
+          updatedAt: new Date(this.#clock()),
+        })
+        .where(eq(descentAttempts.id, attempt.id));
+      const receipt = await this.#pollReceipt(verdict.dedupId);
+      let recordAdvanced = false;
+      if (receipt?.status === "scored" && receipt.onchain) {
+        if (receipt.computedScore !== undefined && receipt.computedShift !== undefined) {
+          recordAdvanced = await applyOnchainRecord(this.#database, {
+            identity: seed.identity,
+            epoch: task.epoch,
+            shift: receipt.computedShift,
+            error: BigInt(receipt.computedScore),
+            tick: receipt.onchain.tick,
+            index: receipt.onchain.index,
+            committedAt: new Date(receipt.onchain.committedSeenAt),
+            observedAt: new Date(this.#clock()),
+          });
+        }
+      }
+      this.#log("descent_submitted", {
+        identity: seed.identity,
+        epoch: task.epoch,
+        designKind: design.kind,
+        designHash: hash,
+        claimedScore: scored.score,
+        claimedShift: scored.shift,
+        providerReference: verdict.dedupId,
+        providerStatus: receipt?.status ?? verdict.status,
+        onchain: receipt?.onchain !== null && receipt?.onchain !== undefined,
+        recordAdvanced,
+      });
+      return {
+        status: "submitted",
+        identity: seed.identity,
+        epoch: task.epoch,
+        designKind: design.kind,
+        designHash: hash,
+        providerReference: verdict.dedupId,
+        providerStatus: receipt?.status ?? verdict.status,
+        claimedScore: scored.score,
+        claimedShift: scored.shift,
+        onchain: receipt?.onchain !== null && receipt?.onchain !== undefined,
+        recordAdvanced,
+      };
+    }
+    return null;
   }
 
   async #attemptDesign(input: {
