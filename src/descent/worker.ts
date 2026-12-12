@@ -259,10 +259,20 @@ export class DescentWorker {
       ann,
     };
 
+    const shapeStart = this.#clock();
     const shapeInfo = await this.#scorer.annShape({ seed: task.miningSeed }, ann);
+    this.#log("descent_stage", { stage: "ann_shape", ms: this.#clock() - shapeStart });
     const shape: DescentShape = shapeAnn(ann, shapeInfo.control, shapeInfo.output);
 
+    const designStart = this.#clock();
     const designs = await proposeDesigns(this.#scorer, task, parent, shape, this.#maxDesigns);
+    this.#log("descent_stage", {
+      stage: "probe",
+      ms: this.#clock() - designStart,
+      designs: designs.length,
+      coupled: shape.coupled,
+      readers: shape.readers,
+    });
     if (designs.length === 0) return { status: "skipped", reason: "no_design" };
 
     const gate = await readRecordGate(this.#database, seed.identity, task.epoch);
@@ -303,6 +313,7 @@ export class DescentWorker {
   }): Promise<DescentRunResult | null> {
     const { design, task, parent, publicKey, gate, seed } = input;
     const salt = randomSalt();
+    const craftStart = this.#clock();
     const crafted = await this.#scorer.craft(
       { seed: task.miningSeed },
       {
@@ -320,6 +331,12 @@ export class DescentWorker {
       },
     );
 
+    this.#log("descent_stage", {
+      stage: "craft",
+      ms: this.#clock() - craftStart,
+      hits: crafted.hits.length,
+      tries: crafted.tries.toString(),
+    });
     for (const hit of crafted.hits) {
       const nonce = walkNonce(NONCE_L, NONCE_K, hit.counter, salt);
       const scored = await this.#scorer.score(scoreRequest(task, parent, publicKey, nonce));
