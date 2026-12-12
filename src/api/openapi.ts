@@ -1514,11 +1514,30 @@ export const openApiDocument = {
       },
       AdminMiningOverview: {
         type: "object",
-        required: ["epoch", "identities", "candidates", "progress", "scores", "generatedAt"],
+        required: [
+          "epoch",
+          "identities",
+          "candidates",
+          "records",
+          "recordsPerHour",
+          "progress",
+          "scores",
+          "generatedAt",
+        ],
         properties: {
           epoch: { type: "integer", minimum: 0 },
           identities: { type: "array", items: { type: "object", additionalProperties: true } },
           candidates: { type: "array", items: { type: "object", additionalProperties: true } },
+          records: {
+            type: "array",
+            description: "Current best-known record per identity for the epoch.",
+            items: { $ref: "#/components/schemas/AdminMiningRecord" },
+          },
+          recordsPerHour: {
+            type: "integer",
+            minimum: 0,
+            description: "Identity record advancements appended in the last hour.",
+          },
           progress: {
             type: "object",
             required: [
@@ -1549,6 +1568,38 @@ export const openApiDocument = {
             },
           },
           generatedAt: { type: "string", format: "date-time" },
+        },
+      },
+      AdminMiningRecord: {
+        type: "object",
+        required: [
+          "identity",
+          "epoch",
+          "shift",
+          "error",
+          "tick",
+          "index",
+          "source",
+          "onchainTick",
+          "onchainIndex",
+          "onchainCommittedAt",
+          "updatedAt",
+        ],
+        properties: {
+          identity: { type: "string" },
+          epoch: { type: "integer" },
+          shift: { type: "integer" },
+          error: {
+            type: "string",
+            description: "Provider error count; lower is better.",
+          },
+          tick: { type: "integer" },
+          index: { type: "integer" },
+          source: { type: "string" },
+          onchainTick: { type: ["integer", "null"] },
+          onchainIndex: { type: ["integer", "null"] },
+          onchainCommittedAt: { type: ["string", "null"], format: "date-time" },
+          updatedAt: { type: "string", format: "date-time" },
         },
       },
       AdminStatus: {

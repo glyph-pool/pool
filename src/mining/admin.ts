@@ -1,4 +1,7 @@
-import { sql } from "../db/client.ts";
+import { desc, eq } from "drizzle-orm";
+import { db, sql } from "../db/client.ts";
+import { countRecordEventsSince } from "../jobs/record.ts";
+import { identityRecords } from "../jobs/schema.ts";
 
 export type AdminMiningLane = {
   lane: number;
@@ -47,10 +50,27 @@ export type AdminMiningProgress = {
   qualifiedIdentities: number;
 };
 
+export type AdminMiningRecord = {
+  identity: string;
+  epoch: number;
+  shift: number;
+  error: string;
+  tick: number;
+  index: number;
+  source: string;
+  onchainTick: number | null;
+  onchainIndex: number | null;
+  onchainCommittedAt: string | null;
+  updatedAt: string;
+};
+
 export type AdminMiningOverview = {
   epoch: number;
   identities: AdminMiningIdentity[];
   candidates: AdminMiningCandidate[];
+  records: AdminMiningRecord[];
+  /** New identity records appended in the last hour for this epoch. */
+  recordsPerHour: number;
   progress: AdminMiningProgress;
   scores: { min: string | null; average: string | null; max: string | null };
   generatedAt: string;
@@ -178,8 +198,9 @@ export async function readAdminMiningOverview(
 ): Promise<AdminMiningOverview> {
   const epoch = await resolveEpoch(requestedEpoch);
 
-  const [identityRows, candidateRows, scoreRows, mining] = await Promise.all([
-    sql<IdentityRow[]>`
+  const [identityRows, candidateRows, recordRows, recordsPerHour, scoreRows, mining] =
+    await Promise.all([
+      sql<IdentityRow[]>`
       select
         pa.identity,
         pa.epoch,
@@ -220,7 +241,7 @@ export async function readAdminMiningOverview(
       order by provider_qualified desc, shares desc, pa.identity
       limit 200
     `,
-    sql<CandidateRow[]>`
+      sql<CandidateRow[]>`
       select
         s.id as share_id,
         s.job_id,
@@ -241,7 +262,14 @@ export async function readAdminMiningOverview(
       order by s.received_at desc
       limit 200
     `,
-    sql<ScoreRow[]>`
+      db
+        .select()
+        .from(identityRecords)
+        .where(eq(identityRecords.epoch, epoch))
+        .orderBy(desc(identityRecords.updatedAt))
+        .limit(200),
+      countRecordEventsSince(db, new Date(Date.now() - 3_600_000), epoch),
+      sql<ScoreRow[]>`
       select
         min(s.score)::text as min,
         avg(s.score)::text as average,
@@ -250,8 +278,8 @@ export async function readAdminMiningOverview(
       join jobs j on j.id = s.job_id
       where j.epoch = ${epoch} and s.score is not null
     `,
-    readMiningMetrics(epoch),
-  ]);
+      readMiningMetrics(epoch),
+    ]);
 
   const identities = identityRows.map((row) => ({
     identity: row.identity,
@@ -293,6 +321,20 @@ export async function readAdminMiningOverview(
     epoch,
     identities,
     candidates,
+    records: recordRows.map((row) => ({
+      identity: row.identity,
+      epoch: row.epoch,
+      shift: row.shift,
+      error: row.error,
+      tick: row.tick,
+      index: row.index,
+      source: row.source,
+      onchainTick: row.onchainTick,
+      onchainIndex: row.onchainIndex,
+      onchainCommittedAt: row.onchainCommittedAt?.toISOString() ?? null,
+      updatedAt: row.updatedAt.toISOString(),
+    })),
+    recordsPerHour,
     progress: {
       jobs: mining.jobs,
       shares: mining.shares,

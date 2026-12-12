@@ -331,6 +331,8 @@ describe("admin mining overview", () => {
       candidates: unknown[];
       progress: Record<string, number>;
       scores: Record<string, unknown>;
+      records: Record<string, unknown>;
+      recordsPerHour: number;
       generatedAt: string;
     };
 
@@ -340,6 +342,8 @@ describe("admin mining overview", () => {
       "generatedAt",
       "identities",
       "progress",
+      "records",
+      "recordsPerHour",
       "scores",
     ]);
     expect(Number.isInteger(body.epoch)).toBe(true);

@@ -95,8 +95,10 @@ const envSchema = z.object({
   SCORER_READY_CACHE_MS: nonNegativeInteger(5_000),
   /** Optional read-only Glyph API origin; empty disables network data. */
   GLYPH_API_URL: publicApiOrigin,
-  /** Parallel share-verification workers; each claims one durable queue task. */
-  SHARE_QUEUE_CONCURRENCY: positiveInteger(8),
+  /** Parallel share-verification workers polling the Postgres share queue. */
+  SHARE_QUEUE_CONCURRENCY: positiveInteger(2),
+  /** One lane keeps a job for this long; a successor is issued near the end. */
+  JOB_TTL_MS: positiveInteger(600_000),
   /** Accepted-without-onchain reconciliation window; 0 sweeps forever. */
   MINING_UNCOMMITTED_TIMEOUT_MS: nonNegativeInteger(3_600_000),
   ADMIN_USER_IDS: adminUserIds,

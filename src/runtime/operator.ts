@@ -1,7 +1,7 @@
 /**
  * Operator snapshot. One admin-only read of every runtime surface we own:
  * process, database/redis, provider, scorer, gateway, rigs, telemetry, jobs,
- * shares, assignments and the engine tables when they exist.
+ * shares, and assignments.
  */
 import { sql } from "../db/client.ts";
 import { checkReadiness, type ReadinessReport } from "../readiness.ts";
@@ -132,12 +132,6 @@ export interface OperatorStatus {
     leases: number;
     activeLeases: number;
   };
-  engine: {
-    nodes: number | null;
-    lines: number | null;
-    plans: number | null;
-    episodes: number | null;
-  };
   /** Per-rig diagnosis of why shares were or were not accepted. */
   shareDiagnostics: OperatorShareDiagnostics;
 }
@@ -148,8 +142,6 @@ export interface OperatorShareDiagnostics {
   rigs: RigShareDiagnostic[];
 }
 
-type CountRow = { value: number | string | null };
-
 function iso(value: Date | string | null | undefined): string | null {
   if (value === null || value === undefined) return null;
   const date = value instanceof Date ? value : new Date(value);
@@ -159,15 +151,6 @@ function iso(value: Date | string | null | undefined): string | null {
 function asInt(value: unknown): number {
   const number = typeof value === "number" ? value : Number(value);
   return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0;
-}
-
-async function tableCount(table: string): Promise<number | null> {
-  const rows = await sql<{ exists: string | null }[]>`
-    select to_regclass(${`public.${table}`})::text as exists
-  `;
-  if (!rows[0]?.exists) return null;
-  const countRows = await sql.unsafe<CountRow[]>(`select count(*)::int as value from ${table}`);
-  return asInt(countRows[0]?.value);
 }
 
 interface RigNameRow {
@@ -562,10 +545,6 @@ export async function readOperatorStatus(
   // five newest verdicts per rig), so `/v1/admin/status` stays an operator
   // snapshot instead of a table scan of the full share history.
   const [
-    nodes,
-    lines,
-    plans,
-    episodes,
     rigNameRows,
     shareStatusRows,
     verdictReasonRows,
@@ -574,10 +553,6 @@ export async function readOperatorStatus(
     submissionStateRows,
     latestSubmissionRows,
   ] = await Promise.all([
-    tableCount("engine_nodes"),
-    tableCount("engine_lines"),
-    tableCount("engine_plans"),
-    tableCount("engine_episodes"),
     sql<RigNameRow[]>`
       select distinct r.id::text as rig_id, r.name
       from rigs r
@@ -723,7 +698,6 @@ export async function readOperatorStatus(
       leases: asInt(leases?.leases),
       activeLeases: asInt(leases?.active),
     },
-    engine: { nodes, lines, plans, episodes },
     shareDiagnostics: buildShareDiagnostics({
       epoch: diagnosticEpoch,
       rigNames: rigNameRows,

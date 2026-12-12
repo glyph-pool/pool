@@ -3,10 +3,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { db } from "../db/client.ts";
 import { providerJobIdentities, providerSubmissions } from "../jobs/schema.ts";
 import { sha256Hex } from "../mining/hash.ts";
-import { ulid } from "../protocol/ids.ts";
 import { jobs, shares, taskArtifacts, verdicts } from "../mining/schema.ts";
 import { miningStore } from "../mining/store.ts";
 import type { EpochState, MiningJob } from "../mining/types.ts";
+import { ulid } from "../protocol/ids.ts";
 import { runRetention } from "./retention.ts";
 
 const NOW = new Date("2026-12-12T12:00:00.000Z");
@@ -221,9 +221,15 @@ describe("runRetention", () => {
     const real = await runRetention({ now: NOW, batchSize: 100 }, db);
     expect(real.aborted).toBe(false);
     expect(await db.select().from(jobs).where(eq(jobs.id, job.jobId))).toHaveLength(0);
-    const kept = await db.select().from(taskArtifacts).where(eq(taskArtifacts.sha256, referencedSha));
+    const kept = await db
+      .select()
+      .from(taskArtifacts)
+      .where(eq(taskArtifacts.sha256, referencedSha));
     expect(kept).toHaveLength(1);
-    const removed = await db.select().from(taskArtifacts).where(eq(taskArtifacts.sha256, orphanSha));
+    const removed = await db
+      .select()
+      .from(taskArtifacts)
+      .where(eq(taskArtifacts.sha256, orphanSha));
     expect(removed).toHaveLength(0);
   });
 });

@@ -1,24 +1,27 @@
-import Redis from "ioredis";
+import { randomUUID } from "node:crypto";
+import { sql } from "drizzle-orm";
+import { uuidv7 } from "uuidv7";
 import { z } from "zod";
+import { type Db, db } from "../db/client.ts";
 
 /**
  * Durable share-verification queue.
  *
  * The websocket handler only validates and enqueues a compact task; the CPU
- * scorer runs in a bounded worker pool. A Redis list keeps accepted shares
- * across a process restart: `BRPOPLPUSH` moves a task into the processing list
- * atomically, so a crash leaves the task recoverable instead of lost.
+ * scorer runs in a bounded worker pool. Postgres keeps accepted shares across a
+ * process restart: a claim marks one row with a lease token, so a crashed
+ * worker's task is reclaimable instead of lost. Claiming uses
+ * `for update skip locked`, so concurrent workers never take the same row.
  *
  * Any storage failure is surfaced, never swallowed: the gateway fails the share
  * closed with `SCORER_UNAVAILABLE` rather than pretending it was accepted.
  */
 
-export const SHARE_QUEUE_READY_KEY = "glyph:mining:shares:ready";
-export const SHARE_QUEUE_PROCESSING_KEY = "glyph:mining:shares:processing";
-export const SHARE_QUEUE_DEAD_KEY = "glyph:mining:shares:dead";
 export const SHARE_QUEUE_MAX_ATTEMPTS = 5;
-/** Longest BRPOPLPUSH wait; short enough for a clean worker shutdown. */
-const CLAIM_TIMEOUT_SECONDS = 2;
+/** A claim older than this is reclaimable; the scorer cannot outlive it. */
+const DEFAULT_CLAIM_LEASE_MS = 120_000;
+const DEFAULT_RETRY_BASE_MS = 1_000;
+const DEFAULT_RETRY_MAX_MS = 300_000;
 const MEMORY_CLAIM_WAIT_MS = 100;
 
 /** The queue could not be reached or its operation failed. Fail closed. */
@@ -51,7 +54,10 @@ const taskSchema = z.object({
   epochMiningSeed: base64.optional(),
   shiftLimit: z.number().int().min(0).max(168).optional(),
   /** Server receipt time; queue latency never makes a timely share late. */
-  claimedScore: z.string().regex(/^(?:0|[1-9][0-9]{0,19})$/).optional(),
+  claimedScore: z
+    .string()
+    .regex(/^(?:0|[1-9][0-9]{0,19})$/)
+    .optional(),
   claimedShift: z.number().int().min(0).max(168).optional(),
   receivedAt: z.number().int().nonnegative(),
   attempts: z.number().int().min(0).default(0),
@@ -61,13 +67,18 @@ export type ShareQueueTask = z.infer<typeof taskSchema>;
 
 export interface ClaimedShareTask {
   task: ShareQueueTask;
-  /** Exact list entry needed by `LREM`; attempts are part of it. */
+  /** Opaque queue-owned handle passed straight back to `ack`/`fail`. */
   raw: string;
 }
 
 export interface ShareQueueDepth {
+  /** Claimable now. */
   ready: number;
+  /** Claimed and still inside the lease. */
   processing: number;
+  /** Unclaimed but scheduled after a backoff. */
+  delayed: number;
+  /** Dead-lettered rows awaiting retention. */
   dead: number;
 }
 
@@ -76,10 +87,10 @@ export interface ShareQueue {
   /** Blocks briefly; `null` means the queue is empty, not that it is down. */
   claim(): Promise<ClaimedShareTask | null>;
   ack(claim: ClaimedShareTask): Promise<void>;
-  /** Requeues with an incremented attempt, or dead-letters past the cap. */
+  /** Requeues with backoff, or dead-letters at the attempt cap. */
   fail(claim: ClaimedShareTask, error: unknown): Promise<"retried" | "dead">;
   depth(): Promise<ShareQueueDepth>;
-  /** Recover entries left in the processing list by a crashed worker. */
+  /** Release claims abandoned by a crashed worker; returns the count. */
   recover(): Promise<number>;
   close(): Promise<void>;
 }
@@ -102,218 +113,207 @@ export function decodeShareTask(raw: string): ShareQueueTask {
   return result.data;
 }
 
-/** Minimal Redis surface used by the production queue; injectable for tests. */
-export interface ShareQueueRedisClient {
-  lpush(key: string, value: string): Promise<number>;
-  brpoplpush(source: string, destination: string, timeout: number): Promise<string | null>;
-  rpoplpush(source: string, destination: string): Promise<string | null>;
-  lrem(key: string, count: number, value: string): Promise<number>;
-  llen(key: string): Promise<number>;
-  quit(): Promise<unknown>;
-}
-
-export interface RedisShareQueueOptions {
-  keys?: { ready: string; processing: string; dead: string };
-  maxAttempts?: number;
-  ensureCommandConnected?: () => Promise<void>;
-  ensureBlockingConnected?: () => Promise<void>;
-  closeClients?: () => Promise<void> | void;
-}
-
 async function runQueueOperation<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation();
   } catch (error) {
     if (error instanceof ShareQueueUnavailableError) throw error;
+    if (error instanceof ShareQueueTaskError) throw error;
     throw new ShareQueueUnavailableError(
       error instanceof Error ? error.message : "share queue operation failed",
     );
   }
 }
 
+export interface PostgresShareQueueOptions {
+  /** How long a claim is exclusive before another worker may reclaim it. */
+  claimLeaseMs?: number;
+  maxAttempts?: number;
+  /** First retry delay; doubles per attempt up to `retryMaxMs`. */
+  retryBaseMs?: number;
+  retryMaxMs?: number;
+}
+
+interface ClaimRow extends Record<string, unknown> {
+  id: string;
+  task: string;
+  attempts: number;
+  claim_token: string;
+}
+
+interface DepthRow extends Record<string, unknown> {
+  ready: number;
+  processing: number;
+  delayed: number;
+  dead: number;
+}
+
+interface DeadRow extends Record<string, unknown> {
+  dead: boolean;
+}
+
+function parseClaimHandle(raw: string): { id: string; token: string } {
+  const separator = raw.indexOf(":");
+  if (separator <= 0 || separator === raw.length - 1) {
+    throw new ShareQueueTaskError("share queue claim handle is malformed");
+  }
+  return { id: raw.slice(0, separator), token: raw.slice(separator + 1) };
+}
+
 /**
- * Redis list queue: `BRPOPLPUSH ready processing` claims, `LREM` acknowledges,
- * and a failed attempt is pushed back with `attempts + 1`. The processing list
- * is the crash journal; `recover` returns entries to the ready list.
- *
- * `command` and `blocking` must be separate connections, because a blocking
- * Redis command holds its connection until it returns.
+ * Postgres queue. The row is the durable record; `claim_token` guards `ack` and
+ * `fail` so a worker whose lease expired can never delete or reschedule a newer
+ * worker's claim.
  */
-export function createRedisShareQueue(
-  command: ShareQueueRedisClient,
-  blocking: ShareQueueRedisClient,
-  options: RedisShareQueueOptions = {},
+export function createPostgresShareQueue(
+  database: Db = db,
+  options: PostgresShareQueueOptions = {},
 ): ShareQueue {
-  const keys = options.keys ?? {
-    ready: SHARE_QUEUE_READY_KEY,
-    processing: SHARE_QUEUE_PROCESSING_KEY,
-    dead: SHARE_QUEUE_DEAD_KEY,
-  };
-  const maxAttempts = options.maxAttempts ?? SHARE_QUEUE_MAX_ATTEMPTS;
+  const claimLeaseMs = Math.max(1, options.claimLeaseMs ?? DEFAULT_CLAIM_LEASE_MS);
+  const maxAttempts = Math.max(1, options.maxAttempts ?? SHARE_QUEUE_MAX_ATTEMPTS);
+  const retryBaseMs = Math.max(0, options.retryBaseMs ?? DEFAULT_RETRY_BASE_MS);
+  const retryMaxMs = Math.max(retryBaseMs, options.retryMaxMs ?? DEFAULT_RETRY_MAX_MS);
+  const lease = claimLeaseMs / 1_000;
 
   return {
     async enqueue(task) {
-      const raw = encodeShareTask({ ...task, attempts: task.attempts ?? 0 });
       await runQueueOperation(async () => {
-        await options.ensureCommandConnected?.();
-        await command.lpush(keys.ready, raw);
+        await database.execute(
+          sql`insert into share_queue (id, task) values (${uuidv7()}, ${encodeShareTask({ ...task, attempts: 0 })})`,
+        );
       });
     },
 
     async claim() {
-      let raw: string | null;
-      try {
-        await options.ensureBlockingConnected?.();
-        raw = await blocking.brpoplpush(keys.ready, keys.processing, CLAIM_TIMEOUT_SECONDS);
-      } catch (error) {
-        throw new ShareQueueUnavailableError(
-          error instanceof Error ? error.message : "share queue claim failed",
-        );
-      }
-      if (raw === null) return null;
-      try {
-        return { task: decodeShareTask(raw), raw };
-      } catch (error) {
-        // A corrupt entry must never be retried forever; quarantine it.
-        await runQueueOperation(async () => {
-          await command.lrem(keys.processing, 1, raw as string);
-          await command.lpush(keys.dead, raw as string);
-        });
-        throw error;
-      }
-    },
-
-    async ack(claim) {
-      await runQueueOperation(async () => {
-        await options.ensureCommandConnected?.();
-        await command.lrem(keys.processing, 1, claim.raw);
+      return await runQueueOperation(async () => {
+        const token = randomUUID();
+        const rows = await database.execute<ClaimRow>(sql`
+          with next as (
+            select id
+            from share_queue
+            where dead_at is null
+              and available_at <= now()
+              and (
+                claimed_at is null
+                or claimed_at < now() - make_interval(secs => ${lease})
+              )
+            order by available_at, created_at
+            for update skip locked
+            limit 1
+          )
+          update share_queue q
+          set claimed_at = now(),
+              claim_token = ${token}::uuid,
+              attempts = q.attempts + 1
+          from next
+          where q.id = next.id
+          returning q.id, q.task, q.attempts, q.claim_token
+        `);
+        const row = rows[0];
+        if (row === undefined) return null;
+        const raw = `${row.id}:${row.claim_token}`;
+        try {
+          const task = decodeShareTask(row.task);
+          // The persisted counter is authoritative; the JSON copy is stale.
+          return { task: { ...task, attempts: row.attempts }, raw };
+        } catch (error) {
+          // A corrupt entry must never be retried forever; quarantine it.
+          await database.execute(sql`
+            update share_queue
+            set dead_at = now(), claimed_at = null, claim_token = null
+            where id = ${row.id}::uuid and claim_token = ${row.claim_token}::uuid
+          `);
+          throw error;
+        }
       });
     },
 
-    async fail(claim, _error) {
-      const attempts = (claim.task.attempts ?? 0) + 1;
-      const next = encodeShareTask({ ...claim.task, attempts });
+    async ack(claim) {
+      const { id, token } = parseClaimHandle(claim.raw);
+      await runQueueOperation(async () => {
+        await database.execute(sql`
+          delete from share_queue
+          where id = ${id}::uuid and claim_token = ${token}::uuid
+        `);
+      });
+    },
+
+    async fail(claim) {
+      const { id, token } = parseClaimHandle(claim.raw);
+      const attempts = claim.task.attempts ?? 1;
+      const delayMs = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.max(0, attempts - 1));
       return await runQueueOperation(async () => {
-        await options.ensureCommandConnected?.();
-        await command.lrem(keys.processing, 1, claim.raw);
-        if (attempts >= maxAttempts) {
-          await command.lpush(keys.dead, next);
-          return "dead" as const;
-        }
-        await command.lpush(keys.ready, next);
-        return "retried" as const;
+        const rows = await database.execute<DeadRow>(sql`
+          update share_queue
+          set claimed_at = null,
+              claim_token = null,
+              dead_at = case when attempts >= ${maxAttempts} then now() else null end,
+              available_at = case
+                when attempts >= ${maxAttempts} then available_at
+                else now() + make_interval(secs => ${delayMs / 1_000})
+              end
+          where id = ${id}::uuid and claim_token = ${token}::uuid
+          returning (dead_at is not null) as dead
+        `);
+        // A lost lease leaves the row to its current owner; we did not
+        // dead-letter it, so report the retried outcome.
+        return rows[0]?.dead === true ? ("dead" as const) : ("retried" as const);
       });
     },
 
     async depth() {
       return await runQueueOperation(async () => {
-        await options.ensureCommandConnected?.();
-        const [ready, processing, dead] = await Promise.all([
-          command.llen(keys.ready),
-          command.llen(keys.processing),
-          command.llen(keys.dead),
-        ]);
-        return { ready, processing, dead };
+        const rows = await database.execute<DepthRow>(sql`
+          select
+            count(*) filter (
+              where dead_at is null
+                and (claimed_at is null or claimed_at < now() - make_interval(secs => ${lease}))
+                and available_at <= now()
+            )::int as ready,
+            count(*) filter (
+              where dead_at is null
+                and claimed_at is not null
+                and claimed_at >= now() - make_interval(secs => ${lease})
+            )::int as processing,
+            count(*) filter (
+              where dead_at is null
+                and (claimed_at is null or claimed_at < now() - make_interval(secs => ${lease}))
+                and available_at > now()
+            )::int as delayed,
+            count(*) filter (where dead_at is not null)::int as dead
+          from share_queue
+        `);
+        const row = rows[0];
+        return {
+          ready: Number(row?.ready ?? 0),
+          processing: Number(row?.processing ?? 0),
+          delayed: Number(row?.delayed ?? 0),
+          dead: Number(row?.dead ?? 0),
+        };
       });
     },
 
     async recover() {
       return await runQueueOperation(async () => {
-        await options.ensureCommandConnected?.();
-        let recovered = 0;
-        for (;;) {
-          const raw = await command.rpoplpush(keys.processing, keys.ready);
-          if (raw === null) return recovered;
-          recovered += 1;
-        }
+        const rows = await database.execute<{ id: string }>(sql`
+          update share_queue
+          set claimed_at = null, claim_token = null
+          where dead_at is null
+            and claimed_at is not null
+            and claimed_at < now() - make_interval(secs => ${lease})
+          returning id
+        `);
+        return rows.length;
       });
     },
 
     async close() {
-      await options.closeClients?.();
+      // The queue borrows the process-wide pool; it must not close it.
     },
   };
 }
 
-let configuredQueue: ShareQueue | null | undefined;
-
-/**
- * Process-wide queue built from `REDIS_URL`. Without Redis there is no durable
- * place to put an accepted share, so the gateway fails closed; it never falls
- * back to an in-memory accept.
- */
-export function createConfiguredShareQueue(url: string | undefined): ShareQueue | null {
-  if (!url) return null;
-  const clientOptions = {
-    lazyConnect: true,
-    connectTimeout: 2_000,
-    maxRetriesPerRequest: 2,
-    enableOfflineQueue: false,
-  } as const;
-  const command = new Redis(url, clientOptions);
-  const blocking = command.duplicate(clientOptions);
-  const onError = (error: Error): void => {
-    console.error(
-      JSON.stringify({
-        level: "error",
-        event: "share_queue_redis_error",
-        error: error.message,
-      }),
-    );
-  };
-  command.on("error", onError);
-  blocking.on("error", onError);
-  const connections = new Map<Redis, Promise<void>>();
-  const ensureConnected = async (client: Redis): Promise<void> => {
-    if (client.status === "ready") return;
-    if (client.status === "wait" || client.status === "end") {
-      const pending = connections.get(client) ?? client.connect();
-      connections.set(client, pending);
-      try {
-        await pending;
-      } finally {
-        connections.delete(client);
-      }
-      return;
-    }
-    // `lazyConnect` can leave a second caller observing `connecting`; it must
-    // wait for ready rather than issue a command while offline-queue is off.
-    await new Promise<void>((resolve, reject) => {
-      const ready = () => {
-        cleanup();
-        resolve();
-      };
-      const error = (cause: Error) => {
-        cleanup();
-        reject(cause);
-      };
-      const cleanup = () => {
-        client.off("ready", ready);
-        client.off("error", error);
-      };
-      client.once("ready", ready);
-      client.once("error", error);
-    });
-  };
-
-  return createRedisShareQueue(command, blocking, {
-    ensureCommandConnected: () => ensureConnected(command),
-    ensureBlockingConnected: () => ensureConnected(blocking),
-    closeClients: async () => {
-      command.disconnect();
-      blocking.disconnect();
-    },
-  });
-}
-
-export function configuredShareQueue(url: string | undefined): ShareQueue | null {
-  if (configuredQueue === undefined) {
-    configuredQueue = createConfiguredShareQueue(url);
-  }
-  return configuredQueue;
-}
-
-/** In-memory queue used by gateway/worker tests; production always uses Redis. */
+/** In-memory queue used by gateway/worker tests; production uses Postgres. */
 export interface MemoryShareQueue extends ShareQueue {
   readonly ready: string[];
   readonly processing: Set<string>;
@@ -373,7 +373,12 @@ export function createMemoryShareQueue(): MemoryShareQueue {
       return "retried";
     },
     async depth() {
-      return { ready: ready.length, processing: processing.size, dead: dead.length };
+      return {
+        ready: ready.length,
+        processing: processing.size,
+        delayed: 0,
+        dead: dead.length,
+      };
     },
     async recover() {
       const recovered = [...processing];

@@ -170,6 +170,32 @@ export const verdicts = pgTable(
   ],
 );
 
+/**
+ * Durable share-verification queue. One row per accepted share; workers claim
+ * with `for update skip locked` and hold a lease token while scoring. `task` is
+ * `encodeShareTask` output, kept as text so the queue can dead-letter a row it
+ * cannot decode.
+ */
+export const shareQueue = pgTable(
+  "share_queue",
+  {
+    id: uuid("id")
+      .primaryKey()
+      .$defaultFn(() => uuidv7()),
+    task: text("task").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    claimToken: uuid("claim_token"),
+    deadAt: timestamp("dead_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    // The claim scan only ever looks at live rows in availability order.
+    index("share_queue_claim_idx").on(table.availableAt).where(sql`${table.deadAt} is null`),
+  ],
+);
+
 /** Content-addressed task artifacts served by `GET /v1/tasks/:sha256`. */
 export const taskArtifacts = pgTable(
   "task_artifacts",
@@ -185,4 +211,5 @@ export const taskArtifacts = pgTable(
 export type JobRow = typeof jobs.$inferSelect;
 export type ShareRow = typeof shares.$inferSelect;
 export type VerdictRow = typeof verdicts.$inferSelect;
+export type ShareQueueRow = typeof shareQueue.$inferSelect;
 export type TaskArtifactRow = typeof taskArtifacts.$inferSelect;

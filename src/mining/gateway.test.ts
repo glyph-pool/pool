@@ -864,6 +864,164 @@ describeWithBun("GPP/1 shares", () => {
     });
   });
 
+  it("rejects a claimed child that cannot beat the miner's parent proof before scoring", async () => {
+    const identity = await createIdentity();
+    const queue = createMemoryShareQueue();
+    let enqueued = 0;
+    const enqueue = queue.enqueue.bind(queue);
+    queue.enqueue = async (task) => {
+      enqueued += 1;
+      await enqueue(task);
+    };
+    const scorer = new CountingScorer();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer,
+      shareQueue: queue,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    const shareId = uuidv7();
+
+    client.send("share", {
+      shareId,
+      jobId,
+      nonce: "12",
+      solution: solution(10),
+      score: "4000",
+      shift: 3,
+      parentError: "5000",
+      parentShift: 4,
+    });
+
+    const verdict = await client.nextType("verdict");
+    expect(verdict.payload).toMatchObject({
+      shareId,
+      status: "rejected",
+      stage: "pool",
+      final: true,
+      duplicate: false,
+      reasonCode: "PARENT_NOT_BEATEN",
+      score: "4000",
+      shift: 3,
+    });
+    expect(verdict.payload).not.toHaveProperty("credit");
+    expect(enqueued).toBe(0);
+    expect(scorer.calls).toHaveLength(0);
+  });
+
+  it("rejects a claimed child that only ties its re-rated parent", async () => {
+    const identity = await createIdentity();
+    const queue = createMemoryShareQueue();
+    let enqueued = 0;
+    const enqueue = queue.enqueue.bind(queue);
+    queue.enqueue = async (task) => {
+      enqueued += 1;
+      await enqueue(task);
+    };
+    const scorer = new CountingScorer();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer,
+      shareQueue: queue,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId,
+      nonce: "13",
+      solution: solution(11),
+      score: "5000",
+      shift: 4,
+      parentError: "5000",
+      parentShift: 4,
+    });
+
+    expect((await client.nextType("verdict")).payload).toMatchObject({
+      status: "rejected",
+      final: true,
+      reasonCode: "PARENT_NOT_BEATEN",
+    });
+    expect(enqueued).toBe(0);
+    expect(scorer.calls).toHaveLength(0);
+  });
+
+  it("admits and re-scores a claimed child that beats the miner's parent proof", async () => {
+    const identity = await createIdentity();
+    const queue = createMemoryShareQueue();
+    let enqueued = 0;
+    const enqueue = queue.enqueue.bind(queue);
+    queue.enqueue = async (task) => {
+      enqueued += 1;
+      await enqueue(task);
+    };
+    const scorer = new CountingScorer();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer,
+      shareQueue: queue,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+    const shareId = uuidv7();
+
+    client.send("share", {
+      shareId,
+      jobId,
+      nonce: "14",
+      solution: solution(12),
+      score: "4000",
+      shift: 4,
+      parentError: "5000",
+      parentShift: 4,
+    });
+
+    const verdict = await client.nextType("verdict");
+    expect(verdict.payload).toMatchObject({
+      shareId,
+      status: "accepted",
+      stage: "pool",
+      final: false,
+      score: DEFAULT_SCORE.toString(),
+    });
+    expect(enqueued).toBe(1);
+    expect(scorer.calls).toHaveLength(1);
+  });
+
+  it("keeps legacy admission when the parent proof is absent", async () => {
+    const identity = await createIdentity();
+    const queue = createMemoryShareQueue();
+    let enqueued = 0;
+    const enqueue = queue.enqueue.bind(queue);
+    queue.enqueue = async (task) => {
+      enqueued += 1;
+      await enqueue(task);
+    };
+    const scorer = new CountingScorer();
+    const harness = await startHarness({
+      jobSource: makeJobSource(makeJob()),
+      scorer,
+      shareQueue: queue,
+    });
+    const { client, jobId } = await openReady(harness.port, identity.token);
+
+    client.send("share", {
+      shareId: uuidv7(),
+      jobId,
+      nonce: "15",
+      solution: solution(13),
+      score: "4000",
+      shift: 1,
+    });
+
+    expect((await client.nextType("verdict")).payload).toMatchObject({
+      status: "accepted",
+      stage: "pool",
+      final: false,
+    });
+    expect(enqueued).toBe(1);
+    expect(scorer.calls).toHaveLength(1);
+  });
+
   it("fails closed when the durable queue is unavailable", async () => {
     const identity = await createIdentity();
     const harness = await startHarness({

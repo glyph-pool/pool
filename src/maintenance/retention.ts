@@ -1,4 +1,4 @@
-import { sql, type SQL } from "drizzle-orm";
+import { type SQL, sql } from "drizzle-orm";
 import { type Db, db } from "../db/client.ts";
 import { metrics } from "../observability/metrics.ts";
 
@@ -11,6 +11,8 @@ export const ANN_RETENTION_DAYS = 7;
 export const JOB_RETENTION_DAYS = 180;
 export const TASK_ARTIFACT_RETENTION_DAYS = 7;
 export const UNRESOLVED_RETENTION_DAYS = 7;
+/** Dead-lettered share queue rows are evidence only for a short while. */
+export const SHARE_QUEUE_RETENTION_DAYS = 7;
 export const PROVIDER_IDENTITY_RETENTION_DAYS = 30;
 
 /** Maximum rows touched by one statement/run; keeps locks and WAL bounded. */
@@ -43,6 +45,7 @@ export interface RetentionCandidates {
   providerJobIdentities: number;
   providerParentStates: number;
   parentAnns: number;
+  shareQueue: number;
 }
 
 export interface RetentionResult {
@@ -81,6 +84,7 @@ function emptyCandidates(): RetentionCandidates {
     providerJobIdentities: 0,
     providerParentStates: 0,
     parentAnns: 0,
+    shareQueue: 0,
   };
 }
 
@@ -93,6 +97,7 @@ function emptyDeleted(): RetentionResult["deleted"] {
     taskArtifacts: 0,
     providerJobIdentities: 0,
     providerParentStates: 0,
+    shareQueue: 0,
   };
 }
 
@@ -255,6 +260,7 @@ export async function runRetention(
   const jobCutoff = day(JOB_RETENTION_DAYS);
   const unresolvedCutoff = day(UNRESOLVED_RETENTION_DAYS);
   const artifactCutoff = day(TASK_ARTIFACT_RETENTION_DAYS);
+  const shareQueueCutoff = day(SHARE_QUEUE_RETENTION_DAYS);
   const identityCutoff = day(PROVIDER_IDENTITY_RETENTION_DAYS);
 
   const candidates = emptyCandidates();
@@ -290,6 +296,18 @@ export async function runRetention(
     `,
   );
   candidates.taskArtifacts = artifactStats.count;
+
+  const shareQueueStats = await countRows(
+    database,
+    sql`
+      select count(*)::int as count
+      from share_queue
+      where dead_at is not null
+        and dead_at < ${shareQueueCutoff.toISOString()}::timestamptz
+      limit 1
+    `,
+  );
+  candidates.shareQueue = shareQueueStats.count;
 
   try {
     const result = await database.transaction(async (tx) => {
@@ -405,6 +423,21 @@ export async function runRetention(
       `);
       deleted.taskArtifacts = removedArtifacts.length;
 
+      // Dead-lettered queue rows are diagnostic only; live rows are untouched.
+      const removedQueue = await tx.execute<{ id: string }>(sql`
+        delete from share_queue q
+        where q.ctid in (
+          select ctid
+          from share_queue
+          where dead_at is not null
+            and dead_at < ${shareQueueCutoff.toISOString()}::timestamptz
+          order by dead_at
+          limit ${limit}
+        )
+        returning q.id
+      `);
+      deleted.shareQueue = removedQueue.length;
+
       // Only now can the job row go. Re-check children and credit evidence:
       // a concurrent share insert may have waited on the row lock.
       const removedJobs = await tx.execute<{ id: string }>(sql`
@@ -441,16 +474,20 @@ export async function runRetention(
         "provider_job_identities",
         "provider_parent_states",
         "task_artifacts",
+        "share_queue",
       ] as const) {
-        const key = kind === "provider_submissions"
-          ? "providerSubmissions"
-          : kind === "provider_job_identities"
-            ? "providerJobIdentities"
-            : kind === "provider_parent_states"
-              ? "providerParentStates"
-              : kind === "task_artifacts"
-                ? "taskArtifacts"
-                : kind;
+        const key =
+          kind === "provider_submissions"
+            ? "providerSubmissions"
+            : kind === "provider_job_identities"
+              ? "providerJobIdentities"
+              : kind === "provider_parent_states"
+                ? "providerParentStates"
+                : kind === "task_artifacts"
+                  ? "taskArtifacts"
+                  : kind === "share_queue"
+                    ? "shareQueue"
+                    : kind;
         const value = deleted[key as keyof typeof deleted];
         if (value > 0) {
           metrics.incrementCounter(
@@ -534,6 +571,7 @@ export function startRetentionWorker(options: RetentionWorkerOptions = {}): Rete
           shares: result.deleted.shares,
           verdicts: result.deleted.verdicts,
           taskArtifacts: result.deleted.taskArtifacts,
+          shareQueue: result.deleted.shareQueue,
           parentAnnsNulled: result.parentAnnsNulled,
         });
         return result;

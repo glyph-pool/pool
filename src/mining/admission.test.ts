@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   type AdmissionRedisClient,
-  HANDSHAKE_IP_RULE,
-  HANDSHAKE_USER_RULE,
   createMemoryHandshakeAdmission,
   createRedisHandshakeAdmission,
+  HANDSHAKE_IP_RULE,
+  HANDSHAKE_USER_RULE,
 } from "./admission.ts";
 
 describe("GPP/1 handshake admission", () => {

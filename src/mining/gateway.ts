@@ -31,7 +31,6 @@ import {
   isGppError,
 } from "../protocol/errors.ts";
 import { ulid } from "../protocol/ids.ts";
-import { isRootParent } from "./job.ts";
 import type {
   ClosePayload,
   ErrorPayload,
@@ -48,10 +47,16 @@ import {
   type HandshakeAdmission,
 } from "./admission.ts";
 import { bytesToHex, sha256, sha256Hex } from "./hash.ts";
-import { assertServableJob, MAX_SHIFT, miningJobToPayload } from "./job.ts";
+import {
+  assertServableJob,
+  isRootParent,
+  MAX_SHIFT,
+  miningJobToPayload,
+  ratingBeatsParent,
+} from "./job.ts";
 import { type ResumeClientBinding, ResumeTokenStore } from "./resume.ts";
 import { resolveBannedRigOwner } from "./rig-access.ts";
-import { configuredShareQueue, type ShareQueue, type ShareQueueTask } from "./share-queue.ts";
+import type { ShareQueue, ShareQueueTask } from "./share-queue.ts";
 import type { ShareVerdictSink } from "./share-worker.ts";
 import {
   type FinalVerdictRecord,
@@ -118,8 +123,8 @@ async function recordRigAccountingMode(input: AccountingModeUpdate): Promise<voi
 export interface MiningGatewayOptions {
   jobSource: JobSource;
   /**
-   * Durable verification queue. `undefined` uses `REDIS_URL`; `null` forces
-   * fail-closed enqueue (used by the explicitly degraded runtime).
+   * Durable verification queue. `null` (or omitted) forces a fail-closed
+   * enqueue; the runtime always injects the Postgres queue.
    */
   shareQueue?: ShareQueue | null;
   store?: MiningStore;
@@ -454,8 +459,7 @@ export function createDefaultMiningGateway(
 
 export function createMiningGateway(options: MiningGatewayOptions): MiningGateway {
   const store = options.store ?? miningStore;
-  const shareQueue =
-    options.shareQueue === undefined ? configuredShareQueue(env.REDIS_URL) : options.shareQueue;
+  const shareQueue = options.shareQueue ?? null;
   const maxShareQueueDepth = options.maxShareQueueDepth ?? 2_000;
   const authenticate = options.authenticate ?? resolveGatewayIdentity;
   const recordAccountingMode = options.recordAccountingMode ?? recordRigAccountingMode;
@@ -1485,15 +1489,20 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
       return;
     }
 
-    // Only a child that can beat the record tip is worth the CPU scorer. The
-    // miner rating is advisory; admitted shares are still re-scored.
-    if (
-      !isRootParent(job.parent) &&
-      payload.score !== undefined &&
-      payload.shift !== undefined
-    ) {
-      const claimed = BigInt(payload.score);
-      if (payload.shift <= job.parent.shift && claimed >= job.parent.score) {
+    // Only a child that can beat the parent is worth a scorer walk. When the
+    // miner sends the parent re-rated on this task, the claimed child must
+    // strictly beat that tuple; without the proof, fall back to the recorded
+    // job.parent comparison (a root child is exempt there). Either way the
+    // claim is advisory: every admitted share is still re-scored.
+    if (payload.score !== undefined && payload.shift !== undefined) {
+      const claimed = { score: BigInt(payload.score), shift: payload.shift };
+      const parent =
+        payload.parentError !== undefined && payload.parentShift !== undefined
+          ? { score: BigInt(payload.parentError), shift: payload.parentShift }
+          : isRootParent(job.parent)
+            ? undefined
+            : { score: job.parent.score, shift: job.parent.shift };
+      if (parent !== undefined && !ratingBeatsParent(claimed, parent)) {
         sendVerdictPayload(state, {
           shareId: payload.shareId,
           status: "rejected",
@@ -1501,8 +1510,8 @@ export function createMiningGateway(options: MiningGatewayOptions): MiningGatewa
           final: true,
           duplicate: false,
           reasonCode: "PARENT_NOT_BEATEN",
-          score: claimed.toString(),
-          shift: payload.shift,
+          score: claimed.score.toString(),
+          shift: claimed.shift,
         });
         return;
       }

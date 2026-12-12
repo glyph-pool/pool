@@ -19,6 +19,7 @@ import type {
   SubmissionOptions,
 } from "../provider/index.ts";
 import { isProviderError, isRetryableProviderError, truncateDetail } from "../provider/index.ts";
+import { applyOnchainRecord, beatsRecord, readRecordGate } from "./record.ts";
 import {
   type ProviderSubmissionRow,
   providerJobIdentities,
@@ -70,6 +71,9 @@ interface FinalizeOutcome {
   providerReference?: string;
   providerScore?: bigint;
   providerShift?: number;
+  onchainTick?: number;
+  onchainIndex?: number;
+  onchainCommittedAt?: Date;
 }
 
 interface Candidate {
@@ -445,6 +449,23 @@ export class ProviderSubmissionWorker {
       });
       return "finalized";
     }
+    // The record gate is additional to the parent gate: a share that cannot
+    // strictly beat the identity's current record (or, absent one, the best
+    // observed provider node) is rejected before the provider call.
+    const recordGate = await readRecordGate(this.#database, candidate.identity, candidate.epoch);
+    if (
+      recordGate.tuple !== null &&
+      candidate.shift !== null &&
+      candidate.score !== null &&
+      !beatsRecord({ shift: candidate.shift, error: candidate.score }, recordGate.tuple)
+    ) {
+      await this.#finalize(candidate, now, {
+        status: "rejected",
+        reasonCode: "NOT_A_RECORD",
+        providerScore: recordGate.tuple.error,
+      });
+      return "finalized";
+    }
     if (
       candidate.score > BigInt(Number.MAX_SAFE_INTEGER) ||
       !Number.isInteger(candidate.shift) ||
@@ -707,6 +728,13 @@ export class ProviderSubmissionWorker {
         ? { providerScore: BigInt(receipt.computedScore) }
         : {}),
       ...(providerShift === undefined ? {} : { providerShift }),
+      ...(receipt.onchain === null
+        ? {}
+        : {
+            onchainTick: receipt.onchain.tick,
+            onchainIndex: receipt.onchain.index,
+            onchainCommittedAt: new Date(receipt.onchain.committedSeenAt),
+          }),
     };
   }
 
@@ -1012,6 +1040,9 @@ export class ProviderSubmissionWorker {
           providerReference: outcome.providerReference ?? null,
           providerScore:
             outcome.providerScore === undefined ? null : outcome.providerScore.toString(),
+          onchainTick: outcome.onchainTick ?? null,
+          onchainIndex: outcome.onchainIndex ?? null,
+          onchainCommittedAt: outcome.onchainCommittedAt ?? null,
           lastError: null,
           lockedUntil: null,
           nextAttemptAt: null,
@@ -1019,6 +1050,28 @@ export class ProviderSubmissionWorker {
           updatedAt: new Date(now),
         })
         .where(eq(providerSubmissions.shareId, candidate.shareId));
+      if (
+        outcome.status === "accepted" &&
+        candidate.identity !== null &&
+        outcome.onchainTick !== undefined &&
+        outcome.onchainIndex !== undefined &&
+        outcome.onchainCommittedAt !== undefined
+      ) {
+        const shift = outcome.providerShift ?? candidate.shift;
+        const error = outcome.providerScore ?? (candidate.score === null ? null : candidate.score);
+        if (shift !== null && error !== null) {
+          await applyOnchainRecord(tx, {
+            identity: candidate.identity,
+            epoch: candidate.epoch,
+            shift,
+            error,
+            tick: outcome.onchainTick,
+            index: outcome.onchainIndex,
+            committedAt: outcome.onchainCommittedAt,
+            observedAt: new Date(now),
+          });
+        }
+      }
     });
   }
 

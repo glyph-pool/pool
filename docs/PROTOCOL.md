@@ -43,7 +43,7 @@ suite (the fixtures are read from the sibling `protocol` checkout, never copied 
 | No compression | `permessage-deflate` disabled |
 | Subprotocol `gpp.v1` | Selected when offered; browsers with a foreign `Origin` are rejected with 403 before upgrade |
 | Heartbeat 15 s / 45 s | Control ping plus application `ping`/`pong`, negotiated in `welcome` |
-| Durable share queue | `welcome.limits.maxInflightShares` bounds the miner's window; accepted shares are verified asynchronously from a Redis queue |
+| Durable share queue | `welcome.limits.maxInflightShares` bounds the miner's window; accepted shares are verified asynchronously from a Postgres queue |
 
 ## 3. Sessions and handshake
 
@@ -187,7 +187,7 @@ constraint on `(job_id, solution_hash)`. Distinct solutions may share a hint.
 
 - The pool advertises `maxInflightShares` in `welcome`; the default is 8. The miner bounds its own
   window with it.
-- Accepted shares are written to a durable Redis queue and verified by a worker pool, so the
+- Accepted shares are written to a durable Postgres queue and verified by a worker pool, so the
   websocket read path never waits for the CPU scorer and a burst is not rejected for volume. The
   pool sends no provisional verdict until the worker records it.
 - If the queue is unavailable the share fails closed with retryable `SCORER_UNAVAILABLE`; it is

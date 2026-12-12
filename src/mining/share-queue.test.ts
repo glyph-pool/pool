@@ -1,25 +1,32 @@
-import { describe, expect, it } from "vitest";
+import { sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { env } from "../config.ts";
+import * as schema from "../db/schema.ts";
 import {
-  createRedisShareQueue,
+  createPostgresShareQueue,
   decodeShareTask,
   encodeShareTask,
-  SHARE_QUEUE_MAX_ATTEMPTS,
-  type ShareQueueRedisClient,
   type ShareQueueTask,
   ShareQueueTaskError,
   ShareQueueUnavailableError,
 } from "./share-queue.ts";
 
-const READY = "test:ready";
-const PROCESSING = "test:processing";
-const DEAD = "test:dead";
+// A dedicated handle: Bun runs test files in one process, and another mining
+// test may close the process-wide client while this file is still running.
+const client = postgres(env.DATABASE_URL, { max: 4, prepare: false });
+const db = drizzle(client, { schema });
+
+/** Every row this file creates carries this marker so cleanup is exclusive. */
+const PREFIX = `share-queue-test-${process.pid}-${Date.now()}`;
 
 function task(overrides: Partial<ShareQueueTask> = {}): ShareQueueTask {
   return {
-    sessionId: "session-1",
-    userId: "user-1",
-    jobId: "job-1",
-    shareId: "share-1",
+    sessionId: `${PREFIX}-session`,
+    userId: `${PREFIX}-user`,
+    jobId: `${PREFIX}-job`,
+    shareId: `${PREFIX}-share`,
     nonce: "42",
     solution: Buffer.alloc(32, 1).toString("base64"),
     epochMiningSeed: Buffer.alloc(32, 2).toString("base64"),
@@ -30,61 +37,20 @@ function task(overrides: Partial<ShareQueueTask> = {}): ShareQueueTask {
   };
 }
 
-interface FakeRedis extends ShareQueueRedisClient {
-  lists: Map<string, string[]>;
+function requireClaim<T>(claim: T | null): T {
+  if (claim === null) throw new Error("expected a claimed share");
+  return claim;
 }
 
-function fakeRedis(): FakeRedis {
-  const lists = new Map<string, string[]>([
-    [READY, []],
-    [PROCESSING, []],
-    [DEAD, []],
-  ]);
-  const list = (key: string): string[] => {
-    const entry = lists.get(key);
-    if (entry === undefined) throw new Error(`unknown list ${key}`);
-    return entry;
-  };
-  return {
-    lists,
-    async lpush(key, value) {
-      list(key).unshift(value);
-      return list(key).length;
-    },
-    async brpoplpush(source, destination, _timeout) {
-      const value = list(source).pop();
-      if (value === undefined) return null;
-      list(destination).unshift(value);
-      return value;
-    },
-    async rpoplpush(source, destination) {
-      const value = list(source).pop();
-      if (value === undefined) return null;
-      list(destination).unshift(value);
-      return value;
-    },
-    async lrem(key, _count, value) {
-      const entry = list(key);
-      const index = entry.indexOf(value);
-      if (index === -1) return 0;
-      entry.splice(index, 1);
-      return 1;
-    },
-    async llen(key) {
-      return list(key).length;
-    },
-    async quit() {
-      return "OK";
-    },
-  };
+async function cleanup(): Promise<void> {
+  await db.execute(sql`delete from share_queue where task like ${`%${PREFIX}%`}`);
 }
 
-function queue(redis: FakeRedis, maxAttempts = SHARE_QUEUE_MAX_ATTEMPTS) {
-  return createRedisShareQueue(redis, redis, {
-    maxAttempts,
-    keys: { ready: READY, processing: PROCESSING, dead: DEAD },
-  });
-}
+afterEach(cleanup);
+afterAll(async () => {
+  await cleanup();
+  await client.end({ timeout: 5 });
+});
 
 describe("share queue task encoding", () => {
   it("round-trips the compact task", () => {
@@ -98,81 +64,141 @@ describe("share queue task encoding", () => {
   });
 });
 
-describe("Redis share queue", () => {
-  it("atomically claims into the processing list and acknowledges", async () => {
-    const redis = fakeRedis();
-    const shareQueue = queue(redis);
-    await shareQueue.enqueue(task());
+describe("Postgres share queue", () => {
+  it("claims one task, increments attempts, and acknowledges it away", async () => {
+    const queue = createPostgresShareQueue(db);
+    const before = await queue.depth();
+    await queue.enqueue(task());
 
-    const claim = await shareQueue.claim();
-    expect(claim?.task.shareId).toBe("share-1");
-    expect(redis.lists.get(READY)).toHaveLength(0);
-    expect(redis.lists.get(PROCESSING)).toHaveLength(1);
-    expect(await shareQueue.depth()).toEqual({ ready: 0, processing: 1, dead: 0 });
+    const claim = await queue.claim();
+    expect(claim?.task.shareId).toBe(`${PREFIX}-share`);
+    expect(claim?.task.attempts).toBe(1);
+    expect(await queue.depth()).toEqual({
+      ready: before.ready,
+      processing: before.processing + 1,
+      delayed: before.delayed,
+      dead: before.dead,
+    });
 
-    await shareQueue.ack(claim as NonNullable<typeof claim>);
-    expect(redis.lists.get(PROCESSING)).toHaveLength(0);
-    expect(await shareQueue.depth()).toEqual({ ready: 0, processing: 0, dead: 0 });
+    await queue.ack(requireClaim(claim));
+    const after = await queue.depth();
+    expect(after.ready).toBe(before.ready);
+    expect(after.processing).toBe(before.processing);
   });
 
-  it("retries with an incremented attempt and dead-letters at the cap", async () => {
-    const redis = fakeRedis();
-    const shareQueue = queue(redis, 2);
-    await shareQueue.enqueue(task());
+  it("never returns the same task to two concurrent claims", async () => {
+    const queue = createPostgresShareQueue(db);
+    const shareIds = Array.from({ length: 6 }, (_, index) => `${PREFIX}-concurrent-${index}`);
+    for (const shareId of shareIds) {
+      await queue.enqueue(task({ shareId }));
+    }
 
-    const first = await shareQueue.claim();
-    expect(await shareQueue.fail(first as NonNullable<typeof first>, new Error("boom"))).toBe(
-      "retried",
+    const claims = await Promise.all(shareIds.map(async () => await queue.claim()));
+    const own = claims.filter(
+      (claim): claim is NonNullable<typeof claim> =>
+        claim?.task.shareId.startsWith(PREFIX) ?? false,
     );
-    const retried = await shareQueue.claim();
-    expect(retried?.task.attempts).toBe(1);
-    expect(await shareQueue.fail(retried as NonNullable<typeof retried>, new Error("boom"))).toBe(
-      "dead",
+    expect(own).toHaveLength(6);
+    const handles = new Set(own.map((claim) => claim.raw));
+    expect(handles.size).toBe(6);
+    const claimedIds = new Set(own.map((claim) => claim.task.shareId));
+    expect(claimedIds.size).toBe(6);
+    await Promise.all(own.map(async (claim) => await queue.ack(claim)));
+  });
+
+  it("keeps a fresh lease exclusive and reclaims an expired one", async () => {
+    const queue = createPostgresShareQueue(db);
+    await queue.enqueue(task({ shareId: `${PREFIX}-lease` }));
+
+    const first = await queue.claim();
+    expect(first?.task.shareId).toBe(`${PREFIX}-lease`);
+    // A live claim is invisible to other workers.
+    const blocked = await db.execute<{ id: string }>(sql`
+      select id from share_queue
+      where task like ${`%${PREFIX}-lease%`}
+        and dead_at is null
+        and available_at <= now()
+        and (claimed_at is null or claimed_at < now() - interval '120 seconds')
+      limit 1
+    `);
+    expect(blocked).toHaveLength(0);
+
+    await db.execute(sql`
+      update share_queue
+      set claimed_at = now() - interval '10 minutes'
+      where task like ${`%${PREFIX}-lease%`}
+    `);
+    const reclaimed = await queue.claim();
+    expect(reclaimed?.task.shareId).toBe(`${PREFIX}-lease`);
+    expect(reclaimed?.task.attempts).toBe(2);
+    await queue.ack(requireClaim(reclaimed));
+  });
+
+  it("retries with backoff and dead-letters at the attempt cap", async () => {
+    const queue = createPostgresShareQueue(db, { maxAttempts: 2, retryBaseMs: 60_000 });
+    const before = await queue.depth();
+    await queue.enqueue(task({ shareId: `${PREFIX}-retry` }));
+
+    const first = await queue.claim();
+    expect(await queue.fail(requireClaim(first), new Error("boom"))).toBe("retried");
+    const delayed = await queue.depth();
+    expect(delayed.delayed).toBe(before.delayed + 1);
+    expect(delayed.ready).toBe(before.ready);
+
+    // Skip the backoff so the retry is claimable now.
+    await db.execute(sql`
+      update share_queue set available_at = now()
+      where task like ${`%${PREFIX}-retry%`}
+    `);
+    const second = await queue.claim();
+    expect(second?.task.attempts).toBe(2);
+    expect(await queue.fail(requireClaim(second), new Error("boom"))).toBe("dead");
+    const after = await queue.depth();
+    expect(after.dead).toBe(before.dead + 1);
+    expect(after.delayed).toBe(before.delayed);
+  });
+
+  it("quarantines a corrupt task instead of retrying it", async () => {
+    const queue = createPostgresShareQueue(db);
+    const corrupt = `{not json ${PREFIX}-corrupt`;
+    await db.execute(
+      sql`insert into share_queue (id, task) values (gen_random_uuid(), ${corrupt})`,
     );
-    expect(redis.lists.get(DEAD)).toHaveLength(1);
-    expect(redis.lists.get(READY)).toHaveLength(0);
+
+    await expect(queue.claim()).rejects.toThrow(ShareQueueTaskError);
+    const rows = await db.execute<{ dead: boolean }>(sql`
+      select (dead_at is not null) as dead
+      from share_queue
+      where task = ${corrupt}
+    `);
+    expect(rows[0]?.dead).toBe(true);
   });
 
-  it("quarantines a corrupt entry instead of retrying it", async () => {
-    const redis = fakeRedis();
-    const shareQueue = queue(redis);
-    redis.lists.get(READY)?.push("{not json");
-    await expect(shareQueue.claim()).rejects.toThrow(ShareQueueTaskError);
-    expect(redis.lists.get(DEAD)).toHaveLength(1);
-    expect(redis.lists.get(PROCESSING)).toHaveLength(0);
+  it("reports ready, processing, delayed and dead depth", async () => {
+    const queue = createPostgresShareQueue(db, { retryBaseMs: 60_000 });
+    const before = await queue.depth();
+    await queue.enqueue(task({ shareId: `${PREFIX}-depth-ready` }));
+    expect((await queue.depth()).ready).toBe(before.ready + 1);
+
+    const claim = await queue.claim();
+    const processing = await queue.depth();
+    expect(processing.processing).toBe(before.processing + 1);
+
+    await queue.fail(requireClaim(claim), new Error("later"));
+    const delayed = await queue.depth();
+    expect(delayed.delayed).toBe(before.delayed + 1);
+    expect(delayed.processing).toBe(before.processing);
   });
 
-  it("recovers entries left in the processing list", async () => {
-    const redis = fakeRedis();
-    const shareQueue = queue(redis);
-    redis.lists.get(PROCESSING)?.push(encodeShareTask(task()));
-    expect(await shareQueue.recover()).toBe(1);
-    expect(redis.lists.get(READY)).toHaveLength(1);
-  });
-
-  it("fails closed when Redis is unavailable", async () => {
-    const broken: ShareQueueRedisClient = {
-      async lpush() {
+  it("fails closed with ShareQueueUnavailableError when the database fails", async () => {
+    const broken = {
+      execute: async () => {
         throw new Error("connection refused");
       },
-      async brpoplpush() {
-        throw new Error("connection refused");
-      },
-      async rpoplpush() {
-        throw new Error("connection refused");
-      },
-      async lrem() {
-        throw new Error("connection refused");
-      },
-      async llen() {
-        throw new Error("connection refused");
-      },
-      async quit() {
-        return "OK";
-      },
-    };
-    const shareQueue = createRedisShareQueue(broken, broken);
-    await expect(shareQueue.enqueue(task())).rejects.toBeInstanceOf(ShareQueueUnavailableError);
-    await expect(shareQueue.claim()).rejects.toBeInstanceOf(ShareQueueUnavailableError);
+    } as unknown as typeof db;
+    const queue = createPostgresShareQueue(broken);
+    await expect(queue.enqueue(task())).rejects.toBeInstanceOf(ShareQueueUnavailableError);
+    await expect(queue.claim()).rejects.toBeInstanceOf(ShareQueueUnavailableError);
+    await expect(queue.depth()).rejects.toBeInstanceOf(ShareQueueUnavailableError);
   });
 });

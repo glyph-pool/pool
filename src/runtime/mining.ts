@@ -1,19 +1,16 @@
 import type { Env } from "../config.ts";
 import { env } from "../config.ts";
 import type { Db } from "../db/client.ts";
-import { EngineDescent } from "../engine/descent.ts";
-import { NeuronJobSource } from "../engine/neuron-source.ts";
 import {
   type AssignmentLeaseStore,
   createProviderRuntime,
   PostgresAssignmentLeaseStore,
   type ProviderRuntime,
 } from "../jobs/index.ts";
-import type { ProviderJobReader } from "../jobs/provider-source.ts";
 import { type RetentionWorker, startRetentionWorker } from "../maintenance/retention.ts";
 import {
-  createConfiguredShareQueue,
   createMiningGateway,
+  createPostgresShareQueue,
   createShareQueueWorker,
   EmptyJobSource,
   type MiningGateway,
@@ -48,6 +45,7 @@ export interface MiningRuntimeConfig {
   uncommittedTimeoutMs: number;
   allowedOrigins: string[];
   shareQueueConcurrency: number;
+  jobTtlMs: number;
 }
 
 /** The enabled runtime needs all four values; anything missing degrades the gateway. */
@@ -77,6 +75,7 @@ export function resolveMiningRuntimeConfig(source: Env): {
       scorerReadyCacheMs: source.SCORER_READY_CACHE_MS,
       uncommittedTimeoutMs: source.MINING_UNCOMMITTED_TIMEOUT_MS,
       shareQueueConcurrency: source.SHARE_QUEUE_CONCURRENCY,
+      jobTtlMs: source.JOB_TTL_MS,
       allowedOrigins: [
         ...new Set([new URL(source.WEB_ORIGIN).origin, new URL(source.BETTER_AUTH_URL).origin]),
       ],
@@ -146,7 +145,7 @@ export interface MiningRuntimeDependencies {
   authenticate?: (token: string) => Promise<RigIdentity | null>;
   clock?: () => number;
   scorerClient?: Pick<ScorerHttpClient, "ready">;
-  /** Durable share queue; defaults to the `REDIS_URL` connection. */
+  /** Durable share queue; defaults to the Postgres `share_queue` table. */
   shareQueue?: ShareQueue;
   /** Start the hourly retention/ANN sweep; default true. */
   retention?: boolean;
@@ -176,11 +175,9 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   // degraded rather than growing an in-process, lossy backlog.
   const shareQueue =
     missing.length === 0
-      ? (dependencies.shareQueue ?? createConfiguredShareQueue(sourceEnv.REDIS_URL))
+      ? (dependencies.shareQueue ?? createPostgresShareQueue(dependencies.database))
       : null;
-  const queueMissing =
-    missing.length === 0 && shareQueue === null ? ["share_queue_not_configured"] : [];
-  const degradedReasons = [...missing, ...queueMissing];
+  const degradedReasons = missing;
   const enabled = missing.length === 0 && shareQueue !== null;
   let retention: RetentionWorker | null = null;
   let shareQueueWorker: ShareQueueWorker | null = null;
@@ -270,14 +267,6 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     },
   });
 
-  // Shape/probe/craft operations are longer than a share score; use a
-  // dedicated client so a slow cone probe never delays the share verifier.
-  const engineScorer = new ScorerHttpClient({
-    baseUrl: scorerUrl,
-    timeoutMs: Math.max(config.scorerTimeoutMs, 30_000),
-    maxAttempts: 1,
-  });
-
   const policyName = process.env.GLYPH_POLICY_ALLOCATION;
   const allocationPolicy =
     policyName === "coverage" || policyName === "focus" || policyName === "cohort"
@@ -314,6 +303,7 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     targetScore,
     workerLanes,
     pinnedIdentities,
+    jobTtlMs: config.jobTtlMs,
     allowUnpinnedRoot: process.env.GLYPH_ALLOW_UNPINNED_ROOT === "1",
     parentAbSplit,
     parentPolicy: {
@@ -324,12 +314,6 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
         ? { maxParentAttempts }
         : {}),
     },
-    ...(process.env.GLYPH_ENGINE_NEURON_PARENTS === "1"
-      ? {
-          engine: (client: ProviderJobReader) =>
-            new NeuronJobSource({ client, scorer: engineScorer }),
-        }
-      : {}),
     uncommittedTimeoutMs: config.uncommittedTimeoutMs,
     onSubmissionError: ({ shareId, message }) => {
       logError("provider_submission_failed", { shareId, message });
@@ -379,18 +363,6 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
     logError,
   });
 
-  const descent =
-    process.env.GLYPH_ENGINE_DESCENT === "1"
-      ? new EngineDescent({
-          client: provider.client,
-          scorer: engineScorer,
-          maxIdentities: Number(process.env.GLYPH_ENGINE_DESCENT_IDENTITIES ?? "8"),
-          concurrency: Number(process.env.GLYPH_ENGINE_DESCENT_CONCURRENCY ?? "4"),
-          intervalMs: Number(process.env.GLYPH_ENGINE_DESCENT_INTERVAL_MS ?? "60000"),
-          log: (event, fields) => log(event, fields),
-        })
-      : null;
-
   // SSE phase/anchor changes push the refreshed snapshot to live sessions at
   // once instead of waiting for the next refresh timer. The feed keeps at most
   // a handful of subscribers and awaits each, so a slow push is backpressure.
@@ -410,7 +382,6 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       startRetention();
       shareQueueWorker?.start();
       provider.start();
-      descent?.start();
       // Establish the public scorer state at boot instead of waiting for the
       // first job-issue probe; jobs still re-check the cached readiness gate.
       void scorerReady();
@@ -430,7 +401,6 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
       shareQueueWorker?.stop();
       const feed = provider.events?.status();
       provider.stop();
-      descent?.stop();
       gateway.closeAll();
       void queue.close();
       setMiningObservabilitySource(null);

@@ -322,6 +322,13 @@ export const sharePayloadSchema = z.object({
   /** Miner-local rating; used only to admit record-eligible shares to scoring. */
   score: decimal.optional(),
   shift: z.number().int().min(0).max(168).optional(),
+  /**
+   * Parent re-rated by the miner on this job's task data. Advisory only: with
+   * both fields and the claimed child rating, admission may reject a share
+   * before scoring, but every admitted share is still re-scored.
+   */
+  parentError: decimal.optional(),
+  parentShift: z.number().int().min(0).max(168).optional(),
 });
 
 export const hashratePayloadSchema = hashrateSchema;

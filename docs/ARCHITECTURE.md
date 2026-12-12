@@ -138,8 +138,8 @@ Key properties:
   solution as the provider nonce); the provider returns its own dedup reference, which the pool
   stores for receipt lookup. The client `shareId` is not the provider key.
 - **Share queue.** The websocket handler validates the envelope, deduplicates by client share id and
-  full solution, proves job ownership, and enqueues a compact task on the Redis-backed durable
-  queue; it never scores inline. A bounded worker pool (`SHARE_QUEUE_CONCURRENCY`, default 8)
+  full solution, proves job ownership, and enqueues a compact task on the Postgres-backed durable
+  queue; it never scores inline. A bounded worker pool (`SHARE_QUEUE_CONCURRENCY`, default 2)
   reloads the job, re-checks deadline/grace and durable cancellation, scores through the pool
   scorer, applies the same floor/shift gate, records the verdict, and pushes it to the live
   session. A disconnected miner gets the stored verdict on resume replay. `welcome.limits.maxInflightShares`

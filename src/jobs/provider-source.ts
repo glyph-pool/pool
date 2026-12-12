@@ -1,12 +1,18 @@
-import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, notInArray, or, sql } from "drizzle-orm";
-import { type Db, db } from "../db/client.ts";
 import {
-  type EngineJobParent,
-  type EngineJobRequest,
-  type EngineJobSelection,
-  type EngineJobSource,
-  normalizeEngineSelection,
-} from "../engine/job-source.ts";
+  and,
+  desc,
+  eq,
+  exists,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  notInArray,
+  or,
+  sql,
+} from "drizzle-orm";
+import { type Db, db } from "../db/client.ts";
 import type { TaskArtifactStore } from "../mining/artifacts.ts";
 import { hexToBytes, sha256Hex } from "../mining/hash.ts";
 import { assertServableJob, MAX_SHIFT, ROOT_PARENT_INDEX } from "../mining/job.ts";
@@ -21,6 +27,7 @@ import {
   type MiningJob,
   type RigIdentity,
 } from "../mining/types.ts";
+import { metrics } from "../observability/metrics.ts";
 import { ANN_BYTES } from "../protocol/constants.ts";
 import { ulid } from "../protocol/ids.ts";
 import type {
@@ -35,7 +42,6 @@ import type {
   ConditionalResponse,
   PoolAssignmentSeed,
 } from "../provider/index.ts";
-import { metrics } from "../observability/metrics.ts";
 import { type AssignmentLeaseStore, PostgresAssignmentLeaseStore } from "./leases.ts";
 import {
   type AllocationPolicy,
@@ -62,7 +68,7 @@ const UINT32_MAX = 4_294_967_295n;
 // Rotate before the deadline so a ready session receives its successor while
 // the current walk is still valid. The old job keeps accepting shares for a
 // short grace window instead of being cancelled the moment a successor exists.
-const JOB_ROTATION_LEAD_MS = 15_000;
+const MAX_JOB_ROTATION_LEAD_MS = 60_000;
 const JOB_GRACE_MS = 15_000;
 const DEFAULT_ALGORITHM_VERSION = "1.0.0";
 const ROOT_SENTINEL = { tick: 0, index: ROOT_PARENT_INDEX } as const;
@@ -145,13 +151,6 @@ export interface ProviderJobSourceOptions {
   pinnedIdentities?: readonly string[];
   /** Allow unpinned empty-tree identities to bootstrap from the virtual root. */
   allowUnpinnedRoot?: boolean;
-  /**
-   * Optional engine hook that picks the parent for an identity's next job.
-   * When it has no selection (or fails/returns something unverifiable) the
-   * provider-selected parent is used. It never changes leases, deadlines or
-   * durable job reuse.
-   */
-  engine?: EngineJobSource;
 }
 
 interface ProviderState {
@@ -261,20 +260,6 @@ function isUsableTreeNode(node: AntTreeNode): boolean {
   );
 }
 
-/** The engine's parent in the shape the durable parent record and job expect. */
-function parentFromEngine(parent: EngineJobParent): SelectedParent {
-  return {
-    tick: parent.tick,
-    index: parent.index,
-    score: parent.score,
-    shift: parent.shift,
-    depth: parent.depth ?? null,
-    childCount: parent.childCount ?? null,
-    anchorTick: parent.anchorTick ?? null,
-    ann: parent.ann,
-  };
-}
-
 /**
  * Provider-backed job source.
  *
@@ -293,10 +278,10 @@ export class ProviderJobSource implements JobSource {
   readonly #refreshIntervalMs: number;
   readonly #staleGraceMs: number;
   readonly #jobTtlMs: number;
+  readonly #rotationLeadMs: number;
   readonly #leaseTtlMs: number;
   readonly #algorithmVersion: string;
   readonly #scorerReady: (() => Promise<boolean>) | undefined;
-  readonly #engine: EngineJobSource | undefined;
   readonly #maxTreePages: number;
   readonly #maxParentChildren: number;
   readonly #maxDepth: number;
@@ -350,11 +335,14 @@ export class ProviderJobSource implements JobSource {
     this.#clock = options.clock ?? Date.now;
     this.#refreshIntervalMs = options.refreshIntervalMs ?? 5_000;
     this.#staleGraceMs = options.staleGraceMs ?? 30_000;
-    this.#jobTtlMs = options.jobTtlMs ?? 120_000;
+    this.#jobTtlMs = options.jobTtlMs ?? 600_000;
+    this.#rotationLeadMs = Math.max(
+      1,
+      Math.min(MAX_JOB_ROTATION_LEAD_MS, Math.floor(this.#jobTtlMs / 5)),
+    );
     this.#leaseTtlMs = options.leaseTtlMs ?? Math.max(this.#refreshIntervalMs * 3, 60_000);
     this.#algorithmVersion = options.algorithmVersion ?? DEFAULT_ALGORITHM_VERSION;
     this.#scorerReady = options.scorerReady;
-    this.#engine = options.engine;
     const policy = options.parentPolicy ?? {};
     this.#maxTreePages = policy.maxTreePages ?? 16;
     this.#maxParentChildren = policy.maxParentChildren ?? 1;
@@ -450,17 +438,7 @@ export class ProviderJobSource implements JobSource {
       const seed = await this.#leaseIdentity(state, identity, lane, now, excluded);
       if (!seed) return empty;
       const job = await this.#withIdentityLock(seed.identity, () =>
-        this.#jobFor(
-          state,
-          epoch,
-          seed,
-          artifact,
-          identity,
-          lane,
-          shiftLimit,
-          now,
-          state.stale,
-        ),
+        this.#jobFor(state, epoch, seed, artifact, identity, lane, shiftLimit, now, state.stale),
       );
       if (job) {
         return {
@@ -953,12 +931,10 @@ export class ProviderJobSource implements JobSource {
     if (this.#treeKnown.size > 0) {
       const pinned = ordered.filter((seed) => this.#pinnedIdentities.has(seed.identity));
       const known = ordered.filter(
-        (seed) =>
-          !this.#pinnedIdentities.has(seed.identity) && this.#treeKnown.has(seed.identity),
+        (seed) => !this.#pinnedIdentities.has(seed.identity) && this.#treeKnown.has(seed.identity),
       );
       const rest = ordered.filter(
-        (seed) =>
-          !this.#pinnedIdentities.has(seed.identity) && !this.#treeKnown.has(seed.identity),
+        (seed) => !this.#pinnedIdentities.has(seed.identity) && !this.#treeKnown.has(seed.identity),
       );
       ordered = [...pinned, ...known, ...rest];
     }
@@ -1041,7 +1017,7 @@ export class ProviderJobSource implements JobSource {
           // Retention nulls the ANN of completed jobs; such a row can never be
           // served or reused even if its deadline is still in the future.
           isNotNull(jobs.parentAnn),
-          gt(jobs.deadlineAt, new Date(now + JOB_ROTATION_LEAD_MS)),
+          gt(jobs.deadlineAt, new Date(now + this.#rotationLeadMs)),
         ),
       )
       .orderBy(desc(jobs.issuedAt))
@@ -1182,7 +1158,7 @@ export class ProviderJobSource implements JobSource {
       cached.userId === identity.userId &&
       // While provider state is stale no successor can be issued, so keep the
       // current walk until its own deadline; otherwise rotate ahead of it.
-      cached.job.deadline > now + (staleState ? 0 : JOB_ROTATION_LEAD_MS)
+      cached.job.deadline > now + (staleState ? 0 : this.#rotationLeadMs)
     ) {
       return cached.job;
     }
@@ -1224,22 +1200,10 @@ export class ProviderJobSource implements JobSource {
     }
     const anchorDigest = hexToBytes(anchorDigestHex);
 
-    // The engine may own the search line for this identity; otherwise the
-    // provider tree decides. Durable reuse and the identity spacing check above
-    // already returned, so this only affects genuinely new jobs.
-    const engineSelection = await this.#engineSelection(
-      state,
-      seed,
-      identity,
-      lane,
-      shiftLimit,
-      anchorTick,
-      now,
-    );
-    const parent =
-      engineSelection === null
-        ? await this.#selectParent(state, seed, lane, shiftLimit, anchorTick)
-        : parentFromEngine(engineSelection.parent);
+    // The provider tree decides the parent; durable reuse and the identity
+    // spacing check above already returned, so this only affects genuinely new
+    // jobs.
+    const parent = await this.#selectParent(state, seed, lane, shiftLimit, anchorTick);
     if (!parent) return null;
 
     const job: MiningJob = {
@@ -1274,7 +1238,6 @@ export class ProviderJobSource implements JobSource {
         max: BigInt(state.context.nonceRules.kMax),
       },
       algorithm: { id: "bpp9000", version: this.#algorithmVersion },
-      ...(engineSelection?.walk === undefined ? {} : { walk: engineSelection.walk }),
     };
     assertServableJob(job);
 
@@ -1424,43 +1387,6 @@ export class ProviderJobSource implements JobSource {
     this.#lastJobAt.set(identityKey, now);
     this.#jobCache.set(cacheKey, { job, userId: identity.userId });
     return job;
-  }
-
-  /**
-   * Ask the engine for the parent of this identity's next job. A failure or an
-   * unusable answer falls back to provider selection: engine state must never
-   * stop the pool issuing valid work.
-   */
-
-  async #engineSelection(
-    state: ProviderState,
-    seed: PoolAssignmentSeed,
-    identity: RigIdentity,
-    lane: number,
-    shiftLimit: number,
-    anchorTick: number,
-    now: number,
-  ): Promise<EngineJobSelection | null> {
-    if (!this.#engine) return null;
-    const request: EngineJobRequest = {
-      epoch: state.context.epoch,
-      identity: seed.identity,
-      userId: identity.userId,
-      rigId: identity.rigId,
-      lane,
-      parentPolicy: this.#parentPolicy(lane, seed.identity),
-      anchorTick,
-      shiftLimit,
-      threshold: BigInt(state.context.threshold),
-      miningSeed: hexToBytes(state.context.spectrumDigest),
-      initialTick: state.context.initialTick ?? null,
-      now,
-    };
-    try {
-      return normalizeEngineSelection(await this.#engine.parentFor(request), request);
-    } catch {
-      return null;
-    }
   }
 
   /**

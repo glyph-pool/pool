@@ -1,6 +1,6 @@
 import { sql } from "../db/client.ts";
-import { readMiningMetrics } from "../mining/admin.ts";
 import { applyTreasuryFee, epochRevenue } from "../ledger/economics.ts";
+import { readMiningMetrics } from "../mining/admin.ts";
 
 export interface PublicPoolStats {
   /** Newest persisted job epoch, or null when the pool has never issued a job. */

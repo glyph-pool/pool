@@ -4,7 +4,10 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { db } from "../../src/db/client.ts";
 import { PostgresAssignmentLeaseStore } from "../../src/jobs/leases.ts";
 import { createProviderJobSource } from "../../src/jobs/provider-source.ts";
+import { readIdentityRecord } from "../../src/jobs/record.ts";
 import {
+  identityRecordEvents,
+  identityRecords,
   providerIdentityLeases,
   providerJobIdentities,
   providerParentStates,
@@ -41,6 +44,11 @@ async function cleanup(): Promise<void> {
       .from(providerIdentityLeases)
       .where(eq(providerIdentityLeases.userId, userId));
     if (leases.length > 0) {
+      const identities = leases.map((lease) => lease.identity);
+      await db
+        .delete(identityRecordEvents)
+        .where(inArray(identityRecordEvents.identity, identities));
+      await db.delete(identityRecords).where(inArray(identityRecords.identity, identities));
       await db.delete(providerParentStates).where(
         inArray(
           providerParentStates.identity,
@@ -172,6 +180,17 @@ async function submissionRow(shareId: string) {
     .from(providerSubmissions)
     .where(eq(providerSubmissions.shareId, shareId));
   return rows[0];
+}
+
+/** The provider identity the job source actually bound to the job. */
+async function jobIdentity(jobId: string): Promise<string> {
+  const rows = await db
+    .select({ identity: providerJobIdentities.identity })
+    .from(providerJobIdentities)
+    .where(eq(providerJobIdentities.jobId, jobId));
+  const identity = rows[0]?.identity;
+  if (!identity) throw new Error("expected a provider identity mapping");
+  return identity;
 }
 
 describe("ProviderSubmissionWorker", () => {
@@ -644,7 +663,9 @@ describe("ProviderSubmissionWorker", () => {
     const providerVerdict = (await shareVerdicts(shareId)).find(
       (verdict) => verdict.stage === "provider",
     );
-    expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3, { poolThreshold: 4_350n, parentShift: 0 }).toString());
+    expect(providerVerdict?.credit).toBe(
+      shareCreditWeight(4_100n, 3, { poolThreshold: 4_350n, parentShift: 0 }).toString(),
+    );
   });
 
   it("blocks a share whose job has no provider identity mapping", async () => {
@@ -885,7 +906,9 @@ describe("ProviderSubmissionWorker", () => {
       (verdict) => verdict.stage === "provider",
     );
     expect(providerVerdict?.shift).toBe(3);
-    expect(providerVerdict?.credit).toBe(shareCreditWeight(4_100n, 3, { poolThreshold: 4_350n, parentShift: 0 }).toString());
+    expect(providerVerdict?.credit).toBe(
+      shareCreditWeight(4_100n, 3, { poolThreshold: 4_350n, parentShift: 0 }).toString(),
+    );
     expect((await submissionRow(shareId))?.providerScore).toBe("4100");
   });
 
@@ -928,5 +951,142 @@ describe("ProviderSubmissionWorker", () => {
     } finally {
       await recorder.close();
     }
+  });
+
+  it("rejects a candidate that cannot beat the identity record without a provider call", async () => {
+    clock = 29_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const identity = await jobIdentity(job.jobId);
+    await db.insert(identityRecords).values({
+      identity,
+      epoch: job.epoch,
+      shift: 0,
+      error: "4000",
+      tick: 1,
+      index: 1,
+      source: "test",
+      updatedAt: new Date(clock),
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 40n,
+      score: 4_000n,
+      shift: 0,
+      receivedAt: new Date(clock),
+    });
+
+    const summary = await worker.runOnce();
+    expect(summary.finalized).toBe(1);
+    expect(provider.submissions).toHaveLength(0);
+
+    const share = await shareRow(shareId);
+    expect(share?.status).toBe("rejected");
+    expect(share?.final).toBe(true);
+    const providerVerdict = (await shareVerdicts(shareId)).find(
+      (verdict) => verdict.stage === "provider",
+    );
+    expect(providerVerdict).toMatchObject({
+      status: "rejected",
+      reasonCode: "NOT_A_RECORD",
+      credit: null,
+    });
+    expect((await submissionRow(shareId))?.state).toBe("rejected");
+  });
+
+  it("submits a candidate that strictly beats the identity record", async () => {
+    clock = 30_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const identity = await jobIdentity(job.jobId);
+    await db.insert(identityRecords).values({
+      identity,
+      epoch: job.epoch,
+      shift: 0,
+      error: "4001",
+      tick: 1,
+      index: 1,
+      source: "test",
+      updatedAt: new Date(clock),
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 41n,
+      score: 4_000n,
+      shift: 0,
+      receivedAt: new Date(clock),
+    });
+
+    const summary = await worker.runOnce();
+    expect(summary.submitted).toBe(1);
+    expect(provider.submissions).toHaveLength(1);
+    expect((await shareRow(shareId))?.status).toBe("accepted");
+    expect((await submissionRow(shareId))?.onchainTick).toBe(93_225_929);
+  });
+
+  it("advances the record only once a provider acceptance is on-chain", async () => {
+    clock = 31_000_000;
+    const { provider, userId, job, worker } = await setup();
+    const identity = await jobIdentity(job.jobId);
+    provider.lookupReply = (dedupIds) => ({
+      status: 200,
+      body: {
+        count: dedupIds.length,
+        solutions: dedupIds.map((dedupId) => ({
+          dedupId,
+          epoch: 243,
+          identity: TEST_IDENTITY,
+          source: "ant-direct",
+          seed: TEST_SPECTRUM_DIGEST,
+          nonce: "0".repeat(64),
+          status: "scored",
+          stagedAt: "2026-12-09T14:14:41.653524Z",
+          onchain: null,
+          computedScore: 4_100,
+        })),
+      },
+    });
+    const shareId = await recordAccepted(userId, job.jobId, {
+      solution: solution(1),
+      nonce: 42n,
+      score: 4_000n,
+      shift: 0,
+      receivedAt: new Date(clock),
+    });
+
+    await worker.runOnce();
+    expect((await submissionRow(shareId))?.state).toBe("accepted_uncommitted");
+    expect(await readIdentityRecord(db, identity, job.epoch)).toBeNull();
+    expect(
+      await db
+        .select({ id: identityRecordEvents.id })
+        .from(identityRecordEvents)
+        .where(eq(identityRecordEvents.identity, identity)),
+    ).toHaveLength(0);
+
+    provider.lookupReply = defaultLookupReply;
+    clock += 2_000;
+    await worker.runOnce();
+    const record = await readIdentityRecord(db, identity, job.epoch);
+    expect(record).toMatchObject({
+      shift: 0,
+      error: 4_100n,
+      tick: 93_225_929,
+      index: 1,
+      onchainTick: 93_225_929,
+      onchainIndex: 1,
+    });
+    const events = await db
+      .select({ id: identityRecordEvents.id })
+      .from(identityRecordEvents)
+      .where(eq(identityRecordEvents.identity, identity));
+    expect(events).toHaveLength(1);
+
+    // Reconciling the same accepted share again never appends a second event.
+    await worker.runOnce();
+    expect(
+      await db
+        .select({ id: identityRecordEvents.id })
+        .from(identityRecordEvents)
+        .where(eq(identityRecordEvents.identity, identity)),
+    ).toHaveLength(1);
   });
 });

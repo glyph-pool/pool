@@ -12,6 +12,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import { uuidv7 } from "uuidv7";
 import { jobs, shares } from "../mining/schema.ts";
 import { rigs } from "../rigs/schema.ts";
 
@@ -45,9 +46,7 @@ export const providerIdentityLeases = pgTable(
     leasedAt: timestamp("leased_at", { withTimezone: true }).notNull(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
-  (table) => [
-    primaryKey({ columns: [table.identity, table.epoch, table.rigId, table.lane] }),
-  ],
+  (table) => [primaryKey({ columns: [table.identity, table.epoch, table.rigId, table.lane] })],
 );
 
 /**
@@ -121,6 +120,10 @@ export const providerSubmissions = pgTable(
     providerVerdict: text("provider_verdict"),
     providerReference: text("provider_reference"),
     providerScore: numeric("provider_score", { precision: 78, scale: 0 }),
+    /** On-chain commit observed by the provider; null until the solution lands. */
+    onchainTick: bigint("onchain_tick", { mode: "number" }),
+    onchainIndex: bigint("onchain_index", { mode: "number" }),
+    onchainCommittedAt: timestamp("onchain_committed_at", { withTimezone: true }),
     submittedAt: timestamp("submitted_at", { withTimezone: true }),
     finalizedAt: timestamp("finalized_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -258,3 +261,66 @@ export const providerEventCursors = pgTable("provider_event_cursors", {
 });
 
 export type ProviderEventCursorRow = typeof providerEventCursors.$inferSelect;
+
+/**
+ * Durable best-known solution per provider identity and epoch.
+ *
+ * This is the record authority: a solution is only submitted when it strictly
+ * beats this tuple, and the tuple only advances on a provider-accepted solution
+ * with an on-chain receipt. `error` is the provider error count (lower is
+ * better), not the mining score.
+ */
+export const identityRecords = pgTable(
+  "identity_records",
+  {
+    identity: text("identity").notNull(),
+    epoch: integer("epoch").notNull(),
+    shift: integer("shift").notNull(),
+    error: numeric("error", { precision: 78, scale: 0 }).notNull(),
+    tick: bigint("tick", { mode: "number" }).notNull(),
+    index: bigint("index", { mode: "number" }).notNull(),
+    /** Where the record came from: on-chain acceptance or observed parent state. */
+    source: text("source").notNull(),
+    onchainTick: bigint("onchain_tick", { mode: "number" }),
+    onchainIndex: bigint("onchain_index", { mode: "number" }),
+    onchainCommittedAt: timestamp("onchain_committed_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.identity, table.epoch] })],
+);
+
+/**
+ * Append-only identity record history. One row per record advancement; the
+ * unique tuple key makes a duplicate on-chain reconciliation a no-op.
+ */
+export const identityRecordEvents = pgTable(
+  "identity_record_events",
+  {
+    id: uuid("id")
+      .primaryKey()
+      .$defaultFn(() => uuidv7()),
+    identity: text("identity").notNull(),
+    epoch: integer("epoch").notNull(),
+    shift: integer("shift").notNull(),
+    error: numeric("error", { precision: 78, scale: 0 }).notNull(),
+    tick: bigint("tick", { mode: "number" }).notNull(),
+    index: bigint("index", { mode: "number" }).notNull(),
+    source: text("source").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("identity_record_events_tuple_unique").on(
+      table.identity,
+      table.epoch,
+      table.shift,
+      table.error,
+      table.tick,
+      table.index,
+    ),
+    // Records/hour reads events by time across identities.
+    index("identity_record_events_created_at_idx").on(table.createdAt),
+  ],
+);
+
+export type IdentityRecordRow = typeof identityRecords.$inferSelect;
+export type IdentityRecordEventRow = typeof identityRecordEvents.$inferSelect;

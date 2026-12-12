@@ -118,7 +118,6 @@ export type Account = typeof account.$inferSelect;
 export type Verification = typeof verification.$inferSelect;
 export type Miner = typeof miners.$inferSelect;
 
-export * from "../engine/schema.ts";
 export * from "../jobs/schema.ts";
 export * from "../ledger/schema.ts";
 export * from "../mining/schema.ts";

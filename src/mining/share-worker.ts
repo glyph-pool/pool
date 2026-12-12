@@ -65,6 +65,8 @@ export interface ShareQueueWorkerOptions {
   concurrency?: number;
   shareDeadlineGraceMs?: number;
   retryDelayMs?: number;
+  /** Idle wait after an empty claim; keeps Postgres from being polled in a spin. */
+  pollIntervalMs?: number;
   /** Move entries orphaned in the processing list back to ready at startup. */
   reclaimOnStart?: boolean;
   now?: () => number;
@@ -83,6 +85,7 @@ export interface ShareQueueWorker {
 
 const DEFAULT_CONCURRENCY = 8;
 const DEFAULT_RETRY_DELAY_MS = 250;
+const DEFAULT_POLL_INTERVAL_MS = 250;
 const DEPTH_REFRESH_MS = 5_000;
 const MAX_QUEUE_BACKOFF_MS = 1_000;
 
@@ -172,6 +175,10 @@ export function createShareQueueWorker(options: ShareQueueWorkerOptions): ShareQ
     options.retryDelayMs !== undefined && Number.isFinite(options.retryDelayMs)
       ? Math.max(0, Math.round(options.retryDelayMs))
       : DEFAULT_RETRY_DELAY_MS;
+  const pollIntervalMs =
+    options.pollIntervalMs !== undefined && Number.isFinite(options.pollIntervalMs)
+      ? Math.max(0, Math.round(options.pollIntervalMs))
+      : DEFAULT_POLL_INTERVAL_MS;
   const now = options.now ?? Date.now;
   const sleep =
     options.sleep ??
@@ -187,7 +194,7 @@ export function createShareQueueWorker(options: ShareQueueWorkerOptions): ShareQ
   let started = false;
   let loops: Promise<void>[] = [];
   let lastDepthAt = Number.NEGATIVE_INFINITY;
-  let depth = { ready: 0, processing: 0, dead: 0 };
+  let depth = { ready: 0, processing: 0, delayed: 0, dead: 0 };
   const counters = {
     claimed: 0,
     completed: 0,
@@ -501,6 +508,9 @@ export function createShareQueueWorker(options: ShareQueueWorkerOptions): ShareQ
       }
       if (claim === null) {
         await refreshDepth();
+        // Postgres returns instantly when the queue is empty; sleep instead of
+        // spinning the claim statement from every worker.
+        await sleep(pollIntervalMs);
         continue;
       }
       await handleClaim(claim);

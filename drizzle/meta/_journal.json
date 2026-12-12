@@ -148,6 +148,20 @@
       "when": 1797074434732,
       "tag": "0020_polite_moondragon",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797082818522,
+      "tag": "0021_identity_records",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797087547190,
+      "tag": "0022_share_queue",
+      "breakpoints": true
     }
   ]
 }
