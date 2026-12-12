@@ -1529,14 +1529,59 @@ export const openApiDocument = {
           identities: { type: "array", items: { type: "object", additionalProperties: true } },
           candidates: { type: "array", items: { type: "object", additionalProperties: true } },
           records: {
-            type: "array",
-            description: "Current best-known record per identity for the epoch.",
-            items: { $ref: "#/components/schemas/AdminMiningRecord" },
+            type: "object",
+            required: [
+              "poolAccepted",
+              "providerAccepted",
+              "onchain",
+              "recordCandidates",
+              "records",
+              "acceptedLastHour",
+              "recordsLastHour",
+            ],
+            properties: {
+              poolAccepted: {
+                type: "integer",
+                minimum: 0,
+                description: "Shares with a pool-accepted verdict for the epoch.",
+              },
+              providerAccepted: {
+                type: "integer",
+                minimum: 0,
+                description: "Provider submissions in the accepted state for the epoch.",
+              },
+              onchain: {
+                type: "integer",
+                minimum: 0,
+                description: "Provider submissions with an on-chain receipt for the epoch.",
+              },
+              recordCandidates: {
+                type: "integer",
+                minimum: 0,
+                description:
+                  "Accepted submissions whose (shift, providerScore) strictly beats the identity record.",
+              },
+              records: {
+                type: "integer",
+                minimum: 0,
+                description: "Stored identity records for the epoch.",
+              },
+              acceptedLastHour: {
+                type: "integer",
+                minimum: 0,
+                description: "Provider submissions accepted in the last hour.",
+              },
+              recordsLastHour: {
+                type: "integer",
+                minimum: 0,
+                description: "Identity record advancements appended in the last hour.",
+              },
+            },
           },
           recordsPerHour: {
             type: "integer",
             minimum: 0,
-            description: "Identity record advancements appended in the last hour.",
+            description: "Compatibility alias for records.recordsLastHour.",
           },
           progress: {
             type: "object",
@@ -1568,38 +1613,6 @@ export const openApiDocument = {
             },
           },
           generatedAt: { type: "string", format: "date-time" },
-        },
-      },
-      AdminMiningRecord: {
-        type: "object",
-        required: [
-          "identity",
-          "epoch",
-          "shift",
-          "error",
-          "tick",
-          "index",
-          "source",
-          "onchainTick",
-          "onchainIndex",
-          "onchainCommittedAt",
-          "updatedAt",
-        ],
-        properties: {
-          identity: { type: "string" },
-          epoch: { type: "integer" },
-          shift: { type: "integer" },
-          error: {
-            type: "string",
-            description: "Provider error count; lower is better.",
-          },
-          tick: { type: "integer" },
-          index: { type: "integer" },
-          source: { type: "string" },
-          onchainTick: { type: ["integer", "null"] },
-          onchainIndex: { type: ["integer", "null"] },
-          onchainCommittedAt: { type: ["string", "null"], format: "date-time" },
-          updatedAt: { type: "string", format: "date-time" },
         },
       },
       AdminStatus: {

@@ -327,11 +327,11 @@ describe("admin mining overview", () => {
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     const body = (await response.json()) as {
       epoch: number;
-      identities: unknown[];
-      candidates: unknown[];
+      identities: Array<Record<string, unknown>>;
+      candidates: Array<Record<string, unknown>>;
       progress: Record<string, number>;
       scores: Record<string, unknown>;
-      records: Record<string, unknown>;
+      records: Record<string, number>;
       recordsPerHour: number;
       generatedAt: string;
     };
@@ -365,5 +365,45 @@ describe("admin mining overview", () => {
     }
     expect(Object.keys(body.scores).sort()).toEqual(["average", "max", "min"]);
     expect(Number.isNaN(Date.parse(body.generatedAt))).toBe(false);
+
+    expect(Object.keys(body.records).sort()).toEqual([
+      "acceptedLastHour",
+      "onchain",
+      "poolAccepted",
+      "providerAccepted",
+      "recordCandidates",
+      "records",
+      "recordsLastHour",
+    ]);
+    for (const value of Object.values(body.records)) {
+      expect(Number.isInteger(value)).toBe(true);
+      expect(value).toBeGreaterThanOrEqual(0);
+    }
+    expect(body.recordsPerHour).toBe(body.records.recordsLastHour);
+    for (const identity of body.identities) {
+      for (const key of [
+        "bestShift",
+        "bestError",
+        "bestTick",
+        "recordGap",
+        "eligible",
+        "policyArm",
+      ]) {
+        expect(identity).toHaveProperty(key);
+      }
+      expect(identity.bestError === null || typeof identity.bestError === "string").toBe(true);
+      expect(identity.bestShift === null || Number.isInteger(identity.bestShift)).toBe(true);
+      expect(identity.bestTick === null || Number.isInteger(identity.bestTick)).toBe(true);
+      expect(identity.recordGap === null || Number.isInteger(identity.recordGap)).toBe(true);
+      expect(identity.eligible === null || typeof identity.eligible === "boolean").toBe(true);
+      expect(identity.policyArm === null || typeof identity.policyArm === "string").toBe(true);
+    }
+    for (const candidate of body.candidates) {
+      expect(typeof candidate.recordCandidate).toBe("boolean");
+      expect(candidate.onchainTick === null || Number.isInteger(candidate.onchainTick)).toBe(true);
+      expect(candidate.onchainIndex === null || Number.isInteger(candidate.onchainIndex)).toBe(
+        true,
+      );
+    }
   });
 });

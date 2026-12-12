@@ -1,7 +1,5 @@
-import { desc, eq } from "drizzle-orm";
 import { db, sql } from "../db/client.ts";
 import { countRecordEventsSince } from "../jobs/record.ts";
-import { identityRecords } from "../jobs/schema.ts";
 
 export type AdminMiningLane = {
   lane: number;
@@ -22,6 +20,13 @@ export type AdminMiningIdentity = {
   providerQualified: boolean;
   live: boolean;
   node: string | null;
+  eligible: boolean | null;
+  /** Best record tuple: highest shift wins, then lowest error; tick is provenance. */
+  bestShift: number | null;
+  bestError: string | null;
+  bestTick: number | null;
+  recordGap: number | null;
+  policyArm: string | null;
   /** Latest job per lane for this identity, sorted by lane. */
   lanes: AdminMiningLane[];
 };
@@ -38,6 +43,9 @@ export type AdminMiningCandidate = {
   providerState: string | null;
   shift: number | null;
   receivedAt: string;
+  recordCandidate: boolean;
+  onchainTick: number | null;
+  onchainIndex: number | null;
 };
 
 export type AdminMiningProgress = {
@@ -50,26 +58,23 @@ export type AdminMiningProgress = {
   qualifiedIdentities: number;
 };
 
-export type AdminMiningRecord = {
-  identity: string;
-  epoch: number;
-  shift: number;
-  error: string;
-  tick: number;
-  index: number;
-  source: string;
-  onchainTick: number | null;
-  onchainIndex: number | null;
-  onchainCommittedAt: string | null;
-  updatedAt: string;
+/** Record-focused funnel the operations workspace renders. */
+export type AdminMiningRecordFunnel = {
+  poolAccepted: number;
+  providerAccepted: number;
+  onchain: number;
+  recordCandidates: number;
+  records: number;
+  acceptedLastHour: number;
+  recordsLastHour: number;
 };
 
 export type AdminMiningOverview = {
   epoch: number;
   identities: AdminMiningIdentity[];
   candidates: AdminMiningCandidate[];
-  records: AdminMiningRecord[];
-  /** New identity records appended in the last hour for this epoch. */
+  records: AdminMiningRecordFunnel;
+  /** New identity records appended in the last hour for this epoch (compatibility alias). */
   recordsPerHour: number;
   progress: AdminMiningProgress;
   scores: { min: string | null; average: string | null; max: string | null };
@@ -91,7 +96,14 @@ type IdentityRow = {
   max_score: string | null;
   provider_qualified: boolean;
   live: boolean;
+  should_mine_for: boolean;
   node: string | null;
+  record_shift: number | null;
+  record_error: string | null;
+  record_tick: number | null;
+  best_shift: number | null;
+  best_error: string | null;
+  best_tick: number | null;
   lanes: { lane: number; rigId: string; jobId: string }[] | null;
 };
 
@@ -107,6 +119,9 @@ type CandidateRow = {
   provider_state: string | null;
   shift: number | null;
   received_at: Date;
+  record_candidate: boolean;
+  onchain_tick: number | null;
+  onchain_index: number | null;
 };
 
 type ProgressRow = {
@@ -128,6 +143,15 @@ type ScoreRow = {
   max: string | null;
 };
 
+type RecordFunnelRow = {
+  pool_accepted: number;
+  provider_accepted: number;
+  onchain: number;
+  record_candidates: number;
+  records: number;
+  accepted_last_hour: number;
+};
+
 function asInt(value: unknown): number | null {
   const number = typeof value === "number" ? value : Number(value);
   return Number.isInteger(number) && number >= 0 ? number : null;
@@ -139,6 +163,79 @@ async function resolveEpoch(requestedEpoch: number | null): Promise<number> {
     select max(epoch)::int as epoch from jobs
   `;
   return asInt(latest[0]?.epoch) ?? 0;
+}
+
+/**
+ * Record funnel for one epoch. A record candidate is an accepted provider
+ * submission whose `(shift, provider_score)` strictly beats the stored identity
+ * record; rows without a record, shift or score cannot qualify.
+ */
+async function readRecordFunnel(epoch: number): Promise<RecordFunnelRow> {
+  const rows = await sql<RecordFunnelRow[]>`
+    with records_now as (
+      select identity, shift, error
+      from identity_records
+      where epoch = ${epoch}
+    ),
+    accepted as (
+      select ps.identity, pv.shift as provider_shift, ps.provider_score
+      from provider_submissions ps
+      join shares s on s.id = ps.share_id
+      left join lateral (
+        select v.shift
+        from verdicts v
+        where v.share_id = ps.share_id and v.stage = 'provider'
+        order by v.revision desc
+        limit 1
+      ) pv on true
+      where ps.epoch = ${epoch} and ps.state = 'accepted'
+    )
+    select
+      (
+        select count(*)::int
+        from shares s
+        join jobs j on j.id = s.job_id
+        where j.epoch = ${epoch} and s.status = 'accepted'
+      ) as pool_accepted,
+      (
+        select count(*)::int
+        from provider_submissions
+        where epoch = ${epoch} and state = 'accepted'
+      ) as provider_accepted,
+      (
+        select count(*)::int
+        from provider_submissions
+        where epoch = ${epoch} and onchain_tick is not null
+      ) as onchain,
+      (select count(*)::int from records_now) as records,
+      (
+        select count(*)::int
+        from provider_submissions
+        where epoch = ${epoch}
+          and state = 'accepted'
+          and updated_at >= now() - interval '1 hour'
+      ) as accepted_last_hour,
+      (
+        select count(*)::int
+        from accepted a
+        join records_now r on r.identity = a.identity
+        where a.provider_shift is not null
+          and a.provider_score is not null
+          and (
+            a.provider_shift > r.shift
+            or (a.provider_shift = r.shift and a.provider_score < r.error)
+          )
+      ) as record_candidates
+  `;
+  const row = rows[0];
+  return {
+    pool_accepted: Number(row?.pool_accepted ?? 0),
+    provider_accepted: Number(row?.provider_accepted ?? 0),
+    onchain: Number(row?.onchain ?? 0),
+    record_candidates: Number(row?.record_candidates ?? 0),
+    records: Number(row?.records ?? 0),
+    accepted_last_hour: Number(row?.accepted_last_hour ?? 0),
+  };
 }
 
 /**
@@ -198,7 +295,7 @@ export async function readAdminMiningOverview(
 ): Promise<AdminMiningOverview> {
   const epoch = await resolveEpoch(requestedEpoch);
 
-  const [identityRows, candidateRows, recordRows, recordsPerHour, scoreRows, mining] =
+  const [identityRows, candidateRows, funnel, recordsLastHour, scoreRows, mining] =
     await Promise.all([
       sql<IdentityRow[]>`
       select
@@ -216,7 +313,14 @@ export async function readAdminMiningOverview(
         max(s.score)::text as max_score,
         pa.qualified as provider_qualified,
         pa.live,
+        pa.should_mine_for,
         pa.node,
+        rec.shift as record_shift,
+        rec.error::text as record_error,
+        rec.tick as record_tick,
+        best.shift as best_shift,
+        best.score::text as best_error,
+        best.tick as best_tick,
         lanes.lanes
       from provider_assignments pa
       left join provider_job_identities pji
@@ -224,6 +328,22 @@ export async function readAdminMiningOverview(
       left join jobs j on j.id = pji.job_id and j.epoch = pa.epoch
       left join shares s on s.job_id = pji.job_id
       left join provider_submissions ps on ps.share_id = s.id
+      left join lateral (
+        select ir.shift, ir.error, ir.tick
+        from identity_records ir
+        where ir.identity = pa.identity and ir.epoch = pa.epoch
+        limit 1
+      ) rec on true
+      left join lateral (
+        select p.shift, p.score, p.tick
+        from provider_parent_states p
+        where p.identity = pa.identity
+          and p.epoch = pa.epoch
+          and p.shift is not null
+          and p.score is not null
+        order by p.shift desc, p.score asc, p.tick asc, p.index asc
+        limit 1
+      ) best on true
       left join lateral (
         select jsonb_agg(
           jsonb_build_object('lane', x.lane, 'rigId', x.rig_id, 'jobId', x.job_id)
@@ -237,7 +357,20 @@ export async function readAdminMiningOverview(
         ) x
       ) lanes on true
       where pa.epoch = ${epoch}
-      group by pa.identity, pa.epoch, pa.qualified, pa.live, pa.node, lanes.lanes
+      group by
+        pa.identity,
+        pa.epoch,
+        pa.qualified,
+        pa.live,
+        pa.should_mine_for,
+        pa.node,
+        rec.shift,
+        rec.error,
+        rec.tick,
+        best.shift,
+        best.score,
+        best.tick,
+        lanes.lanes
       order by provider_qualified desc, shares desc, pa.identity
       limit 200
     `,
@@ -253,21 +386,38 @@ export async function readAdminMiningOverview(
         ps.provider_score::text as provider_score,
         ps.state as provider_state,
         s.shift,
-        s.received_at
+        s.received_at,
+        ps.onchain_tick,
+        ps.onchain_index,
+        (
+          ps.state = 'accepted'
+          and pv.shift is not null
+          and ps.provider_score is not null
+          and ir.shift is not null
+          and (
+            pv.shift > ir.shift
+            or (pv.shift = ir.shift and ps.provider_score < ir.error)
+          )
+        ) as record_candidate
       from shares s
       join jobs j on j.id = s.job_id
       left join provider_job_identities pji on pji.job_id = s.job_id
       left join provider_submissions ps on ps.share_id = s.id
+      left join lateral (
+        select v.shift
+        from verdicts v
+        where v.share_id = s.id and v.stage = 'provider'
+        order by v.revision desc
+        limit 1
+      ) pv on true
+      left join identity_records ir
+        on ir.identity = coalesce(pji.identity, ps.identity)
+        and ir.epoch = j.epoch
       where j.epoch = ${epoch}
       order by s.received_at desc
       limit 200
     `,
-      db
-        .select()
-        .from(identityRecords)
-        .where(eq(identityRecords.epoch, epoch))
-        .orderBy(desc(identityRecords.updatedAt))
-        .limit(200),
+      readRecordFunnel(epoch),
       countRecordEventsSince(db, new Date(Date.now() - 3_600_000), epoch),
       sql<ScoreRow[]>`
       select
@@ -280,6 +430,16 @@ export async function readAdminMiningOverview(
     `,
       readMiningMetrics(epoch),
     ]);
+
+  const records: AdminMiningRecordFunnel = {
+    poolAccepted: funnel.pool_accepted,
+    providerAccepted: funnel.provider_accepted,
+    onchain: funnel.onchain,
+    recordCandidates: funnel.record_candidates,
+    records: funnel.records,
+    acceptedLastHour: funnel.accepted_last_hour,
+    recordsLastHour,
+  };
 
   const identities = identityRows.map((row) => ({
     identity: row.identity,
@@ -294,6 +454,12 @@ export async function readAdminMiningOverview(
     providerQualified: Boolean(row.provider_qualified),
     live: Boolean(row.live),
     node: row.node,
+    eligible: Boolean(row.provider_qualified && row.live && row.should_mine_for),
+    bestShift: row.record_shift ?? row.best_shift,
+    bestError: row.record_error ?? row.best_error,
+    bestTick: asInt(row.record_tick ?? row.best_tick),
+    recordGap: null,
+    policyArm: null,
     lanes: Array.isArray(row.lanes)
       ? row.lanes.map((lane) => ({
           lane: Number(lane.lane),
@@ -315,26 +481,17 @@ export async function readAdminMiningOverview(
     providerState: row.provider_state,
     shift: row.shift === null ? null : Number(row.shift),
     receivedAt: new Date(row.received_at).toISOString(),
+    recordCandidate: Boolean(row.record_candidate),
+    onchainTick: row.onchain_tick === null ? null : Number(row.onchain_tick),
+    onchainIndex: row.onchain_index === null ? null : Number(row.onchain_index),
   }));
 
   return {
     epoch,
     identities,
     candidates,
-    records: recordRows.map((row) => ({
-      identity: row.identity,
-      epoch: row.epoch,
-      shift: row.shift,
-      error: row.error,
-      tick: row.tick,
-      index: row.index,
-      source: row.source,
-      onchainTick: row.onchainTick,
-      onchainIndex: row.onchainIndex,
-      onchainCommittedAt: row.onchainCommittedAt?.toISOString() ?? null,
-      updatedAt: row.updatedAt.toISOString(),
-    })),
-    recordsPerHour,
+    records,
+    recordsPerHour: recordsLastHour,
     progress: {
       jobs: mining.jobs,
       shares: mining.shares,
