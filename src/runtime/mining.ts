@@ -341,12 +341,16 @@ export function createMiningRuntime(options: MiningRuntimeOptions = {}): MiningR
   });
 
   const descentConfig = resolveDescentRuntimeConfig(sourceEnv);
+  const descentScorerUrl = sourceEnv.DESCENT_SCORER_URL ?? scorerUrl;
   let descent: DescentWorkerHandle | null = null;
   const startDescent = (): void => {
     if (!descentConfig.enabled || descent !== null) return;
     descent = startDescentWorker({
       client: provider.client,
-      scorer: new ScorerHttpClient({ baseUrl: scorerUrl, timeoutMs: config.scorerTimeoutMs }),
+      scorer: new ScorerHttpClient({
+        baseUrl: descentScorerUrl,
+        timeoutMs: config.scorerTimeoutMs,
+      }),
       database: dependencies.database ?? db,
       intervalMs: descentConfig.intervalMs,
       ...(descentConfig.identities === null ? {} : { identities: descentConfig.identities }),

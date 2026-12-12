@@ -103,6 +103,8 @@ const envSchema = z.object({
   MINING_UNCOMMITTED_TIMEOUT_MS: nonNegativeInteger(3_600_000),
   /** Opt-in pool-side descent worker; off unless explicitly enabled. */
   GLYPH_DESCENT_ENABLED: booleanFlag,
+  /** Optional scorer origin reserved for descent; defaults to SCORER_URL. */
+  DESCENT_SCORER_URL: optionalUrl,
   GLYPH_DESCENT_INTERVAL_MS: positiveInteger(10_000),
   /** Optional comma-separated provider identities for the worker to rotate. */
   GLYPH_DESCENT_IDENTITIES: commaSeparated,
