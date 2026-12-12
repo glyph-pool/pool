@@ -9,8 +9,10 @@ import type {
 
 const OPERATION_DEADLINE_MS = 30_000;
 /** Probe is a full walk per move on the HTTP scorer; keep one request bounded. */
-const MAX_PROBE_MOVES = 128;
-const TARGETS_PER_SLOT = 8;
+const MAX_PROBE_MOVES = 512;
+const PROBE_BATCH = 128;
+const MAX_PROBE_BATCHES = 8;
+const TARGETS_PER_SLOT = 128;
 const READOUT_SLOTS = 16;
 
 function sample<T>(values: readonly T[], count: number): T[] {
@@ -76,19 +78,26 @@ export async function proposeDesigns(
       .flatMap((slot) => targets.map((target) => ({ slot, target })))
       .slice(0, MAX_PROBE_MOVES);
     if (moves.length === 0) return [];
-    const rows = await scorer.probe(options, { ...base, moves });
     const designs: DescentDesign[] = [];
-    for (const row of rows) {
-      if (row.target === shape.output) continue;
-      if (!shape.coreNeurons.has(row.target)) continue;
-      if (rank(row.error, row.shift) >= parentRank) continue;
-      designs.push({
-        kind: "cut",
-        moves: [{ slot: row.slot, target: row.target }],
-        predictedError: row.error,
-        predictedShift: row.shift,
-        note: `readers ${shape.readers}->${shape.readers - 1}`,
+    for (let start = 0; start < moves.length; start += PROBE_BATCH) {
+      if (designs.length >= limit) break;
+      if (start > 0 && start / PROBE_BATCH >= MAX_PROBE_BATCHES) break;
+      const rows = await scorer.probe(options, {
+        ...base,
+        moves: moves.slice(start, start + PROBE_BATCH),
       });
+      for (const row of rows) {
+        if (row.target === shape.output) continue;
+        if (!shape.coreNeurons.has(row.target)) continue;
+        if (rank(row.error, row.shift) >= parentRank) continue;
+        designs.push({
+          kind: "cut",
+          moves: [{ slot: row.slot, target: row.target }],
+          predictedError: row.error,
+          predictedShift: row.shift,
+          note: `readers ${shape.readers}->${shape.readers - 1}`,
+        });
+      }
     }
     designs.sort(
       (left, right) =>

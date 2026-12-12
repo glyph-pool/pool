@@ -241,9 +241,20 @@ export class DescentWorker {
     const publicKey = decodePublicKey(seed.publicKey);
     if (publicKey === null) return { status: "skipped", reason: "invalid_public_key" };
 
-    const tree = await this.#client.tree(seed.identity);
-    if (tree.notModified) return { status: "skipped", reason: "tree_not_modified" };
-    const node = selectParentNode(tree.data.nodes ?? [], task.shiftLimit);
+    const nodes: DescentTreeNode[] = [];
+    let cursor: number | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const tree = await this.#client.tree(
+        seed.identity,
+        cursor === undefined ? undefined : { cursor },
+      );
+      if (tree.notModified) break;
+      nodes.push(...(tree.data.nodes ?? []));
+      const next = tree.data.nextCursor;
+      if (next === null || next === undefined) break;
+      cursor = next;
+    }
+    const node = selectParentNode(nodes, task.shiftLimit);
     if (node === null) return { status: "skipped", reason: "no_parent_node" };
 
     const parentAnn = await this.#client.parentAnn(node.selfTick, node.selfIndex);
